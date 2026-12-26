@@ -1,0 +1,36 @@
+[package]
+name = "scsc-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "SCSC dashboard, compiled to WebAssembly"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+scsc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+  "AbortController", "AbortSignal", "AddEventListenerOptions", "Blob", "BlobPropertyBag",
+  "CanvasRenderingContext2d", "CssStyleDeclaration", "CustomEvent", "Document", "DocumentFragment",
+  "DomRect", "DomRectReadOnly", "DomTokenList", "Element", "Event", "EventTarget", "File", "Headers",
+  "HtmlAnchorElement", "HtmlButtonElement", "HtmlCanvasElement", "HtmlCollection",
+  "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "HtmlOptionElement", "HtmlSelectElement",
+  "KeyboardEvent", "Location", "MediaQueryList", "MouseEvent", "Navigator", "Node", "NodeList",
+  "Performance", "PointerEvent", "Request", "RequestInit", "ResizeObserver", "ResizeObserverEntry",
+  "Response", "Storage", "SvgElement", "SvgGraphicsElement", "SvgsvgElement", "Text", "TextMetrics",
+  "TouchEvent", "Url", "UrlSearchParams", "WheelEvent", "Window", "console",
+]
+
+[lints]
+workspace = true
