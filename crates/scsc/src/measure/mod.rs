@@ -1,6 +1,6 @@
 //! Runs one check.
 
-use scsc_core::{Measurement, ThroughputSample};
+use scsc_core::{Measurement, PingSample, ThroughputSample};
 
 use crate::plan::Plan;
 
@@ -9,6 +9,7 @@ use crate::plan::Plan;
 pub struct Outcome {
     pub measurement: Measurement,
     pub samples: Vec<ThroughputSample>,
+    pub pings: Vec<PingSample>,
 }
 
 /// Runs the check. Never fails: problems end up in `status` and `error`.

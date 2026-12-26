@@ -55,6 +55,18 @@ pub struct Measurement {
     pub interface: Option<String>,
     pub ssid: Option<String>,
     pub wifi_signal_dbm: Option<f64>,
+    pub wifi_freq_mhz: Option<u32>,
+    pub wifi_width_mhz: Option<u32>,
+    /// Last two bytes of the access point address: enough to tell mesh nodes apart.
+    pub wifi_ap: Option<String>,
+    /// The computer moved to another access point during the check.
+    pub wifi_roamed: Option<bool>,
+    /// Power saving delays packets and is a common cause of jitter.
+    pub wifi_power_save: Option<bool>,
+    /// Wifi frames sent again during the check, percent of frames sent.
+    pub wifi_retry_pct: Option<f64>,
+    /// How busy the radio channel is, from all networks nearby.
+    pub wifi_channel_busy_pct: Option<f64>,
     /// Negotiated link rate to the router, not internet speed.
     pub link_speed_mbps: Option<f64>,
     /// A VPN/tunnel carries the default route.
@@ -73,6 +85,32 @@ pub struct Measurement {
     pub packet_loss_pct: Option<f64>,
     /// Median round trip while downloading (shows bufferbloat).
     pub loaded_ping_ms: Option<f64>,
+    /// The same while uploading.
+    pub loaded_ping_up_ms: Option<f64>,
+
+    // The same idle test at nearer points, taken at the same time: shows where delay starts
+    /// Own router: only the home network or wifi is in between.
+    pub gateway_ping_ms: Option<f64>,
+    pub gateway_jitter_ms: Option<f64>,
+    pub gateway_loss_pct: Option<f64>,
+    /// Own router while a transfer runs.
+    pub gateway_loaded_ping_ms: Option<f64>,
+    /// First public router after the own one: adds the line of the provider.
+    pub isp_hop_ping_ms: Option<f64>,
+    pub isp_hop_jitter_ms: Option<f64>,
+    pub isp_hop_loss_pct: Option<f64>,
+
+    // Connection setup to the download server
+    pub dns_ms: Option<f64>,
+    pub tcp_connect_ms: Option<f64>,
+    /// 4 or 6.
+    pub ip_version: Option<u32>,
+
+    // Trouble on the way during the check
+    /// TCP segments sent again, percent of segments sent, whole computer.
+    pub tcp_retrans_pct: Option<f64>,
+    /// Packets the interface dropped or received damaged.
+    pub interface_errors: Option<i64>,
 
     // Throughput, megabit per second, after the warm-up is cut off
     pub download_mbps: Option<f64>,
@@ -95,6 +133,8 @@ pub struct Measurement {
     /// Traffic of other programs on the interface just before the test.
     pub background_rx_mbps: Option<f64>,
     pub background_tx_mbps: Option<f64>,
+    /// Laptops on battery slow down the processor and wifi.
+    pub on_battery: Option<bool>,
     /// The computer was busy, so the result may say little about the line.
     pub under_load: bool,
     /// Readable reasons, joined with "; ".
@@ -108,6 +148,24 @@ pub struct ThroughputSample {
     /// End of the slice, milliseconds after the phase started.
     pub t_ms: i64,
     pub mbps: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PingPoint {
+    Gateway,
+    IspHop,
+    Server,
+}
+
+/// One ping of the idle test. Single values tell rare spikes from steady jitter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PingSample {
+    pub point: PingPoint,
+    /// Milliseconds after the idle test started.
+    pub t_ms: i64,
+    /// `None`: no reply.
+    pub rtt_ms: Option<f64>,
 }
 
 /// `GET /api/info`
@@ -132,4 +190,5 @@ pub struct ApiMeasurements {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiSamples {
     pub samples: Vec<ThroughputSample>,
+    pub pings: Vec<PingSample>,
 }
