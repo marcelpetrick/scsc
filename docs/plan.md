@@ -9,7 +9,7 @@
 | 2d | Pipeline: `localPipeline.sh`, CI, release workflow | REQ-016 | in progress |
 | 3 | Review in a fresh context, merge, one real check | all | open |
 | 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | open |
-| 5 | Documents match the program; first release after the owner's yes | all | open |
+| 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | open |
 
 ## Risks
 
@@ -28,3 +28,6 @@
 | 2026-12-26 | Find out why it jitters | REQ-010 |
 | 2026-12-26 | One ping a minute | D-006 |
 | 2026-12-26 | Repository on GitHub, working rules taken over | step 1, D-008 |
+| 2026-12-26 | Public release through GitHub Actions, README, screenshots | step 5, D-012 |
+| 2026-12-26 | Collector on demand in a terminal | D-011, REQ-017 |
+| 2026-12-26 | Crash-safe | REQ-018 |

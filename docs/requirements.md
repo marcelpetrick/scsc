@@ -19,4 +19,7 @@ Source of all: the owner, 2026-12-26. Priority: M = must, S = should. "Test" nam
 | REQ-013 | Say whether download and upload are slower than they should be | M | The sentence matches the known demo data; below 5 checks it says "not enough data" | unit, end-to-end |
 | REQ-014 | Glass look, light and dark, readable | S | Screenshots; text contrast at least 4.5:1 | end-to-end, manual |
 | REQ-015 | The dashboard is reachable only from this computer | M | Bound to 127.0.0.1; foreign Host headers are refused | integration |
+| REQ-017 | The collector runs on demand in a terminal and ends cleanly with Ctrl-C | M | Ends within about 2 seconds; nothing is installed or left running | integration |
+| REQ-018 | Crash-safe | M | After kill -9 during writing the database is intact and holds no half-stored check; a panic or a full disk does not end the collector | integration |
+| REQ-019 | README with at least two real screenshots: collector in the terminal and dashboard | M | Both show the released version | manual |
 | REQ-016 | All code in Rust | M | No Python or JavaScript source in the repository | pipeline |
