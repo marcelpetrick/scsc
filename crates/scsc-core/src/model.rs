@@ -192,3 +192,65 @@ pub struct ApiSamples {
     pub samples: Vec<ThroughputSample>,
     pub pings: Vec<PingSample>,
 }
+
+/// Answer to a single ping of the every-minute watch.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PulseReply {
+    /// Not possible, for example no known router. Not the same as lost.
+    NotTried,
+    Lost,
+    Ms(f64),
+}
+
+/// The every-minute watch between the checks: one ping to each point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pulse {
+    /// Unix time in milliseconds (UTC).
+    pub at_ms: i64,
+    pub gateway: PulseReply,
+    pub isp_hop: PulseReply,
+    /// A fixed, well-known address, so that values stay comparable.
+    pub internet: PulseReply,
+}
+
+/// One point within one time bucket.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PulseStats {
+    /// Without `NotTried`.
+    pub sent: u32,
+    pub lost: u32,
+    pub median_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub max_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PulseBucket {
+    pub start_ms: i64,
+    pub gateway: PulseStats,
+    pub isp_hop: PulseStats,
+    pub internet: PulseStats,
+}
+
+/// At least two lost pings to the internet in a row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Outage {
+    /// First and last lost ping. The true limits are up to a minute further out.
+    pub first_lost_ms: i64,
+    pub last_lost_ms: i64,
+    pub lost_pings: u32,
+    /// The own router did not answer either, so the home network was the problem.
+    /// `None`: the router was not tried or never answers pings.
+    pub gateway_lost: Option<bool>,
+}
+
+/// `GET /api/pulses?from=<ms>&to=<ms>` (both optional, inclusive).
+/// The server picks the bucket size so that there are at most 2000 buckets.
+/// Empty buckets are left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiPulses {
+    pub bucket_ms: i64,
+    pub buckets: Vec<PulseBucket>,
+    pub outages: Vec<Outage>,
+}
