@@ -1,0 +1,30 @@
+# Plan
+
+| Step | Delivers | Requirements | State |
+|---|---|---|---|
+| 1 | Workspace, data model, documents | REQ-016 | done |
+| 2a | Measurement engine | REQ-003, 004, 005, 008, 010, 011 | in progress |
+| 2b | Storage, schedule, command line, server, demo data | REQ-001, 002, 006, 007, 009, 011, 015 | in progress |
+| 2c | Analysis and dashboard | REQ-009, 010, 012, 013, 014 | in progress |
+| 2d | Pipeline: `localPipeline.sh`, CI, release workflow | REQ-016 | in progress |
+| 3 | Review in a fresh context, merge, one real check | all | open |
+| 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | open |
+| 5 | Documents match the program; first release after the owner's yes | all | open |
+
+## Risks
+
+- Small transfers measure fast lines less exactly. Answer: fine sampling, medians, a changeable limit.
+- Public test servers can go away. Answer: several servers; an error is stored as an error.
+- Wifi drivers and provider routers do not reveal everything. Answer: "not measured".
+
+## Feedback log
+
+| Date | Wish | Handled in |
+|---|---|---|
+| 2026-12-26 | Hourly check, SQLite file, 100 MB limit, dashboard | steps 2a to 2c |
+| 2026-12-26 | All in Rust | D-001 |
+| 2026-12-26 | 20 MiB up, 10 MiB down | D-004 |
+| 2026-12-26 | Store the test server, group by it | D-005 |
+| 2026-12-26 | Find out why it jitters | REQ-010 |
+| 2026-12-26 | One ping a minute | D-006 |
+| 2026-12-26 | Repository on GitHub, working rules taken over | step 1, D-008 |

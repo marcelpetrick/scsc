@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! What one speed check records.
 
 use serde::{Deserialize, Serialize};

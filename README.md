@@ -15,4 +15,8 @@ SCSC checks your internet connection about once an hour, keeps the results in on
 
 A check transfers at most 10 MiB down and 20 MiB up by default. Results stay on your computer. The checks themselves contact public test servers, and ipinfo.io for the name of the provider; that lookup can be turned off.
 
-Everything is written in Rust, the dashboard as WebAssembly. See [docs/architecture.md](docs/architecture.md).
+Everything is written in Rust, the dashboard as WebAssembly. See the [architecture](docs/architecture.md), the [requirements](docs/requirements.md) and the [plan](docs/plan.md).
+
+## License
+
+GNU General Public License v3.0 or later, see [LICENSE](LICENSE).

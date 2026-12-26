@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! What the next check will do. Built at random so that no two checks look alike.
 
 use std::time::Duration;
