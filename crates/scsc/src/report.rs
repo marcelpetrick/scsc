@@ -21,6 +21,17 @@ pub fn local_time(ms: i64) -> String {
     }
 }
 
+/// Text that may come from outside, such as the name of the provider: on one line, and
+/// without sequences that control the terminal.
+fn clean(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+/// Prints one line to stderr. The reason of an error may hold a path or stored text.
+pub fn warn(line: &str) {
+    let _ = writeln!(std::io::stderr(), "scsc: {}", clean(line));
+}
+
 /// Where the messages of `scsc run` go.
 #[derive(Debug, Clone, Copy)]
 pub struct Terminal {
@@ -41,7 +52,7 @@ impl Terminal {
     }
 
     pub fn warn(self, line: &str) {
-        let _ = writeln!(std::io::stderr(), "scsc: {line}");
+        warn(line);
     }
 
     /// One line per check. Never the wifi name: logs get copied into bug reports.
@@ -59,9 +70,9 @@ impl Terminal {
             let _ = write!(line, "   computer busy: {}", name(&m.load_reason));
         }
         if let Some(error) = &m.error {
-            let _ = write!(line, "   {error}");
+            let _ = write!(line, "   {}", clean(error));
         }
-        self.status(m.status) + &line.replace(char::is_control, " ")
+        self.status(m.status) + &line
     }
 
     fn status(self, s: Status) -> String {
@@ -122,10 +133,10 @@ pub fn summary(m: &Measurement) -> String {
         ),
     ];
     if m.under_load {
-        rows.push(("Busy", name(&m.load_reason).to_string()));
+        rows.push(("Busy", name(&m.load_reason)));
     }
     if let Some(error) = &m.error {
-        rows.push(("Problem", error.clone()));
+        rows.push(("Problem", clean(error)));
     }
     rows.iter()
         .map(|(title, text)| format!("  {title:<11} {text}\n"))
@@ -175,8 +186,8 @@ fn value(v: Option<f64>, unit: &str) -> String {
     v.map_or("not measured".into(), |v| format!("{v:.1} {unit}"))
 }
 
-fn name(text: &Option<String>) -> &str {
-    text.as_deref().unwrap_or("unknown")
+fn name(text: &Option<String>) -> String {
+    clean(text.as_deref().unwrap_or("unknown"))
 }
 
 #[cfg(test)]
@@ -248,6 +259,38 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn text_from_outside_cannot_control_the_terminal() {
+        let mut m = full(0).measurement;
+        m.under_load = true;
+        let lines = summary(&m).lines().count();
+        let clean = serde_json::to_value(&m).unwrap();
+        let mut tried = 0;
+        for (field, _) in clean
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|f| f.1.is_string())
+        {
+            let mut json = clean.clone();
+            json[field] = "Zoë\x1b[2J\r\n\u{9b}31m 日本 🛜".into();
+            // Fields with a fixed list of values cannot hold it.
+            let Ok(m) = serde_json::from_value::<Measurement>(json) else {
+                continue;
+            };
+            tried += 1;
+            for text in [summary(&m), PLAIN.check_line(&m) + "\n"] {
+                let control = |c: char| c.is_control() && c != '\n';
+                assert!(!text.contains(control), "{field}: {text:?}");
+            }
+            assert_eq!(summary(&m).lines().count(), lines, "{field}");
+            assert_eq!(PLAIN.check_line(&m).lines().count(), 1, "{field}");
+        }
+        assert!(tried >= 5, "{tried}");
+        m.isp = Some("Zoë\x1b[2J 日本".into());
+        assert!(summary(&m).contains("provider Zoë [2J 日本\n"));
     }
 
     #[test]

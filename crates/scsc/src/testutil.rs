@@ -129,3 +129,109 @@ pub fn pulser() -> Ping {
         }
     })
 }
+
+/// The steps to the file formats 1 to 3, as v0.1.0 wrote them. Files like these exist on the
+/// computers of users: never change an entry, only append.
+pub const RELEASED_FORMATS: [&str; 3] = [
+    "
+CREATE TABLE measurements (
+    id INTEGER PRIMARY KEY,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER NOT NULL,
+    utc_offset_min INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    hostname TEXT NOT NULL,
+    os TEXT NOT NULL,
+    conn_type TEXT NOT NULL,
+    interface TEXT,
+    ssid TEXT,
+    wifi_signal_dbm REAL,
+    wifi_freq_mhz INTEGER,
+    wifi_width_mhz INTEGER,
+    wifi_ap TEXT,
+    wifi_roamed INTEGER,
+    wifi_power_save INTEGER,
+    wifi_retry_pct REAL,
+    wifi_channel_busy_pct REAL,
+    link_speed_mbps REAL,
+    vpn_active INTEGER NOT NULL,
+    isp TEXT,
+    asn INTEGER,
+    country TEXT,
+    ping_target TEXT,
+    ping_ms REAL,
+    ping_min_ms REAL,
+    ping_max_ms REAL,
+    ping_jitter_ms REAL,
+    packet_loss_pct REAL,
+    loaded_ping_ms REAL,
+    loaded_ping_up_ms REAL,
+    gateway_ping_ms REAL,
+    gateway_jitter_ms REAL,
+    gateway_loss_pct REAL,
+    gateway_loaded_ping_ms REAL,
+    isp_hop_ping_ms REAL,
+    isp_hop_jitter_ms REAL,
+    isp_hop_loss_pct REAL,
+    dns_ms REAL,
+    tcp_connect_ms REAL,
+    ip_version INTEGER,
+    tcp_retrans_pct REAL,
+    interface_errors INTEGER,
+    download_mbps REAL,
+    download_jitter_mbps REAL,
+    download_bytes INTEGER,
+    download_ms INTEGER,
+    download_server TEXT,
+    upload_mbps REAL,
+    upload_jitter_mbps REAL,
+    upload_bytes INTEGER,
+    upload_ms INTEGER,
+    upload_server TEXT,
+    cpu_pct REAL,
+    load1 REAL,
+    cpu_count INTEGER,
+    mem_used_pct REAL,
+    background_rx_mbps REAL,
+    background_tx_mbps REAL,
+    on_battery INTEGER,
+    under_load INTEGER NOT NULL,
+    load_reason TEXT
+);
+CREATE INDEX measurements_started ON measurements (started_at_ms);
+-- phase: 0 = download, 1 = upload
+CREATE TABLE samples (
+    measurement_id INTEGER NOT NULL REFERENCES measurements (id) ON DELETE CASCADE,
+    phase INTEGER NOT NULL CHECK (phase IN (0, 1)),
+    t_ms INTEGER NOT NULL,
+    mbps REAL NOT NULL,
+    PRIMARY KEY (measurement_id, phase, t_ms)
+) WITHOUT ROWID;
+-- point: 0 = gateway, 1 = first router of the provider, 2 = server; rtt_ms NULL = no reply
+CREATE TABLE ping_samples (
+    measurement_id INTEGER NOT NULL REFERENCES measurements (id) ON DELETE CASCADE,
+    point INTEGER NOT NULL CHECK (point IN (0, 1, 2)),
+    t_ms INTEGER NOT NULL,
+    rtt_ms REAL,
+    PRIMARY KEY (measurement_id, point, t_ms)
+) WITHOUT ROWID;
+-- Checks that have begun but are not stored yet
+CREATE TABLE started (at_ms INTEGER PRIMARY KEY);
+-- Round trips in microseconds; -1 = lost, NULL = not tried
+CREATE TABLE pulses (
+    at_ms INTEGER PRIMARY KEY,
+    gateway INTEGER,
+    isp_hop INTEGER,
+    internet INTEGER
+);
+",
+    "CREATE TABLE settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;",
+    "
+ALTER TABLE measurements ADD COLUMN gateway_loaded_ping_up_ms REAL;
+UPDATE measurements SET
+    gateway_loaded_ping_up_ms = CASE WHEN download_mbps IS NULL THEN gateway_loaded_ping_ms END,
+    gateway_loaded_ping_ms = CASE WHEN upload_mbps IS NULL THEN gateway_loaded_ping_ms END
+WHERE gateway_loaded_ping_ms IS NOT NULL;
+",
+];

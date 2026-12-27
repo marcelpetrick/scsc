@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use scsc::collector::now_ms;
@@ -47,24 +47,31 @@ impl Running {
         (running, line.trim_end().to_string(), stdout)
     }
 
-    fn terminate(mut self, signal: &str) {
-        let pid = self.0.id().to_string();
+    fn terminate(self, signal: &str) {
+        let status = self.end(signal);
+        assert!(status.success(), "{status}");
+    }
+
+    /// Sends the signal and waits for the end.
+    fn end(mut self, signal: &str) -> ExitStatus {
+        let pid = self.0.id();
+        // The pids 0 and 1 are not children.
+        assert!(pid > 1);
         assert!(
             Command::new("kill")
-                .args([signal, &pid])
+                .args([signal, &pid.to_string()])
                 .status()
                 .unwrap()
                 .success()
         );
         let begin = Instant::now();
-        let status = loop {
+        loop {
             if let Some(status) = self.0.try_wait().unwrap() {
-                break status;
+                return status;
             }
             assert!(begin.elapsed() < Duration::from_secs(3), "does not end");
             std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(status.success(), "{status}");
+        }
     }
 }
 
@@ -171,6 +178,48 @@ fn demo_writes_a_new_file_only() {
     let nowhere = dir.path().join("no/such/demo.db");
     let out = output(&["demo", nowhere.to_str().unwrap()]);
     assert!(text(&out.stderr).contains("cannot create"));
+}
+
+#[test]
+fn demo_that_fails_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("demo.db");
+    // A directory in the place of the write-ahead log: the file cannot be used.
+    let obstacle = dir.path().join("demo.db-wal");
+    std::fs::create_dir(&obstacle).unwrap();
+    let failed = output(&["demo", db.to_str().unwrap()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("database error"));
+    assert!(!db.exists());
+    std::fs::remove_dir(&obstacle).unwrap();
+    assert!(output(&["demo", db.to_str().unwrap()]).status.success());
+}
+
+#[test]
+fn errors_do_not_control_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("my\x1b[2J\nnotes.txt");
+    std::fs::write(&notes, "my notes").unwrap();
+    let out = output(&["run", "--db", notes.to_str().unwrap()]);
+    let error = text(&out.stderr);
+    assert!(error.contains("my [2J notes.txt is not"), "{error:?}");
+}
+
+#[test]
+fn ctrl_c_works_while_the_database_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    database_of_this_hour(&db);
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let child = scsc(&["run", "--no-watch", "--db", db.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let running = Running(child);
+    // Time to get to the lock, for which it waits up to ten seconds.
+    std::thread::sleep(Duration::from_millis(500));
+    running.end("-INT");
 }
 
 #[test]

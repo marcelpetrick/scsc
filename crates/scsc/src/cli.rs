@@ -14,6 +14,7 @@ use std::thread;
 
 use clap::{Args, Parser, Subcommand};
 use jiff::tz::TimeZone;
+use scsc_core::Status;
 
 use crate::collector::{
     CheckLock, Collector, CollectorLock, Engine, Stop, System, guarded, now_ms,
@@ -28,6 +29,16 @@ type Outcome = Result<(), Box<dyn Error>>;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEMO_SEED: u64 = 1;
+const RUN_EXIT_CODES: &str = "\
+Exit codes:
+  0  ended by Ctrl-C, and all results are stored
+  1  could not start, or results are lost
+  2  wrong options";
+const ONCE_EXIT_CODES: &str = "\
+Exit codes:
+  0  measured, at least in part
+  1  no check, nothing measured, or the result could not be stored
+  2  wrong options";
 const BROWSER_OPENER: &str = if cfg!(target_os = "macos") {
     "open"
 } else if cfg!(windows) {
@@ -52,8 +63,10 @@ struct Cli {
 enum Task {
     /// Collect in this terminal until Ctrl-C: one check per hour at a random moment, and
     /// one ping per minute
+    #[command(after_help = RUN_EXIT_CODES)]
     Run(RunArgs),
     /// Do one check now and print the result
+    #[command(after_help = ONCE_EXIT_CODES)]
     Once {
         /// Only print the result
         #[arg(long, conflicts_with = "max_mb")]
@@ -109,17 +122,21 @@ struct CheckArgs {
 }
 
 impl CheckArgs {
-    /// Opens the database for writing. Tells when the wanted limit will cost data.
-    fn open(&self, db: &Path) -> Result<Store, Box<dyn Error>> {
-        let store = Store::open(db, self.max_mb.map(|mb| mb * 1_000_000))?;
+    /// Stores the wanted size limit and tells when it will cost data. Only for a command that
+    /// nothing can refuse any more: a running collector follows the new limit at once.
+    fn apply_limit(&self, store: &Store) -> Outcome {
+        let Some(mb) = self.max_mb else {
+            return Ok(());
+        };
+        store.set_limit(mb * 1_000_000)?;
         let info = store.info()?;
-        if self.max_mb.is_some() && info.size_bytes >= info.max_bytes {
+        if info.size_bytes >= info.max_bytes {
             print(&format!(
                 "The database has {}. Each stored check deletes the oldest 10 % until it fits.\n",
                 report::size(&info)
             ));
         }
-        Ok(store)
+        Ok(())
     }
 
     fn limits(&self) -> Limits {
@@ -135,7 +152,7 @@ pub fn main(engine: Engine) -> ExitCode {
     match run(Cli::parse(), engine) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "scsc: {e}");
+            report::warn(&e.to_string());
             ExitCode::FAILURE
         }
     }
@@ -168,38 +185,45 @@ fn default_db(xdg_data: Option<OsString>, home: Option<PathBuf>) -> Option<PathB
 }
 
 fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
-    let stop = stop_on_signal()?;
-    let store = args.check.open(db)?;
+    let store = Store::open(db, None)?;
     let _lock = CollectorLock::acquire(db)?
         .ok_or_else(|| format!("another collector is running for {}", db.display()))?;
+    let dashboard = match args.serve {
+        true => Some(Dashboard::start(db.into(), args.port)?),
+        false => None,
+    };
+    args.check.apply_limit(&store)?;
+    let max_bytes = store.limit()?;
+    // Not earlier: all of the above may wait for the database, and Ctrl-C must end that too.
+    let stop = stop_on_signal()?;
     let limits = args.check.limits();
     print(&format!(
         "SCSC collects into {}\n\
          Limits: {} MB for the database, {} MiB down and {} MiB up per check\n",
         db.display(),
-        store.limit()? / 1_000_000,
+        max_bytes / 1_000_000,
         args.check.max_down_mib,
         args.check.max_up_mib,
     ));
-    let dashboard = match args.serve {
-        true => Some(start_dashboard(db.into(), args.port)?),
-        false => None,
-    };
+    if let Some(dashboard) = &dashboard {
+        tell_address(dashboard);
+    }
     print("Ctrl-C ends the program.\n");
     let watch = !args.no_watch;
     let system = System::new(engine, stop, watch, Terminal::detect());
-    let checks = Collector::new(system, store, limits, watch, fastrand::Rng::new()).run();
+    let mut collector = Collector::new(system, store, limits, watch, fastrand::Rng::new());
+    let checks = collector.run();
     if let Some(dashboard) = dashboard {
         dashboard.stop();
     }
     print(&format!("\nGoodbye. Checks in this run: {checks}\n"));
-    Ok(())
+    Ok(collector.all_stored()?)
 }
 
 fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
     // Open first: better no check than one whose result is lost.
     let mut store = match keep {
-        true => Some(args.open(db)?),
+        true => Some(Store::open(db, None)?),
         false => None,
     };
     // Without a database there is no collector either.
@@ -209,9 +233,10 @@ fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
     };
     let began = now_ms();
     if let Some(store) = &mut store {
+        args.apply_limit(store)?;
         store.begin_check(began)?;
     }
-    note("checking, this takes up to a minute");
+    report::warn("checking, this takes up to a minute");
     let plan = Plan::random(&mut fastrand::Rng::new(), &args.limits());
     let Some(outcome) = guarded(engine.measure, &plan, &AtomicBool::new(false)) else {
         return Err("the check ended without a result".into());
@@ -223,15 +248,19 @@ fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
             print(&format!("{line}\n"));
         }
         if let Some(warning) = cleanup.warning {
-            note(&warning);
+            report::warn(&warning);
         }
     }
-    Ok(())
+    match outcome.measurement.status {
+        Status::Failed => Err("the check failed: nothing was measured".into()),
+        Status::Ok | Status::Partial => Ok(()),
+    }
 }
 
 fn serve(db: PathBuf, port: u16, open: bool) -> Outcome {
     let stop = stop_on_signal()?;
-    let dashboard = start_dashboard(db, port)?;
+    let dashboard = Dashboard::start(db, port)?;
+    tell_address(&dashboard);
     if open {
         open_browser(dashboard.url());
     }
@@ -240,10 +269,8 @@ fn serve(db: PathBuf, port: u16, open: bool) -> Outcome {
     Ok(())
 }
 
-fn start_dashboard(db: PathBuf, port: u16) -> Result<Dashboard, String> {
-    let dashboard = Dashboard::start(db, port)?;
+fn tell_address(dashboard: &Dashboard) {
     print(&format!("Dashboard: {}\n", dashboard.url()));
-    Ok(dashboard)
 }
 
 fn status(db_path: &Path) -> Outcome {
@@ -302,6 +329,15 @@ fn write_demo(file: &Path) -> Outcome {
         }
         .into());
     }
+    let filled = fill_demo(file);
+    if filled.is_err() {
+        // It is ours and of no use, and the next try needs the name.
+        let _ = fs::remove_file(file);
+    }
+    filled
+}
+
+fn fill_demo(file: &Path) -> Outcome {
     let demo = demo::generate(now_ms(), &TimeZone::system(), DEMO_SEED);
     let mut store = Store::open(file, None)?;
     store.insert_all(&demo.checks)?;
@@ -326,7 +362,7 @@ fn open_browser(url: String) {
     // In a thread, because some openers stay until the browser is closed.
     thread::spawn(move || {
         if let Err(e) = Command::new(program).arg(&url).status() {
-            note(&format!(
+            report::warn(&format!(
                 "cannot open the browser ({e}); open {url} yourself"
             ));
         }
@@ -336,10 +372,6 @@ fn open_browser(url: String) {
 /// Output to a closed pipe is no reason to crash.
 fn print(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
-}
-
-fn note(text: &str) {
-    let _ = writeln!(std::io::stderr(), "scsc: {text}");
 }
 
 #[cfg(test)]
@@ -483,5 +515,56 @@ mod tests {
         run(parse(&line).unwrap(), engine()).unwrap();
         let count = |db: Db| db.info().unwrap().count;
         assert_eq!(Db::open_read_only(&db).unwrap().map(count), Some(2));
+    }
+
+    #[test]
+    fn refused_command_leaves_the_size_limit_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        drop(Store::open(&db, Some(77_000_000)).unwrap());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let serve = format!("run --serve --port {}", port.local_addr().unwrap().port());
+        for (command, lock, reason) in [
+            ("once", "a.db.check.lock", "a check is running"),
+            ("run", "a.db.lock", "another collector is running"),
+            (&serve, "not-locked", "is in use"),
+        ] {
+            let held = fs::File::create(dir.path().join(lock)).unwrap();
+            held.lock().unwrap();
+            let line = format!("scsc {command} --max-mb 1 --db {}", db.display());
+            let error = run(parse(&line).unwrap(), engine()).unwrap_err();
+            let limit = Db::open_read_only(&db).unwrap().unwrap().limit().unwrap();
+            assert_eq!(limit, 77_000_000, "{command}");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn check_that_measured_nothing_is_stored_and_ends_with_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let offline = Engine {
+            measure: |_, _| Some(testutil::empty(now_ms())),
+            ..engine()
+        };
+        for options in ["", " --no-store"] {
+            let line = format!("scsc once --db {}{options}", db.display());
+            let error = run(parse(&line).unwrap(), offline).unwrap_err();
+            assert!(error.to_string().contains("nothing was measured"));
+        }
+        let db = Db::open_read_only(&db).unwrap().unwrap();
+        assert_eq!(db.last().unwrap().unwrap().status, Status::Failed);
+        assert_eq!(db.info().unwrap().count, 1);
+        assert!(db.interrupted().unwrap().is_empty());
+    }
+
+    #[test]
+    fn help_explains_the_exit_codes() {
+        for command in ["run", "once"] {
+            let help = parse(&format!("scsc {command} --help")).unwrap_err();
+            let help = help.to_string();
+            assert!(help.contains("Exit codes:\n  0  "), "{help}");
+            assert!(help.contains("\n  1  ") && help.contains("\n  2  "));
+        }
     }
 }

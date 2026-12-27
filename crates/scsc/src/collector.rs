@@ -163,15 +163,21 @@ pub struct Collector<H> {
     /// The last database problem, so that it is told once and not every minute.
     trouble: Option<String>,
     announced: bool,
-    /// Start marks from before this belong to others.
-    began_ms: i64,
-    recovered: bool,
+    /// Another check holds the lock, and that has been told.
+    waits_for_other: bool,
+    /// Start marks of checks that this run made or has taken care of already.
+    known_marks: Vec<i64>,
     checks: usize,
+    /// Results that memory had no room for.
+    lost_checks: usize,
+    lost_pulses: usize,
 }
 
 impl<H: Host> Collector<H> {
     pub fn new(host: H, store: Store, limits: Limits, watch: bool, mut rng: fastrand::Rng) -> Self {
         let now = host.now_ms();
+        // From here on Ctrl-C must not wait long. It fails only for a time that is too long.
+        let _ = store.set_patience(DATABASE_PATIENCE);
         let gateway_answers = store.gateway_answers(now, now).unwrap_or(false);
         Self {
             host,
@@ -186,38 +192,62 @@ impl<H: Host> Collector<H> {
             retry_at: i64::MIN,
             trouble: None,
             announced: false,
-            began_ms: now,
-            recovered: false,
+            waits_for_other: false,
+            known_marks: Vec::new(),
             checks: 0,
+            lost_checks: 0,
+            lost_pulses: 0,
         }
     }
 
     /// Runs until the host says stop. Returns the number of checks. Call it only while
     /// holding the `CollectorLock`.
     pub fn run(&mut self) -> usize {
-        let patience = self.store.set_patience(DATABASE_PATIENCE);
-        self.note_database("prepare the database", patience);
         while !self.step() {}
         self.receive_pulses();
         self.retry_at = i64::MIN;
         self.store_waiting();
-        if !self.unstored.is_empty() {
-            let n = self.unstored.len();
-            self.host.warn(&format!("{n} check(s) could not be stored"));
-        }
         self.checks
     }
 
-    /// Checks that were cut off by a crash or by the end of the program are failed checks,
-    /// not missing ones.
-    fn recover(&mut self) {
-        let interrupted = self.store.interrupted();
-        let Some(interrupted) = self.note_database("look for interrupted checks", interrupted)
-        else {
+    /// An error when results are lost with the end of the program.
+    pub fn all_stored(&self) -> Result<(), String> {
+        let checks = self.lost_checks + self.unstored.len();
+        let pings = self.lost_pulses + self.unstored_pulses.len();
+        match checks + pings {
+            0 => Ok(()),
+            _ => Err(format!(
+                "{checks} check(s) and {pings} ping(s) could not be stored"
+            )),
+        }
+    }
+
+    /// Tells once when another check is running. When none is, looks for interrupted ones.
+    fn look_for_other_checks(&mut self) {
+        // Held while the marks are read, so that no other check can begin in between.
+        let lock = CheckLock::try_acquire(self.store.path());
+        if matches!(lock, Ok(None)) {
+            if !std::mem::replace(&mut self.waits_for_other, true) {
+                self.host.log(
+                    "Another check is running (scsc once). No checks and no pings until it ends.",
+                );
+            }
             return;
-        };
-        self.recovered = true;
-        for began in interrupted.into_iter().filter(|&b| b <= self.began_ms) {
+        }
+        self.waits_for_other = false;
+        self.recover();
+    }
+
+    /// Checks that were cut off by a crash or by the end of their program are failed checks,
+    /// not missing ones. Call it only while no other check is running.
+    fn recover(&mut self) {
+        // No message about an error: planning the next check reads the same table and tells it.
+        let interrupted = self.store.interrupted().unwrap_or_default();
+        for began in interrupted {
+            if self.known_marks.contains(&began) {
+                continue;
+            }
+            self.known_marks.push(began);
             let time = report::local_time(began);
             self.host.log(&format!(
                 "The check of {time} was interrupted; it counts as failed."
@@ -230,10 +260,7 @@ impl<H: Host> Collector<H> {
     /// True when the program should end.
     fn step(&mut self) -> bool {
         self.receive_pulses();
-        // The mark of a check that still runs somewhere is not an interrupted one.
-        if !self.recovered && !check_runs(self.store.path()) {
-            self.recover();
-        }
+        self.look_for_other_checks();
         self.store_waiting();
         let now = self.host.now_ms();
         let action = self.scheduler.tick(now);
@@ -288,6 +315,7 @@ impl<H: Host> Collector<H> {
 
     fn check(&mut self, now: i64) -> bool {
         self.scheduler.started(now);
+        self.known_marks.push(now);
         let begun = self.store.begin_check(now);
         self.note_database("write down the start of the check", begun);
         let plan = Plan::random(&mut self.rng, &self.limits);
@@ -301,6 +329,7 @@ impl<H: Host> Collector<H> {
         self.unstored.push((now, outcome));
         if self.unstored.len() > MAX_UNSTORED {
             self.unstored.remove(0);
+            self.lost_checks += 1;
             self.host
                 .warn("the oldest check that waited for the database is lost");
         }
@@ -320,6 +349,7 @@ impl<H: Host> Collector<H> {
             .len()
             .saturating_sub(MAX_UNSTORED_PULSES);
         self.unstored_pulses.drain(..too_many);
+        self.lost_pulses += too_many;
     }
 
     /// Whatever cannot be stored stays in memory for the next try.
@@ -410,6 +440,36 @@ impl System {
             terminal,
         }
     }
+
+    /// Runs the check in this new thread.
+    fn check_in(&mut self, thread: thread::Builder, plan: &Plan) -> Option<Outcome> {
+        let (measure, plan) = (self.measure, plan.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        // In its own thread, so that the program can end even if the check hangs.
+        let worker = match thread.spawn(move || guarded(measure, &plan, &flag)) {
+            Ok(worker) => worker,
+            // No room for a thread now. The next check may have it.
+            Err(e) => {
+                let reason = format!("the check could not start: {e}");
+                return Some(failed::outcome(now_ms(), now_ms(), reason));
+            }
+        };
+        while !worker.is_finished() {
+            if self.stop.wait(Duration::from_millis(50)) {
+                cancel.store(true, Ordering::Relaxed);
+                let end = Instant::now() + GRACE;
+                while !worker.is_finished() && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                break;
+            }
+        }
+        if !worker.is_finished() {
+            return None;
+        }
+        worker.join().ok().flatten()
+    }
 }
 
 /// Runs a check. A panic in it becomes a failed check.
@@ -437,25 +497,7 @@ impl Host for System {
     }
 
     fn check(&mut self, plan: &Plan) -> Option<Outcome> {
-        let (measure, plan) = (self.measure, plan.clone());
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        // In its own thread, so that the program can end even if the check hangs.
-        let worker = thread::spawn(move || guarded(measure, &plan, &flag));
-        while !worker.is_finished() {
-            if self.stop.wait(Duration::from_millis(50)) {
-                cancel.store(true, Ordering::Relaxed);
-                let end = Instant::now() + GRACE;
-                while !worker.is_finished() && Instant::now() < end {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                break;
-            }
-        }
-        if !worker.is_finished() {
-            return None;
-        }
-        worker.join().ok().flatten()
+        self.check_in(thread::Builder::new(), plan)
     }
 
     fn start_pulse(&mut self) {
@@ -771,13 +813,26 @@ mod tests {
             .filter(|w| w.contains("is lost"))
             .count();
         assert_eq!(lost, 2);
-        assert!(
-            c.host
-                .warnings
-                .last()
-                .unwrap()
-                .contains("48 check(s) could not be stored")
+        // Also those that memory had no room for.
+        let error = c.all_stored().unwrap_err();
+        assert_eq!(error, "50 check(s) and 0 ping(s) could not be stored");
+    }
+
+    #[test]
+    fn pings_that_could_not_be_stored_are_an_error_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = collector(dir.path(), fake(1), true);
+        c.store.break_inserts(true);
+        c.run();
+        let error = c.all_stored().unwrap_err();
+        let pings = c.host.pulses.len();
+        assert_eq!(
+            error,
+            format!("1 check(s) and {pings} ping(s) could not be stored")
         );
+        c.store.break_inserts(false);
+        c.run();
+        assert_eq!(c.all_stored(), Ok(()));
     }
 
     #[test]
@@ -965,8 +1020,76 @@ mod tests {
             // The mark belonged to a living process.
             let text = c.host.logs.join("\n");
             assert!(!text.contains("interrupted"), "{text}");
+            // Said once, not in each of the 80 minutes.
+            assert_eq!(text.matches("Another check is running").count(), 1);
             assert_eq!(c.store.info().unwrap().count, 4);
         }
+    }
+
+    #[test]
+    fn check_by_hand_that_was_cut_off_is_stored_in_the_same_run() {
+        for watch in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db");
+            let mut host = fake(5);
+            let mut cut_off = None;
+            host.disturb = Some(Box::new(move |now| {
+                if cut_off.is_none() && now >= T0 + 2 * HOUR {
+                    cut_off = Some(now);
+                    // Its lock is free again, as after Ctrl-C.
+                    let mut store = Store::open(&path, None).unwrap();
+                    store.begin_check(now).unwrap();
+                }
+            }));
+            let mut c = collector(dir.path(), host, watch);
+            c.run();
+            assert!(c.store.interrupted().unwrap().is_empty());
+            let all = c.store.range(None, None).unwrap();
+            let reasons: Vec<_> = all.iter().filter_map(|m| m.error.as_deref()).collect();
+            let interrupted = reasons.iter().filter(|r| **r == "interrupted").count();
+            assert_eq!(interrupted, 1);
+            let hours: Vec<i64> = all.iter().map(|m| (m.started_at_ms - T0) / HOUR).collect();
+            assert_eq!(hours, [0, 1, 2, 3, 4]);
+            let text = c.host.logs.join("\n");
+            assert_eq!(text.matches("was interrupted").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn check_that_waits_for_the_database_is_not_an_interrupted_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = collector(dir.path(), fake(50), false);
+        c.store.begin_check(T0 - 1).unwrap();
+        // The start of a check can be written down, but not its result.
+        let other = rusqlite::Connection::open(dir.path().join("t.db")).unwrap();
+        other
+            .execute_batch(
+                "CREATE TRIGGER broken BEFORE INSERT ON measurements
+                    BEGIN SELECT RAISE(ABORT, 'broken'); END",
+            )
+            .unwrap();
+        c.run();
+        assert_eq!(c.store.interrupted().unwrap().len(), 51);
+        assert_eq!(c.unstored.len(), MAX_UNSTORED);
+        let text = c.host.logs.join("\n");
+        assert_eq!(text.matches("was interrupted").count(), 1, "{text}");
+        other.execute_batch("DROP TRIGGER broken").unwrap();
+        c.run();
+        assert_eq!(c.store.info().unwrap().count, 48);
+    }
+
+    #[test]
+    fn check_without_a_thread_is_a_failed_check() {
+        let engine = Engine {
+            measure: |_, _| Some(full(5)),
+            pulser,
+        };
+        // No computer has room for such a stack.
+        let thread = thread::Builder::new().stack_size(1 << 60);
+        let outcome = system(engine, Arc::default(), false).check_in(thread, &plan());
+        let m = outcome.unwrap().measurement;
+        assert_eq!(m.status, scsc_core::Status::Failed);
+        assert!(m.error.unwrap().starts_with("the check could not start: "));
     }
 
     #[test]

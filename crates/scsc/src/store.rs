@@ -531,7 +531,8 @@ impl Store {
         Ok(store)
     }
 
-    fn set_limit(&self, max_bytes: u64) -> Result<()> {
+    /// The largest size this database may have, from now on and for every program.
+    pub fn set_limit(&self, max_bytes: u64) -> Result<()> {
         let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
         let sql = "INSERT OR REPLACE INTO settings (name, value) VALUES ('max_bytes', ?1)";
         self.conn.execute(sql, [max_bytes])?;
@@ -975,7 +976,7 @@ fn read_enum<T: DeserializeOwned>(r: &Row<'_>, column: &str) -> rusqlite::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{empty, full};
+    use crate::testutil::{RELEASED_FORMATS, empty, full};
 
     const NO_LIMIT: Option<u64> = Some(u64::MAX);
     const SMALL: Option<u64> = Some(1);
@@ -1546,17 +1547,44 @@ mod tests {
         .unwrap();
     }
 
+    /// A file as a released version left it.
+    fn released_file(path: &Path, version: usize) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        for step in &RELEASED_FORMATS[..version] {
+            conn.execute_batch(step).unwrap();
+        }
+        conn.pragma_update(None, "application_id", 0x5343_5343)
+            .unwrap();
+        conn.pragma_update(None, "user_version", version as i64)
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn released_formats_are_never_changed_and_become_the_current_one() {
+        assert_eq!(MIGRATIONS[..RELEASED_FORMATS.len()], RELEASED_FORMATS);
+        let layout = |store: &Store| -> Vec<(String, Option<String>)> {
+            let sql = "SELECT name, sql FROM sqlite_schema ORDER BY name";
+            let mut stmt = store.conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let new = Store::open(&dir.path().join("new.db"), None).unwrap();
+        for version in 1..=RELEASED_FORMATS.len() {
+            let path = dir.path().join(format!("{version}.db"));
+            insert_old(&released_file(&path, version), 5, Some(1.0), Some(1.0));
+            let store = Store::open(&path, None).unwrap();
+            assert_eq!(layout(&store), layout(&new), "format {version}");
+            assert_eq!(store.starts_since(0).unwrap(), [5]);
+        }
+    }
+
     #[test]
     fn a_router_ping_of_both_directions_is_not_taken_for_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
-        let conn = Connection::open(&path).unwrap();
-        for step in &MIGRATIONS[..2] {
-            conn.execute_batch(step).unwrap();
-        }
-        conn.pragma_update(None, "application_id", APPLICATION_ID)
-            .unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
+        let conn = released_file(&path, 2);
         insert_old(&conn, 1, Some(90.0), Some(20.0));
         insert_old(&conn, 2, Some(90.0), None);
         insert_old(&conn, 3, None, Some(20.0));
@@ -1580,11 +1608,7 @@ mod tests {
     fn database_without_settings_is_readable_and_gets_them_when_opened() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(SCHEMA_V1).unwrap();
-        conn.pragma_update(None, "application_id", APPLICATION_ID)
-            .unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        let conn = released_file(&path, 1);
         insert_old(&conn, 5, Some(1.0), Some(1.0));
         drop(conn);
         let old = Db::open_read_only(&path).unwrap().unwrap().info().unwrap();
