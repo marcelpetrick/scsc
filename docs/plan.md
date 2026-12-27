@@ -3,13 +3,13 @@
 | Step | Delivers | Requirements | State |
 |---|---|---|---|
 | 1 | Workspace, data model, documents | REQ-016 | done |
-| 2a | Measurement engine | REQ-003, 004, 005, 008, 010, 011 | in progress |
-| 2b | Storage, schedule, command line, server, demo data | REQ-001, 002, 006, 007, 009, 011, 015 | in progress |
-| 2c | Analysis and dashboard | REQ-009, 010, 012, 013, 014 | in progress |
-| 2d | Pipeline: `localPipeline.sh`, CI, release workflow | REQ-016 | in progress |
-| 3 | Review in a fresh context, merge, one real check | all | open |
-| 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | open |
-| 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | open |
+| 2a | Measurement engine | REQ-003, 004, 005, 008, 010, 011 | done |
+| 2b | Storage, schedule, command line, server, demo data | REQ-001, 002, 006, 007, 009, 011, 015 | done |
+| 2c | Analysis and dashboard | REQ-009, 010, 012, 013, 014 | done, corrections after review in progress |
+| 2d | Pipeline: `localPipeline.sh`, CI, release workflow | REQ-016 | done |
+| 3 | Review in a fresh context, merge, real checks | all | done, second review open |
+| 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | done, renew the pictures before the release |
+| 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | in progress |
 
 ## Risks
 

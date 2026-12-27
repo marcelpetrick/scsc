@@ -1,21 +1,76 @@
 # SCSC: simple continuous speed check
 
-SCSC checks your internet connection about once an hour, keeps the results in one local SQLite file and shows them in a dashboard in your browser. It is meant to answer two questions: is the line slower than it should be, and where does the jitter come from?
+[![CI](https://github.com/marcelpetrick/scsc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/marcelpetrick/scsc/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/marcelpetrick/scsc)](https://github.com/marcelpetrick/scsc/releases/latest)
 
-> **Status: in development.** The data model and the architecture are in place. The collector and the dashboard are being built and cannot be used yet.
+SCSC checks your internet connection about once an hour while it runs in a terminal. It keeps the results in one local file and shows them in a dashboard in your browser. It answers two questions: is the line slower than usual, and where does the jitter start?
 
-## Planned for the first version
+The collector in the terminal, with real checks:
 
-- **Hourly check** of download, upload, ping, jitter and packet loss, at a random minute and with changing public test servers, so that the results show normal use.
-- **One ping a minute** in between, to find short outages.
-- **Where jitter starts:** pings to the own router, the first router of the provider and the internet, side by side.
-- **Context for every result:** provider, wifi or cable, wifi signal, test server, and whether the computer was busy.
-- **Local dashboard** with zoom, pan, filters and a comparison by test server.
-- **Bounded storage:** at 100 MB the oldest 10 % is deleted.
+![Terminal with the running collector: settings, next check and one line per finished check](docs/img/collector.png)
 
-A check transfers at most 10 MiB down and 20 MiB up by default. Results stay on your computer. The checks themselves contact public test servers, and ipinfo.io for the name of the provider; that lookup can be turned off.
+The dashboard, with made-up demo data:
 
-Everything is written in Rust, the dashboard as WebAssembly. See the [architecture](docs/architecture.md), the [requirements](docs/requirements.md) and the [plan](docs/plan.md).
+![Dashboard with a plain answer, filters, key values and the speed chart](docs/img/dashboard.png)
+
+"Why does it jitter?", with made-up demo data:
+
+![Share of checks by the place where the jitter starts, and what goes together with it](docs/img/jitter.png)
+
+## What it does
+
+- **One check an hour:** download, upload, ping, jitter and packet loss.
+- **One ping a minute** in between, to find outages of about two minutes or more.
+- **Varied checks:** minute, test server, amount of data, connections and order change at random. The results then show normal use rather than a test that a provider could recognise. This makes the checks harder to spot, not invisible.
+- **Where jitter starts:** each check pings your router, the first router of your provider and the test server side by side.
+- **Context for every result:** connection type, provider, wifi signal and band, test server, and whether the computer was busy.
+- **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, light and dark.
+- **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
+- **Limited size:** when the database reaches 100 MB, the oldest 10 % of the checks are deleted.
+
+## Install
+
+SCSC runs on Linux. It uses the programs `ip`, `ping` and, for wifi details, `iw`.
+
+1. Download the `.tar.gz` for your computer from the [latest release](https://github.com/marcelpetrick/scsc/releases/latest).
+2. Unpack it: `tar xzf scsc-*.tar.gz`
+3. Copy the program `scsc` into a folder of your `PATH`, for example `~/.local/bin`.
+4. Run `scsc --version`. It prints the version.
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `scsc run --serve` | Collects until you press Ctrl-C, and shows the dashboard at <http://127.0.0.1:8737/> |
+| `scsc run` | Only collects |
+| `scsc once` | Does one check now and prints the result |
+| `scsc serve --open` | Only shows the dashboard |
+| `scsc status` | Shows what is stored, and the outages of the last 24 hours |
+| `scsc demo demo.db` | Writes made-up data, to try the dashboard with `scsc serve --open --db demo.db` |
+
+SCSC installs no background service: it collects only while it runs. `scsc help run` lists all options.
+
+## Data use and privacy
+
+- A check transfers at most 10 MiB down and 20 MiB up, about 23 GB a month if it runs all the time. Change this with `--max-down-mib` and `--max-up-mib`. With 10 MiB, single download results scatter on a fast line; look at the medians, or raise the limit.
+- Results stay on your computer. The dashboard can be opened only from this computer.
+- The checks contact public test servers (Cloudflare, wtnet, Vultr, Core-Backbone, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off). Like every server you contact, they see your public IP address.
+- The name of the provider comes from ipinfo.io. `--no-isp-lookup` turns that off.
+- SCSC does not store your public IP address or your location. The database does hold the name of your wifi and of your computer, so look at it before you share it or a CSV export.
+
+## Build and test
+
+You need [rustup](https://rustup.rs), a C compiler and, for the browser tests, Chrome or Chromium.
+
+```sh
+git clone https://github.com/marcelpetrick/scsc.git
+cd scsc
+cargo xtask build        # the program is then target/release/scsc
+./localPipeline.sh       # all checks, the same as on GitHub
+```
+
+More: [testing](docs/testing.md), [architecture](docs/architecture.md), [requirements](docs/requirements.md), [decisions](docs/decisions.md), [plan](docs/plan.md).
 
 ## License
 

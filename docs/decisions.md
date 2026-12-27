@@ -4,8 +4,8 @@
 |---|---|---|---|---|
 | D-001 | 2026-12-26 | owner | Everything in Rust. The dashboard is Rust compiled to WebAssembly. | The owner asked for Rust only. HTML and CSS stay for the page itself. |
 | D-002 | 2026-12-26 | coordinator, told to the owner | SQLite in place of MySQL. | The owner wants one file with a size limit; MySQL needs a running server. |
-| D-003 | 2026-12-26 | coordinator | Test servers: Cloudflare, OVH and wtnet for download; Cloudflare, wtnet and Clouvider for upload. | Public test servers that answered on that day. Changing them also varies the checks. |
-| D-004 | 2026-12-26 | owner | At most 10 MiB down and 20 MiB up per check. | Low data use, about 19 GB a month at most. Single results scatter more; medians count. |
+| D-003 | 2026-12-27 | coordinator | Test servers: Cloudflare, wtnet, Vultr, Core-Backbone and Scaleway for download; Cloudflare, wtnet and Clouvider for upload. If one refuses, one spare server is tried. | Real runs: OVH refused parallel requests (HTTP 429) and was removed; Clouvider takes at most about 4 MiB per request. |
+| D-004 | 2026-12-26 | owner | At most 10 MiB down and 20 MiB up per check. | Low data use, about 23 GB a month at most. Single results scatter more; medians count. |
 | D-005 | 2026-12-26 | owner | Store the test server and compare by server. | To see whether the server matters. |
 | D-006 | 2026-12-26 | owner | One ping a minute to the router, the first router of the provider and 1.1.1.1. | Finds short outages and jitter between the checks. |
 | D-007 | 2026-12-26 | coordinator | The provider name comes from ipinfo.io and can be turned off. | No local source knows the provider. The service sees the public IP address; SCSC does not store it. |
@@ -14,3 +14,8 @@
 | D-012 | 2026-12-26 | owner | A public repository with a first public release, when the checks are green. | Asked for on that day. |
 | D-009 | 2026-12-26 | owner | No mutation tests. | Taken over with the rules. |
 | D-010 | 2026-12-26 | coordinator | Browser glue in `scsc-web` (drawing, events) is outside the 99 % line coverage; end-to-end tests cover it. | It runs only in a browser. All calculations live in `scsc-core` or in pure modules, which count. |
+| D-013 | 2026-12-27 | coordinator | An own small web server on `std::net` in place of tiny_http. | One request with a huge `Content-Length` ended the whole program. Ours reads no bodies and has limits. |
+| D-014 | 2026-12-27 | coordinator | The size limit is stored in the database; `--max-mb` changes it. | A command without the option deleted data that the owner had chosen to keep. |
+| D-015 | 2026-12-27 | coordinator | The dashboard says "not enough data" rather than something that may be wrong. | A review proved ten statements that the data did not support. |
+| D-016 | 2026-12-27 | coordinator | End-to-end tests in Rust over the DevTools protocol (tungstenite); ryl and rumdl lint YAML and Markdown. | No JavaScript, Python or Node is needed. |
+| D-017 | 2026-12-27 | coordinator | The license CDLA-Permissive-2.0 is allowed for `webpki-roots` only. | It covers the list of root certificates and is compatible. |
