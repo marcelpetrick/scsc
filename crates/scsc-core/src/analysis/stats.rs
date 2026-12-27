@@ -191,9 +191,11 @@ pub(super) fn days_moved(now: &[f64], earlier: &[f64]) -> Option<bool> {
     const LEAST_MEMORY: f64 = 0.5;
     /// Spreads that an earlier day may be away.
     const OUTSIDE: f64 = 2.5;
-    /// A quarter slower or a third faster, and two spreads: clear without a further test.
+    /// A quarter slower or a third faster, and so many spreads: clear without a further test.
+    /// Fewer days tell too little about the spread for that.
     const FAR: f64 = 0.3;
-    const FAR_SPREADS: f64 = 2.0;
+    const FAR_SPREADS: f64 = 2.5;
+    const FAR_DAYS: usize = 10;
     let middle = median(earlier.iter().copied())?;
     let level = median(now.iter().copied())?;
     let toward = |day: f64| {
@@ -211,7 +213,7 @@ pub(super) fn days_moved(now: &[f64], earlier: &[f64]) -> Option<bool> {
         .filter(|d| toward(*d) <= OUTSIDE * spread)
         .collect();
     let gap = (level - median(usual.iter().copied())?).abs();
-    let far = gap > FAR && gap > FAR_SPREADS * spread;
+    let far = earlier.len() >= FAR_DAYS && gap > FAR && gap > FAR_SPREADS * spread;
     Some(far || days_differ(now, &usual, LEAST_MEMORY)? < CHANCE)
 }
 

@@ -236,7 +236,7 @@ pub(super) enum Verdict {
 
 /// The checks without the days that were slow as a whole. When a slowdown lasts, they are part
 /// of the time before. Counted as usual scatter, they would soon make every slow check look
-/// usual. A line that only scatters has no such days.
+/// usual. With many checks a day, a line that only scatters hardly has such days.
 pub(super) fn without_slow_days<'a>(group: &Group<'a>, metric: Metric) -> Group<'a> {
     /// A whole day below this share of the usual speed is no scatter.
     const SLOW_DAY: f64 = 0.8;

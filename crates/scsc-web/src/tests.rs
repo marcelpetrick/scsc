@@ -1584,6 +1584,7 @@ fn the_first_ten_checks_give_a_calm_page() {
     let servers = by_server(&all, Phase::Upload).verdict;
     assert_eq!(servers, ServerVerdict::NotEnoughData);
     assert_eq!(jitter_origins(&all, &set).main(), MainOrigin::MostlyCalm);
+    assert!(jitter_factors(&all).found.is_empty());
 }
 
 #[test]

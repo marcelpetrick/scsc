@@ -326,6 +326,29 @@ fn days_and_hours_that_resemble_each_other_are_no_finding() {
 }
 
 #[test]
+fn few_and_uneven_days_are_no_finding() {
+    const RUNS: usize = 400;
+    let mut rng = Rng(5);
+    for by_day in [0.1, 0.2] {
+        for history in [3, 5, 10, 30] {
+            let mut found = 0;
+            for _ in 0..RUNS {
+                let list = speeds(&mut rng, 24 * (history + 1), habit(0.05, 0.0, by_day, 0.0));
+                let checks = hourly(MONDAY, &list);
+                let all = refs(&checks);
+                let (before, now) = all.split_at(24 * history);
+                let change = change(now, before, Metric::Download, 0.0);
+                found += usize::from(matches!(change, Some(Change::Clear(_))));
+            }
+            assert!(
+                found <= RUNS / 10,
+                "{by_day}, {history} days: {found} of {RUNS}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_clear_slowdown_is_still_named() {
     let set = Settings::default();
     let mut rng = Rng(8);
