@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Made-up results for tests.
+
+use scsc_core::{
+    ConnType, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply, Status,
+    ThroughputSample,
+};
+
+use crate::collector::Ping;
+use crate::measure::Outcome;
+
+/// A result in which every field has its own value, so that mixed-up columns show.
+pub fn full(started_at_ms: i64) -> Outcome {
+    let text = |s: &str| Some(s.to_string());
+    let measurement = Measurement {
+        id: 0,
+        started_at_ms,
+        finished_at_ms: started_at_ms + 30_000,
+        utc_offset_min: -90,
+        status: Status::Partial,
+        error: text("some reason"),
+        hostname: "host".into(),
+        os: "os".into(),
+        conn_type: ConnType::Wifi,
+        interface: text("wlan0"),
+        ssid: text("secret-network"),
+        wifi_signal_dbm: Some(-61.5),
+        wifi_freq_mhz: Some(5_180),
+        wifi_width_mhz: Some(80),
+        wifi_ap: text("a1:b2"),
+        wifi_roamed: Some(true),
+        wifi_power_save: Some(false),
+        wifi_retry_pct: Some(21.25),
+        wifi_channel_busy_pct: Some(22.25),
+        link_speed_mbps: Some(866.7),
+        vpn_active: true,
+        isp: text("provider"),
+        asn: Some(4_200_000_000),
+        country: text("DE"),
+        ping_target: text("ping.example"),
+        ping_ms: Some(1.25),
+        ping_min_ms: Some(2.25),
+        ping_max_ms: Some(3.25),
+        ping_jitter_ms: Some(4.25),
+        packet_loss_pct: Some(5.25),
+        loaded_ping_ms: Some(6.25),
+        loaded_ping_up_ms: Some(23.25),
+        gateway_ping_ms: Some(24.25),
+        gateway_jitter_ms: Some(25.25),
+        gateway_loss_pct: Some(26.25),
+        gateway_loaded_ping_ms: Some(27.25),
+        isp_hop_ping_ms: Some(28.25),
+        isp_hop_jitter_ms: Some(29.25),
+        isp_hop_loss_pct: Some(30.25),
+        dns_ms: Some(31.25),
+        tcp_connect_ms: Some(32.25),
+        ip_version: Some(6),
+        tcp_retrans_pct: Some(33.25),
+        interface_errors: Some(34),
+        download_mbps: Some(7.25),
+        download_jitter_mbps: Some(8.25),
+        download_bytes: Some(9),
+        download_ms: Some(10),
+        download_server: text("down"),
+        upload_mbps: Some(11.25),
+        upload_jitter_mbps: Some(12.25),
+        upload_bytes: Some(13),
+        upload_ms: Some(14),
+        upload_server: text("up"),
+        cpu_pct: Some(15.25),
+        load1: Some(16.25),
+        cpu_count: Some(17),
+        mem_used_pct: Some(18.25),
+        background_rx_mbps: Some(19.25),
+        background_tx_mbps: Some(20.25),
+        on_battery: Some(true),
+        under_load: false,
+        load_reason: text("busy"),
+    };
+    let samples = [Phase::Download, Phase::Upload]
+        .into_iter()
+        .flat_map(|phase| {
+            (1..=40).map(move |i| ThroughputSample {
+                phase,
+                t_ms: i * 250,
+                mbps: i as f64 + 0.5,
+            })
+        })
+        .collect();
+    let pings = [PingPoint::Gateway, PingPoint::IspHop, PingPoint::Server]
+        .into_iter()
+        .flat_map(|point| {
+            (0..30).map(move |i| PingSample {
+                point,
+                t_ms: i * 200,
+                rtt_ms: (i != 7).then_some(i as f64 + 0.125),
+            })
+        })
+        .collect();
+    Outcome {
+        measurement,
+        samples,
+        pings,
+    }
+}
+
+/// A result in which nothing optional was measured.
+pub fn empty(started_at_ms: i64) -> Outcome {
+    Outcome {
+        measurement: crate::failed::blank(started_at_ms),
+        samples: Vec::new(),
+        pings: Vec::new(),
+    }
+}
+
+/// A watch without network. Crashes at its third ping.
+pub fn pulser() -> Ping {
+    let mut at_ms = 0;
+    Box::new(move || {
+        at_ms += 1;
+        assert!(at_ms < 3, "on purpose");
+        Pulse {
+            at_ms,
+            gateway: PulseReply::Lost,
+            isp_hop: PulseReply::Lost,
+            internet: PulseReply::Lost,
+        }
+    })
+}

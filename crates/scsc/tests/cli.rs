@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The program from the outside.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use scsc::collector::now_ms;
+use scsc::demo;
+use scsc::store::{Db, Store};
+use scsc_core::{Pulse, PulseReply};
+
+fn scsc(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scsc"));
+    // Never the real database of the user.
+    command
+        .args(args)
+        .env("XDG_DATA_HOME", "/nonexistent-scsc-test");
+    command
+}
+
+fn output(args: &[&str]) -> Output {
+    scsc(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// A running program that is always ended.
+struct Running(Child);
+
+impl Running {
+    /// Starts it and waits for this line on stdout. Also returns what follows it.
+    fn start(args: &[&str], until: &str) -> (Self, String, BufReader<ChildStdout>) {
+        let mut child = scsc(args).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let running = Self(child);
+        let mut line = String::new();
+        while !line.contains(until) {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "ended early");
+        }
+        (running, line.trim_end().to_string(), stdout)
+    }
+
+    fn terminate(mut self, signal: &str) {
+        let pid = self.0.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([signal, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let begin = Instant::now();
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(begin.elapsed() < Duration::from_secs(3), "does not end");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status}");
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A database with a check in this hour, so that the collector has nothing to do yet.
+fn database_of_this_hour(path: &Path) {
+    let mut check = demo::generate(now_ms(), &jiff::tz::TimeZone::UTC, 1)
+        .checks
+        .remove(0);
+    check.measurement.started_at_ms = now_ms();
+    let mut store = Store::open(path, u64::MAX).unwrap();
+    store.insert(&check).unwrap();
+}
+
+#[test]
+fn bad_input_ends_with_an_error() {
+    let out = output(&["run", "--max-down-mib", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("--max-down-mib"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "my notes").unwrap();
+    for command in ["run", "once", "status"] {
+        let out = output(&[command, "--db", notes.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{command}");
+        assert!(
+            text(&out.stderr).contains("not an scsc database"),
+            "{command}"
+        );
+    }
+    assert_eq!(std::fs::read(&notes).unwrap(), b"my notes");
+}
+
+#[test]
+fn status_without_data_says_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("none.db");
+    let out = output(&["status", "--db", db.to_str().unwrap()]);
+    assert!(out.status.success());
+    let out = text(&out.stdout);
+    assert!(out.contains("No data yet") && out.contains("scsc run --serve"));
+    assert!(!db.exists());
+}
+
+#[test]
+fn default_database_is_in_the_data_directory() {
+    let out = output(&["status"]);
+    assert!(text(&out.stdout).contains("/nonexistent-scsc-test/scsc/scsc.db"));
+}
+
+#[test]
+fn status_shows_the_outages_of_the_last_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    let mut store = Store::open(&db, u64::MAX).unwrap();
+    let pulse = |minutes_ago: i64, internet| Pulse {
+        at_ms: now_ms() - minutes_ago * 60_000,
+        gateway: PulseReply::Ms(1.0),
+        isp_hop: PulseReply::Lost,
+        internet,
+    };
+    let status = || text(&output(&["status", "--db", db.to_str().unwrap()]).stdout);
+    assert!(status().contains("unknown, the every-minute watch did not run"));
+    store
+        .insert_pulses(&[pulse(5, PulseReply::Ms(9.0))])
+        .unwrap();
+    assert!(status().contains("hours:\n  none"));
+    // The older outage is out of the 24 hours.
+    let lost = [3_002, 3_001, 4, 3, 2].map(|m| pulse(m, PulseReply::Lost));
+    store.insert_pulses(&lost).unwrap();
+    let status = status();
+    assert!(status.contains("3 pings lost, the own router answered"));
+    assert_eq!(status.matches("pings lost").count(), 1, "{status}");
+}
+
+#[test]
+fn demo_writes_a_new_file_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("demo.db");
+    let db_text = db.to_str().unwrap();
+    assert!(output(&["demo", db_text]).status.success());
+    let stored = Db::open_read_only(&db).unwrap().unwrap();
+    assert_eq!(stored.info().unwrap().count, 60 * 24);
+    assert!(stored.pulses(None, None).unwrap().outages.len() >= 8);
+    drop(stored);
+    let status = text(&output(&["status", "--db", db_text]).stdout);
+    assert!(status.contains("Checks:   1440"));
+    assert!(status.contains(" from ") && status.contains(" to "));
+    assert!(status.contains("Outages in the last 24 hours:"));
+
+    let before = std::fs::read(&db).unwrap();
+    let again = output(&["demo", db_text]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(text(&again.stderr).contains("exists already"));
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+
+    let nowhere = dir.path().join("no/such/demo.db");
+    let out = output(&["demo", nowhere.to_str().unwrap()]);
+    assert!(text(&out.stderr).contains("cannot create"));
+}
+
+#[test]
+fn collector_is_alone_and_ends_on_a_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    database_of_this_hour(&db);
+    let db = db.to_str().unwrap();
+    let args = ["run", "--no-watch", "--serve", "--port", "0", "--db", db];
+    let (running, line, mut rest) = Running::start(&args, "Dashboard: ");
+
+    let address = line.rsplit_once("http://").unwrap().1.trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).unwrap();
+    let request = format!("GET /api/info HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("\"measurement_count\":1"), "{answer}");
+
+    let second = output(&["run", "--no-watch", "--db", db]);
+    assert_eq!(second.status.code(), Some(1));
+    assert!(text(&second.stderr).contains("another collector is running"));
+    let status = text(&output(&["status", "--db", db]).stdout);
+    assert!(status.contains("The collector is running."));
+
+    running.terminate("-INT");
+    let mut end = String::new();
+    rest.read_to_string(&mut end).unwrap();
+    assert!(end.contains("Next check: "), "{end}");
+    assert!(end.ends_with("Goodbye. Checks in this run: 0\n"), "{end}");
+    assert!(!end.contains('\x1b'));
+    let status = text(&output(&["status", "--db", db]).stdout);
+    assert!(status.contains("The collector is not running."));
+}
+
+#[test]
+fn serve_opens_the_browser_and_ends_on_a_signal() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // A stand-in for the program that opens the browser.
+    let opener = dir.path().join("xdg-open");
+    let opened = dir.path().join("opened");
+    let script = format!("#!/bin/sh\necho \"$1\" > '{}'\n", opened.display());
+    std::fs::write(&opener, script).unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let db = dir.path().join("none.db");
+    let mut child = scsc(&[
+        "serve",
+        "--open",
+        "--port",
+        "0",
+        "--db",
+        db.to_str().unwrap(),
+    ])
+    .env("PATH", dir.path())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let running = Running(child);
+    stdout.read_line(&mut line).unwrap();
+    let url = line.trim().strip_prefix("Dashboard: ").unwrap();
+    let begin = Instant::now();
+    while std::fs::read_to_string(&opened).unwrap_or_default().trim() != url {
+        assert!(
+            begin.elapsed() < Duration::from_secs(5),
+            "browser not opened"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    running.terminate("-TERM");
+}
+
+#[test]
+fn serve_explains_a_busy_port_and_a_missing_browser() {
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port().to_string();
+    let out = output(&["serve", "--port", &port, "--db", "/nonexistent/none.db"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("is in use"));
+
+    let mut child = scsc(&[
+        "serve",
+        "--open",
+        "--port",
+        "0",
+        "--db",
+        "/nonexistent/none.db",
+    ])
+    .env("PATH", "/nonexistent")
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut line = String::new();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let running = Running(child);
+    stderr.read_line(&mut line).unwrap();
+    assert!(line.contains("cannot open the browser") && line.contains("http://127.0.0.1:"));
+    running.terminate("-TERM");
+}
+
+#[test]
+fn closed_output_is_no_reason_to_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    database_of_this_hour(&db);
+    let args = ["run", "--no-watch", "--db", db.to_str().unwrap()];
+    let (running, _, stdout) = Running::start(&args, "SCSC collects into");
+    // From now on every output fails.
+    drop(stdout);
+    std::thread::sleep(Duration::from_millis(200));
+    running.terminate("-TERM");
+}
+
+#[test]
+fn lock_is_free_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    database_of_this_hour(&db);
+    // With the watch: it sends nothing before the next minute.
+    let args = ["run", "--db", db.to_str().unwrap()];
+    let (mut running, ..) = Running::start(&args, "Next check: ");
+    running.0.kill().unwrap();
+    running.0.wait().unwrap();
+    let (running, ..) = Running::start(&args, "Next check: ");
+    running.terminate("-INT");
+}

@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Text for people: log lines, the summary of a check, the status.
+
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write};
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use scsc_core::{Measurement, Outage, Status};
+
+use crate::store::Info;
+
+pub fn local_time(ms: i64) -> String {
+    match Timestamp::from_millisecond(ms) {
+        Ok(t) => {
+            let local = t.to_zoned(TimeZone::system());
+            local.strftime("%Y-%m-%d %H:%M:%S").to_string()
+        }
+        Err(_) => format!("{ms} ms"),
+    }
+}
+
+/// Where the messages of `scsc run` go.
+#[derive(Debug, Clone, Copy)]
+pub struct Terminal {
+    pub colour: bool,
+}
+
+impl Terminal {
+    pub fn detect() -> Self {
+        let no_colour = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self {
+            colour: std::io::stdout().is_terminal() && !no_colour,
+        }
+    }
+
+    /// Prints one line. A closed pipe or terminal is no reason to stop.
+    pub fn print(self, line: &str) {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
+
+    pub fn warn(self, line: &str) {
+        let _ = writeln!(std::io::stderr(), "scsc: {line}");
+    }
+
+    /// One line per check. Never the wifi name: logs get copied into bug reports.
+    pub fn check_line(self, m: &Measurement) -> String {
+        let mut line = format!(
+            "  {}   down {:>14}   up {:>14}   ping {:>9}   {} / {}",
+            local_time(m.started_at_ms),
+            value(m.download_mbps, "Mbit/s"),
+            value(m.upload_mbps, "Mbit/s"),
+            value(m.ping_ms, "ms"),
+            name(&m.download_server),
+            name(&m.upload_server),
+        );
+        if m.under_load {
+            let _ = write!(line, "   computer busy: {}", name(&m.load_reason));
+        }
+        if let Some(error) = &m.error {
+            let _ = write!(line, "   {error}");
+        }
+        self.status(m.status) + &line.replace(char::is_control, " ")
+    }
+
+    fn status(self, s: Status) -> String {
+        let text = format!("{:<7}", status(s));
+        let code = match s {
+            Status::Ok => 32,
+            Status::Partial => 33,
+            Status::Failed => 31,
+        };
+        match self.colour {
+            true => format!("\x1b[{code}m{text}\x1b[0m"),
+            false => text,
+        }
+    }
+}
+
+/// Several lines for `scsc once` and `scsc status`.
+pub fn summary(m: &Measurement) -> String {
+    let mut rows = vec![
+        ("Time", local_time(m.started_at_ms)),
+        ("Result", status(m.status).to_string()),
+        (
+            "Download",
+            format!(
+                "{} from {}",
+                value(m.download_mbps, "Mbit/s"),
+                name(&m.download_server)
+            ),
+        ),
+        (
+            "Upload",
+            format!(
+                "{} to {}",
+                value(m.upload_mbps, "Mbit/s"),
+                name(&m.upload_server)
+            ),
+        ),
+        (
+            "Ping",
+            format!(
+                "{}, jitter {}, loss {}",
+                value(m.ping_ms, "ms"),
+                value(m.ping_jitter_ms, "ms"),
+                value(m.packet_loss_pct, "%")
+            ),
+        ),
+        (
+            "Under load",
+            format!(
+                "ping {} while downloading, {} while uploading",
+                value(m.loaded_ping_ms, "ms"),
+                value(m.loaded_ping_up_ms, "ms")
+            ),
+        ),
+        (
+            "Connection",
+            format!("{:?}, provider {}", m.conn_type, name(&m.isp)),
+        ),
+    ];
+    if m.under_load {
+        rows.push(("Busy", name(&m.load_reason).to_string()));
+    }
+    if let Some(error) = &m.error {
+        rows.push(("Problem", error.clone()));
+    }
+    rows.iter()
+        .map(|(title, text)| format!("  {title:<11} {text}\n"))
+        .collect()
+}
+
+pub fn outage(o: &Outage) -> String {
+    let router = match o.gateway_lost {
+        Some(true) => "the own router did not answer either",
+        Some(false) => "the own router answered",
+        None => "nothing known about the own router",
+    };
+    format!(
+        "{} to {}, {} pings lost, {router}",
+        local_time(o.first_lost_ms),
+        local_time(o.last_lost_ms),
+        o.lost_pings
+    )
+}
+
+pub fn size(info: &Info, max_bytes: u64) -> String {
+    let mb = |bytes: u64| bytes as f64 / 1e6;
+    format!(
+        "{:.1} MB of at most {:.0} MB",
+        mb(info.size_bytes),
+        mb(max_bytes)
+    )
+}
+
+fn status(s: Status) -> &'static str {
+    match s {
+        Status::Ok => "ok",
+        Status::Partial => "partial",
+        Status::Failed => "failed",
+    }
+}
+
+fn value(v: Option<f64>, unit: &str) -> String {
+    v.map_or("not measured".into(), |v| format!("{v:.1} {unit}"))
+}
+
+fn name(text: &Option<String>) -> &str {
+    text.as_deref().unwrap_or("unknown")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{empty, full};
+
+    const PLAIN: Terminal = Terminal { colour: false };
+
+    #[test]
+    fn check_line_is_one_line_without_the_wifi_name() {
+        let mut m = full(0).measurement;
+        m.error = Some("first\nsecond \x1b[2J".into());
+        let line = PLAIN.check_line(&m);
+        assert!(line.starts_with("partial  "), "{line}");
+        for part in ["7.2 Mbit/s", "11.2 Mbit/s", "1.2 ms", "down / up"] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(line.contains("   first second") && !line.contains(char::is_control));
+        assert!(!line.contains("secret-network") && !line.contains("busy"));
+        m.under_load = true;
+        assert!(PLAIN.check_line(&m).contains("computer busy: busy"));
+    }
+
+    #[test]
+    fn colour_only_marks_the_status() {
+        let terminal = Terminal { colour: true };
+        let mut m = full(0).measurement;
+        for (status, start) in [
+            (Status::Ok, "\x1b[32mok     \x1b[0m"),
+            (Status::Partial, "\x1b[33mpartial\x1b[0m"),
+            (Status::Failed, "\x1b[31mfailed \x1b[0m"),
+        ] {
+            m.status = status;
+            let line = terminal.check_line(&m);
+            let plain = PLAIN.check_line(&m);
+            assert_eq!(line.strip_prefix(start).unwrap(), &plain[7..]);
+        }
+        // Tests do not run in a terminal of their own.
+        assert!(!Terminal::detect().colour || std::io::stdout().is_terminal());
+    }
+
+    #[test]
+    fn impossible_time_is_still_shown() {
+        assert_eq!(local_time(i64::MAX), format!("{} ms", i64::MAX));
+    }
+
+    #[test]
+    fn outage_tells_what_is_known_about_the_router() {
+        let mut o = Outage {
+            first_lost_ms: 0,
+            last_lost_ms: 60_000,
+            lost_pings: 2,
+            gateway_lost: None,
+        };
+        assert!(outage(&o).contains("nothing known"));
+        o.gateway_lost = Some(true);
+        assert!(outage(&o).contains("did not answer either"));
+        o.gateway_lost = Some(false);
+        assert!(outage(&o).contains("2 pings lost, the own router answered"));
+    }
+
+    #[test]
+    fn missing_values_are_not_shown_as_zero() {
+        let m = empty(0).measurement;
+        for text in [PLAIN.check_line(&m), summary(&m)] {
+            assert!(
+                text.contains("not measured") && !text.contains("0.0"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_names_both_servers() {
+        let text = summary(&full(0).measurement);
+        assert!(
+            text.contains("from down\n") && text.contains("to up\n"),
+            "{text}"
+        );
+        assert!(!text.contains("secret-network") && !text.contains("Busy"));
+        let mut m = full(0).measurement;
+        m.under_load = true;
+        assert!(summary(&m).contains("Busy        busy\n"));
+    }
+}

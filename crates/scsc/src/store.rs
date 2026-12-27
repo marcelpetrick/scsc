@@ -1,3 +1,1373 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The SQLite file.
+
+use std::fmt;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::types::Value;
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
+use scsc_core::pulse::PulseSummary;
+use scsc_core::{
+    ApiPulses, ApiSamples, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply,
+    ThroughputSample,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::measure::Outcome;
+
+/// Marks a file as ours ("SCSC"), so that another program's database is never touched.
+const APPLICATION_ID: i64 = 0x5343_5343;
+/// How long to wait for another program that uses the file.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+/// So many pulses are stored between two looks at the size of the file.
+const PULSES_PER_SIZE_CHECK: usize = 60;
+const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Entry N brings a file from version N to N + 1. Only ever append here.
+const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+
+const SCHEMA_V1: &str = "
+CREATE TABLE measurements (
+    id INTEGER PRIMARY KEY,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER NOT NULL,
+    utc_offset_min INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    hostname TEXT NOT NULL,
+    os TEXT NOT NULL,
+    conn_type TEXT NOT NULL,
+    interface TEXT,
+    ssid TEXT,
+    wifi_signal_dbm REAL,
+    wifi_freq_mhz INTEGER,
+    wifi_width_mhz INTEGER,
+    wifi_ap TEXT,
+    wifi_roamed INTEGER,
+    wifi_power_save INTEGER,
+    wifi_retry_pct REAL,
+    wifi_channel_busy_pct REAL,
+    link_speed_mbps REAL,
+    vpn_active INTEGER NOT NULL,
+    isp TEXT,
+    asn INTEGER,
+    country TEXT,
+    ping_target TEXT,
+    ping_ms REAL,
+    ping_min_ms REAL,
+    ping_max_ms REAL,
+    ping_jitter_ms REAL,
+    packet_loss_pct REAL,
+    loaded_ping_ms REAL,
+    loaded_ping_up_ms REAL,
+    gateway_ping_ms REAL,
+    gateway_jitter_ms REAL,
+    gateway_loss_pct REAL,
+    gateway_loaded_ping_ms REAL,
+    isp_hop_ping_ms REAL,
+    isp_hop_jitter_ms REAL,
+    isp_hop_loss_pct REAL,
+    dns_ms REAL,
+    tcp_connect_ms REAL,
+    ip_version INTEGER,
+    tcp_retrans_pct REAL,
+    interface_errors INTEGER,
+    download_mbps REAL,
+    download_jitter_mbps REAL,
+    download_bytes INTEGER,
+    download_ms INTEGER,
+    download_server TEXT,
+    upload_mbps REAL,
+    upload_jitter_mbps REAL,
+    upload_bytes INTEGER,
+    upload_ms INTEGER,
+    upload_server TEXT,
+    cpu_pct REAL,
+    load1 REAL,
+    cpu_count INTEGER,
+    mem_used_pct REAL,
+    background_rx_mbps REAL,
+    background_tx_mbps REAL,
+    on_battery INTEGER,
+    under_load INTEGER NOT NULL,
+    load_reason TEXT
+);
+CREATE INDEX measurements_started ON measurements (started_at_ms);
+-- phase: 0 = download, 1 = upload
+CREATE TABLE samples (
+    measurement_id INTEGER NOT NULL REFERENCES measurements (id) ON DELETE CASCADE,
+    phase INTEGER NOT NULL CHECK (phase IN (0, 1)),
+    t_ms INTEGER NOT NULL,
+    mbps REAL NOT NULL,
+    PRIMARY KEY (measurement_id, phase, t_ms)
+) WITHOUT ROWID;
+-- point: 0 = gateway, 1 = first router of the provider, 2 = server; rtt_ms NULL = no reply
+CREATE TABLE ping_samples (
+    measurement_id INTEGER NOT NULL REFERENCES measurements (id) ON DELETE CASCADE,
+    point INTEGER NOT NULL CHECK (point IN (0, 1, 2)),
+    t_ms INTEGER NOT NULL,
+    rtt_ms REAL,
+    PRIMARY KEY (measurement_id, point, t_ms)
+) WITHOUT ROWID;
+-- Checks that have begun but are not stored yet
+CREATE TABLE started (at_ms INTEGER PRIMARY KEY);
+-- Round trips in microseconds; -1 = lost, NULL = not tried
+CREATE TABLE pulses (
+    at_ms INTEGER PRIMARY KEY,
+    gateway INTEGER,
+    isp_hop INTEGER,
+    internet INTEGER
+);
+";
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Io(PathBuf, std::io::Error),
+    NotOurs(PathBuf),
+    Damaged {
+        /// Where it is known.
+        path: Option<PathBuf>,
+        detail: String,
+    },
+    NewerVersion {
+        path: PathBuf,
+        found: i64,
+    },
+    OlderVersion(PathBuf),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "database error: {e}"),
+            Self::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            Self::NotOurs(path) => write!(
+                f,
+                "{} is not an scsc database; it was left as it is. Choose another file with --db, \
+                 or, if it should be one and is damaged, {}",
+                path.display(),
+                start_again(Some(path))
+            ),
+            Self::Damaged { path, detail } => write!(
+                f,
+                "the database is damaged ({detail}); it was left as it is. To go on, {}",
+                start_again(path.as_deref())
+            ),
+            Self::NewerVersion { path, found } => write!(
+                f,
+                "{} was written by a newer scsc (format {found}, this program knows up to {}); please update scsc",
+                path.display(),
+                MIGRATIONS.len()
+            ),
+            Self::OlderVersion(path) => write!(
+                f,
+                "{} has an older format; run `scsc run` or `scsc once` to update it",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// The way out of a file that cannot be used.
+fn start_again(path: Option<&Path>) -> String {
+    let path = path.map_or("the file".into(), |p| p.display().to_string());
+    format!("move {path} (and its -wal file, if there is one) to another place, then start again")
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Damaged {
+                path: None,
+                detail: e.to_string(),
+            },
+            _ => Self::Sqlite(e),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub size_bytes: u64,
+    pub count: u64,
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+}
+
+/// Read access.
+pub struct Db {
+    conn: Connection,
+    path: PathBuf,
+}
+
+impl Db {
+    /// Opens the file read-only. `None` when there is no database yet.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        match schema_version(&conn, path)? {
+            0 => Ok(None),
+            v if v < MIGRATIONS.len() as i64 => Err(StoreError::OlderVersion(path.into())),
+            _ => Ok(Some(Self {
+                conn,
+                path: path.into(),
+            })),
+        }
+    }
+
+    /// Checks that started in the given range, both ends included, oldest first.
+    pub fn range(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<Vec<Measurement>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT * FROM measurements WHERE started_at_ms BETWEEN ?1 AND ?2
+             ORDER BY started_at_ms, id",
+        )?;
+        let bounds = [from_ms.unwrap_or(i64::MIN), to_ms.unwrap_or(i64::MAX)];
+        let rows = stmt.query_map(bounds, read_measurement)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `None` when there is no check with this id.
+    pub fn samples(&self, id: i64) -> Result<Option<ApiSamples>> {
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM measurements WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT phase, t_ms, mbps FROM samples WHERE measurement_id = ?1 ORDER BY phase, t_ms",
+        )?;
+        let samples = stmt.query_map([id], |r| {
+            Ok(ThroughputSample {
+                phase: match r.get(0)? {
+                    0 => Phase::Download,
+                    _ => Phase::Upload,
+                },
+                t_ms: r.get(1)?,
+                mbps: r.get(2)?,
+            })
+        })?;
+        let samples = samples.collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT point, t_ms, rtt_ms FROM ping_samples WHERE measurement_id = ?1
+             ORDER BY point, t_ms",
+        )?;
+        let pings = stmt.query_map([id], |r| {
+            Ok(PingSample {
+                point: match r.get(0)? {
+                    0 => PingPoint::Gateway,
+                    1 => PingPoint::IspHop,
+                    _ => PingPoint::Server,
+                },
+                t_ms: r.get(1)?,
+                rtt_ms: r.get(2)?,
+            })
+        })?;
+        let pings = pings.collect::<rusqlite::Result<_>>()?;
+        Ok(Some(ApiSamples { samples, pings }))
+    }
+
+    /// Buckets and outages of the every-minute watch. Both ends are included.
+    pub fn pulses(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<ApiPulses> {
+        let bounds = [from_ms.unwrap_or(i64::MIN), to_ms.unwrap_or(i64::MAX)];
+        // Two queries, because only a lone MIN or MAX is answered from the key directly.
+        let edge = |function: &str| -> rusqlite::Result<Option<i64>> {
+            let sql = format!("SELECT {function}(at_ms) FROM pulses WHERE at_ms BETWEEN ?1 AND ?2");
+            self.conn.query_row(&sql, bounds, |r| r.get(0))
+        };
+        let (Some(first), Some(last)) = (edge("MIN")?, edge("MAX")?) else {
+            return Ok(no_pulses());
+        };
+        let mut summary = PulseSummary::new(first, last, self.gateway_answers(first, last)?);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at_ms, gateway, isp_hop, internet FROM pulses
+             WHERE at_ms BETWEEN ?1 AND ?2 ORDER BY at_ms",
+        )?;
+        let mut rows = stmt.query([first, last])?;
+        while let Some(r) = rows.next()? {
+            summary.push(&Pulse {
+                at_ms: r.get(0)?,
+                gateway: reply(r.get(1)?),
+                isp_hop: reply(r.get(2)?),
+                internet: reply(r.get(3)?),
+            });
+        }
+        Ok(summary.finish())
+    }
+
+    /// Whether the router answered any ping in this time or up to a day around it.
+    pub fn gateway_answers(&self, from_ms: i64, to_ms: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pulses WHERE at_ms BETWEEN ?1 AND ?2 AND gateway >= 0)",
+            [from_ms.saturating_sub(DAY_MS), to_ms.saturating_add(DAY_MS)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Checks that began but were never stored, oldest first.
+    pub fn interrupted(&self) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT at_ms FROM started ORDER BY at_ms")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Start times of all checks, also of unfinished ones, from `from_ms` on, oldest first.
+    pub fn starts_since(&self, from_ms: i64) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT started_at_ms FROM measurements WHERE started_at_ms >= ?1
+             UNION SELECT at_ms FROM started WHERE at_ms >= ?1 ORDER BY 1",
+        )?;
+        let rows = stmt.query_map([from_ms], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn info(&self) -> Result<Info> {
+        let (count, first_ms, last_ms) = self.conn.query_row(
+            "SELECT COUNT(*), MIN(started_at_ms), MAX(started_at_ms) FROM measurements",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(Info {
+            size_bytes: self.size()?,
+            count: count.unsigned_abs(),
+            first_ms,
+            last_ms,
+        })
+    }
+
+    /// The newest check.
+    pub fn last(&self) -> Result<Option<Measurement>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT * FROM measurements ORDER BY started_at_ms DESC, id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map([], read_measurement)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Main file plus write-ahead log.
+    fn size(&self) -> Result<u64> {
+        let main = std::fs::metadata(&self.path)
+            .map_err(|e| StoreError::Io(self.path.clone(), e))?
+            .len();
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        // The log does not exist while nobody writes.
+        Ok(main + std::fs::metadata(wal).map_or(0, |m| m.len()))
+    }
+
+    fn pragma(&self, name: &str) -> Result<u64> {
+        let n: i64 = self.conn.pragma_query_value(None, name, |r| r.get(0))?;
+        Ok(n.unsigned_abs())
+    }
+}
+
+/// What the size limit did after an insert.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    /// Deleted checks.
+    pub deleted: usize,
+    pub deleted_pulses: usize,
+    /// The new data is stored, but the clean-up had a problem.
+    pub warning: Option<String>,
+}
+
+/// Read and write access.
+pub struct Store {
+    db: Db,
+    max_bytes: u64,
+    pulses_since_size_check: usize,
+    /// Replaced in tests to simulate a full disk.
+    compact: fn(&Connection) -> rusqlite::Result<()>,
+}
+
+impl Deref for Store {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        &self.db
+    }
+}
+
+impl Store {
+    /// Opens the database, creates it if there is none, or updates its format.
+    pub fn open(path: &Path, max_bytes: u64) -> Result<Self> {
+        Self::open_checked(path, max_bytes).map_err(|e| match e {
+            StoreError::Damaged { detail, .. } => StoreError::Damaged {
+                path: Some(path.into()),
+                detail,
+            },
+            e => e,
+        })
+    }
+
+    fn open_checked(path: &Path, max_bytes: u64) -> Result<Self> {
+        if path.exists() {
+            // Look first without write access: a foreign file must stay untouched.
+            let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            schema_version(&conn, path)?;
+            let detail: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+            if detail != "ok" {
+                return Err(StoreError::Damaged { path: None, detail });
+            }
+        } else if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| StoreError::Io(dir.into(), e))?;
+        }
+        let mut conn = connect(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // A stored check survives even a power cut.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrate(&mut conn, path)?;
+        Ok(Self {
+            db: Db {
+                conn,
+                path: path.into(),
+            },
+            max_bytes,
+            pulses_since_size_check: 0,
+            compact: |conn| conn.execute_batch("VACUUM"),
+        })
+    }
+
+    /// Stores one check, then keeps the file below the size limit.
+    pub fn insert(&mut self, outcome: &Outcome) -> Result<Cleanup> {
+        self.insert_all(std::slice::from_ref(outcome))
+    }
+
+    /// Writes down that a check begins, so that a crash during the check leaves a trace.
+    pub fn begin_check(&mut self, at_ms: i64) -> Result<()> {
+        let sql = "INSERT OR IGNORE INTO started (at_ms) VALUES (?1)";
+        self.db.conn.execute(sql, [at_ms])?;
+        Ok(())
+    }
+
+    /// Stores the check that began at this time.
+    pub fn finish_check(&mut self, began_ms: i64, outcome: &Outcome) -> Result<Cleanup> {
+        self.insert_and_finish(std::slice::from_ref(outcome), Some(began_ms))
+    }
+
+    /// Wait only this long for other programs.
+    pub fn set_patience(&self, time: Duration) -> Result<()> {
+        Ok(self.conn.busy_timeout(time)?)
+    }
+
+    /// Stores all checks in one transaction, or none.
+    pub fn insert_all(&mut self, outcomes: &[Outcome]) -> Result<Cleanup> {
+        self.insert_and_finish(outcomes, None)
+    }
+
+    fn insert_and_finish(&mut self, outcomes: &[Outcome], began: Option<i64>) -> Result<Cleanup> {
+        let tx = self
+            .db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for outcome in outcomes {
+            insert_one(&tx, outcome)?;
+        }
+        tx.execute("DELETE FROM started WHERE at_ms = ?1", [began])?;
+        tx.commit()?;
+        Ok(self.clean_up())
+    }
+
+    /// Stores pulses. Looks at the size limit only from time to time.
+    pub fn insert_pulses(&mut self, pulses: &[Pulse]) -> Result<Cleanup> {
+        let tx = self
+            .db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO pulses (at_ms, gateway, isp_hop, internet)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for p in pulses {
+                stmt.execute(params![
+                    p.at_ms,
+                    micros(p.gateway),
+                    micros(p.isp_hop),
+                    micros(p.internet)
+                ])?;
+            }
+        }
+        tx.commit()?;
+        self.pulses_since_size_check += pulses.len();
+        if self.pulses_since_size_check < PULSES_PER_SIZE_CHECK {
+            return Ok(Cleanup::default());
+        }
+        Ok(self.clean_up())
+    }
+
+    /// The new data is safe already, so a problem here is only worth a warning.
+    fn clean_up(&mut self) -> Cleanup {
+        self.pulses_since_size_check = 0;
+        let mut cleanup = Cleanup::default();
+        if let Err(e) = self.enforce_limit(&mut cleanup) {
+            cleanup.warning = Some(format!("could not reduce the database size: {e}"));
+        }
+        cleanup
+    }
+
+    fn enforce_limit(&mut self, cleanup: &mut Cleanup) -> Result<()> {
+        loop {
+            // With the log only partly in the main file, the size would say nothing.
+            if !self.checkpoint()? {
+                return Ok(());
+            }
+            let size = self.size()?;
+            if size < self.max_bytes {
+                return Ok(());
+            }
+            // Free space is left when an earlier compaction failed. Then try only that again.
+            let free = self.pragma("freelist_count")? * self.pragma("page_size")?;
+            if size.saturating_sub(free) >= self.max_bytes && !self.delete_oldest(cleanup)? {
+                return Ok(());
+            }
+            (self.compact)(&self.conn)?;
+        }
+    }
+
+    /// Makes compacting fail.
+    #[cfg(test)]
+    pub fn break_compaction(&mut self) {
+        self.compact = |_| Err(rusqlite::Error::InvalidQuery);
+    }
+
+    /// Makes every insert fail, like a full disk.
+    #[cfg(test)]
+    pub fn break_inserts(&self, on: bool) {
+        let sql = if on {
+            "CREATE TEMP TRIGGER broken BEFORE INSERT ON main.measurements
+                BEGIN SELECT RAISE(ABORT, 'broken'); END;
+             CREATE TEMP TRIGGER broken_start BEFORE INSERT ON main.started
+                BEGIN SELECT RAISE(ABORT, 'broken'); END;
+             CREATE TEMP TRIGGER broken_too BEFORE INSERT ON main.pulses
+                BEGIN SELECT RAISE(ABORT, 'broken'); END;"
+        } else {
+            "DROP TRIGGER broken; DROP TRIGGER broken_start; DROP TRIGGER broken_too;"
+        };
+        self.conn.execute_batch(sql).unwrap();
+    }
+
+    /// Moves the write-ahead log into the main file. False when a reader was in the way.
+    fn checkpoint(&self) -> Result<bool> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
+    }
+
+    /// Deletes the oldest tenth of the checks, rounded up, and the pulses from before the
+    /// rest. The newest check always stays; without others, the oldest pulses go.
+    fn delete_oldest(&mut self, cleanup: &mut Cleanup) -> Result<bool> {
+        let tx = self
+            .db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let checks = tx.execute(
+            "DELETE FROM measurements WHERE id IN (
+                SELECT id FROM measurements ORDER BY started_at_ms, id
+                LIMIT (SELECT MAX(MIN((COUNT(*) + 9) / 10, COUNT(*) - 1), 0) FROM measurements))",
+            [],
+        )?;
+        let pulses = if checks > 0 {
+            tx.execute(
+                "DELETE FROM pulses WHERE at_ms < (SELECT MIN(started_at_ms) FROM measurements)",
+                [],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM pulses WHERE at_ms IN (
+                    SELECT at_ms FROM pulses ORDER BY at_ms
+                    LIMIT (SELECT (COUNT(*) + 9) / 10 FROM pulses))",
+                [],
+            )?
+        };
+        tx.commit()?;
+        cleanup.deleted += checks;
+        cleanup.deleted_pulses += pulses;
+        Ok(checks + pulses > 0)
+    }
+}
+
+/// The answer when the watch has stored nothing in the wanted time.
+pub fn no_pulses() -> ApiPulses {
+    PulseSummary::new(0, 0, false).finish()
+}
+
+fn micros(reply: PulseReply) -> Option<i64> {
+    match reply {
+        PulseReply::Ms(ms) if ms.is_finite() => Some((ms * 1_000.0).round().max(0.0) as i64),
+        PulseReply::Lost => Some(-1),
+        _ => None,
+    }
+}
+
+fn reply(micros: Option<i64>) -> PulseReply {
+    match micros {
+        None => PulseReply::NotTried,
+        Some(us) if us < 0 => PulseReply::Lost,
+        Some(us) => PulseReply::Ms(us as f64 / 1_000.0),
+    }
+}
+
+fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+/// The format version; 0 for a file without content. An error if the file is not ours.
+fn schema_version(conn: &Connection, path: &Path) -> Result<i64> {
+    let read = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let not_ours = |e: rusqlite::Error| match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => StoreError::NotOurs(path.into()),
+        _ => e.into(),
+    };
+    let tables = read("SELECT COUNT(*) FROM sqlite_schema").map_err(not_ours)?;
+    let application = read("PRAGMA application_id")?;
+    let version = read("PRAGMA user_version")?;
+    match (application, version) {
+        (0, 0) if tables == 0 => Ok(0),
+        (APPLICATION_ID, v) if v > MIGRATIONS.len() as i64 => Err(StoreError::NewerVersion {
+            path: path.into(),
+            found: v,
+        }),
+        (APPLICATION_ID, v) if v > 0 => Ok(v),
+        _ => Err(StoreError::NotOurs(path.into())),
+    }
+}
+
+fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Read inside the transaction: another process may have been faster.
+    let version = schema_version(&tx, path)?;
+    let steps = usize::try_from(version)
+        .ok()
+        .and_then(|v| MIGRATIONS.get(v..))
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return Ok(());
+    }
+    for step in steps {
+        tx.execute_batch(step)?;
+    }
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+    Ok(tx.commit()?)
+}
+
+fn insert_one(conn: &Connection, outcome: &Outcome) -> Result<()> {
+    let fields = columns(&outcome.measurement);
+    let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+    let marks = vec!["?"; fields.len()].join(",");
+    let sql = format!(
+        "INSERT INTO measurements ({}) VALUES ({marks})",
+        names.join(",")
+    );
+    conn.prepare_cached(&sql)?
+        .execute(rusqlite::params_from_iter(fields.iter().map(|(_, v)| v)))?;
+    let id = conn.last_insert_rowid();
+    // Replace: two samples at the same moment must not make the whole check fail.
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO samples (measurement_id, phase, t_ms, mbps) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for s in outcome.samples.iter().filter(|s| s.mbps.is_finite()) {
+        let phase = match s.phase {
+            Phase::Download => 0,
+            Phase::Upload => 1,
+        };
+        stmt.execute(params![id, phase, s.t_ms, s.mbps])?;
+    }
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO ping_samples (measurement_id, point, t_ms, rtt_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let valid = |p: &&PingSample| p.rtt_ms.is_none_or(f64::is_finite);
+    for p in outcome.pings.iter().filter(valid) {
+        let point = match p.point {
+            PingPoint::Gateway => 0,
+            PingPoint::IspHop => 1,
+            PingPoint::Server => 2,
+        };
+        stmt.execute(params![id, point, p.t_ms, p.rtt_ms])?;
+    }
+    Ok(())
+}
+
+/// Every column except the id, which the database chooses.
+fn columns(m: &Measurement) -> Vec<(&'static str, Value)> {
+    // NaN and infinity are not measurements.
+    let real = |v: Option<f64>| Value::from(v.filter(|v| v.is_finite()));
+    let text = |v: &Option<String>| Value::from(v.clone());
+    vec![
+        ("started_at_ms", m.started_at_ms.into()),
+        ("finished_at_ms", m.finished_at_ms.into()),
+        ("utc_offset_min", m.utc_offset_min.into()),
+        ("status", enum_text(&m.status)),
+        ("error", text(&m.error)),
+        ("hostname", m.hostname.clone().into()),
+        ("os", m.os.clone().into()),
+        ("conn_type", enum_text(&m.conn_type)),
+        ("interface", text(&m.interface)),
+        ("ssid", text(&m.ssid)),
+        ("wifi_signal_dbm", real(m.wifi_signal_dbm)),
+        ("wifi_freq_mhz", m.wifi_freq_mhz.into()),
+        ("wifi_width_mhz", m.wifi_width_mhz.into()),
+        ("wifi_ap", text(&m.wifi_ap)),
+        ("wifi_roamed", m.wifi_roamed.into()),
+        ("wifi_power_save", m.wifi_power_save.into()),
+        ("wifi_retry_pct", real(m.wifi_retry_pct)),
+        ("wifi_channel_busy_pct", real(m.wifi_channel_busy_pct)),
+        ("link_speed_mbps", real(m.link_speed_mbps)),
+        ("vpn_active", m.vpn_active.into()),
+        ("isp", text(&m.isp)),
+        ("asn", m.asn.into()),
+        ("country", text(&m.country)),
+        ("ping_target", text(&m.ping_target)),
+        ("ping_ms", real(m.ping_ms)),
+        ("ping_min_ms", real(m.ping_min_ms)),
+        ("ping_max_ms", real(m.ping_max_ms)),
+        ("ping_jitter_ms", real(m.ping_jitter_ms)),
+        ("packet_loss_pct", real(m.packet_loss_pct)),
+        ("loaded_ping_ms", real(m.loaded_ping_ms)),
+        ("loaded_ping_up_ms", real(m.loaded_ping_up_ms)),
+        ("gateway_ping_ms", real(m.gateway_ping_ms)),
+        ("gateway_jitter_ms", real(m.gateway_jitter_ms)),
+        ("gateway_loss_pct", real(m.gateway_loss_pct)),
+        ("gateway_loaded_ping_ms", real(m.gateway_loaded_ping_ms)),
+        ("isp_hop_ping_ms", real(m.isp_hop_ping_ms)),
+        ("isp_hop_jitter_ms", real(m.isp_hop_jitter_ms)),
+        ("isp_hop_loss_pct", real(m.isp_hop_loss_pct)),
+        ("dns_ms", real(m.dns_ms)),
+        ("tcp_connect_ms", real(m.tcp_connect_ms)),
+        ("ip_version", m.ip_version.into()),
+        ("tcp_retrans_pct", real(m.tcp_retrans_pct)),
+        ("interface_errors", m.interface_errors.into()),
+        ("download_mbps", real(m.download_mbps)),
+        ("download_jitter_mbps", real(m.download_jitter_mbps)),
+        ("download_bytes", m.download_bytes.into()),
+        ("download_ms", m.download_ms.into()),
+        ("download_server", text(&m.download_server)),
+        ("upload_mbps", real(m.upload_mbps)),
+        ("upload_jitter_mbps", real(m.upload_jitter_mbps)),
+        ("upload_bytes", m.upload_bytes.into()),
+        ("upload_ms", m.upload_ms.into()),
+        ("upload_server", text(&m.upload_server)),
+        ("cpu_pct", real(m.cpu_pct)),
+        ("load1", real(m.load1)),
+        ("cpu_count", m.cpu_count.into()),
+        ("mem_used_pct", real(m.mem_used_pct)),
+        ("background_rx_mbps", real(m.background_rx_mbps)),
+        ("background_tx_mbps", real(m.background_tx_mbps)),
+        ("on_battery", m.on_battery.into()),
+        ("under_load", m.under_load.into()),
+        ("load_reason", text(&m.load_reason)),
+    ]
+}
+
+fn read_measurement(r: &Row<'_>) -> rusqlite::Result<Measurement> {
+    Ok(Measurement {
+        id: r.get("id")?,
+        started_at_ms: r.get("started_at_ms")?,
+        finished_at_ms: r.get("finished_at_ms")?,
+        utc_offset_min: r.get("utc_offset_min")?,
+        status: read_enum(r, "status")?,
+        error: r.get("error")?,
+        hostname: r.get("hostname")?,
+        os: r.get("os")?,
+        conn_type: read_enum(r, "conn_type")?,
+        interface: r.get("interface")?,
+        ssid: r.get("ssid")?,
+        wifi_signal_dbm: r.get("wifi_signal_dbm")?,
+        wifi_freq_mhz: r.get("wifi_freq_mhz")?,
+        wifi_width_mhz: r.get("wifi_width_mhz")?,
+        wifi_ap: r.get("wifi_ap")?,
+        wifi_roamed: r.get("wifi_roamed")?,
+        wifi_power_save: r.get("wifi_power_save")?,
+        wifi_retry_pct: r.get("wifi_retry_pct")?,
+        wifi_channel_busy_pct: r.get("wifi_channel_busy_pct")?,
+        link_speed_mbps: r.get("link_speed_mbps")?,
+        vpn_active: r.get("vpn_active")?,
+        isp: r.get("isp")?,
+        asn: r.get("asn")?,
+        country: r.get("country")?,
+        ping_target: r.get("ping_target")?,
+        ping_ms: r.get("ping_ms")?,
+        ping_min_ms: r.get("ping_min_ms")?,
+        ping_max_ms: r.get("ping_max_ms")?,
+        ping_jitter_ms: r.get("ping_jitter_ms")?,
+        packet_loss_pct: r.get("packet_loss_pct")?,
+        loaded_ping_ms: r.get("loaded_ping_ms")?,
+        loaded_ping_up_ms: r.get("loaded_ping_up_ms")?,
+        gateway_ping_ms: r.get("gateway_ping_ms")?,
+        gateway_jitter_ms: r.get("gateway_jitter_ms")?,
+        gateway_loss_pct: r.get("gateway_loss_pct")?,
+        gateway_loaded_ping_ms: r.get("gateway_loaded_ping_ms")?,
+        isp_hop_ping_ms: r.get("isp_hop_ping_ms")?,
+        isp_hop_jitter_ms: r.get("isp_hop_jitter_ms")?,
+        isp_hop_loss_pct: r.get("isp_hop_loss_pct")?,
+        dns_ms: r.get("dns_ms")?,
+        tcp_connect_ms: r.get("tcp_connect_ms")?,
+        ip_version: r.get("ip_version")?,
+        tcp_retrans_pct: r.get("tcp_retrans_pct")?,
+        interface_errors: r.get("interface_errors")?,
+        download_mbps: r.get("download_mbps")?,
+        download_jitter_mbps: r.get("download_jitter_mbps")?,
+        download_bytes: r.get("download_bytes")?,
+        download_ms: r.get("download_ms")?,
+        download_server: r.get("download_server")?,
+        upload_mbps: r.get("upload_mbps")?,
+        upload_jitter_mbps: r.get("upload_jitter_mbps")?,
+        upload_bytes: r.get("upload_bytes")?,
+        upload_ms: r.get("upload_ms")?,
+        upload_server: r.get("upload_server")?,
+        cpu_pct: r.get("cpu_pct")?,
+        load1: r.get("load1")?,
+        cpu_count: r.get("cpu_count")?,
+        mem_used_pct: r.get("mem_used_pct")?,
+        background_rx_mbps: r.get("background_rx_mbps")?,
+        background_tx_mbps: r.get("background_tx_mbps")?,
+        on_battery: r.get("on_battery")?,
+        under_load: r.get("under_load")?,
+        load_reason: r.get("load_reason")?,
+    })
+}
+
+/// The same names as in the JSON of the API.
+fn enum_text<T: Serialize>(v: &T) -> Value {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s.into(),
+        _ => Value::Null,
+    }
+}
+
+fn read_enum<T: DeserializeOwned>(r: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    let text: String = r.get(column)?;
+    serde_json::from_value(text.into()).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{empty, full};
+
+    const NO_LIMIT: u64 = u64::MAX;
+
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/scsc.db");
+        (dir, path)
+    }
+
+    fn rows(store: &Store, table: &str) -> usize {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let n: i64 = store.conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+        n as usize
+    }
+
+    fn pulse(at_ms: i64) -> Pulse {
+        Pulse {
+            at_ms,
+            gateway: PulseReply::Ms(1.234),
+            isp_hop: PulseReply::NotTried,
+            internet: PulseReply::Ms(12.345),
+        }
+    }
+
+    #[test]
+    fn every_field_comes_back_unchanged() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let (mut a, mut b) = (full(2_000), empty(1_000));
+        store.insert(&a).unwrap();
+        store.insert(&b).unwrap();
+        a.measurement.id = 1;
+        b.measurement.id = 2;
+        assert_eq!(
+            store.range(None, None).unwrap(),
+            [b.measurement.clone(), a.measurement.clone()]
+        );
+        let details = store.samples(1).unwrap().unwrap();
+        assert_eq!((details.samples, details.pings), (a.samples, a.pings));
+        let details = store.samples(2).unwrap().unwrap();
+        assert_eq!((details.samples, details.pings), (vec![], vec![]));
+        assert_eq!(store.samples(3).unwrap(), None);
+        assert_eq!(store.last().unwrap(), Some(a.measurement));
+    }
+
+    #[test]
+    fn no_two_fields_are_mixed_up() {
+        use std::collections::BTreeSet;
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let mut json = serde_json::to_value(full(1_000).measurement).unwrap();
+        let fields = json.as_object().unwrap().clone();
+        let (switches, others): (Vec<_>, Vec<_>) =
+            fields.iter().partition(|(_, value)| value.is_boolean());
+        // The test data itself: every field has a value, and no value is there twice.
+        let distinct: BTreeSet<String> = others.iter().map(|(_, v)| v.to_string()).collect();
+        assert_eq!(distinct.len(), others.len());
+        assert!(!distinct.contains("null"));
+        // Yes/no fields cannot all differ, so switch on one at a time.
+        for (on, _) in &switches {
+            for (name, _) in &switches {
+                json[name.as_str()] = (name == on).into();
+            }
+            let mut outcome = full(1_000);
+            outcome.measurement = serde_json::from_value(json.clone()).unwrap();
+            store.insert(&outcome).unwrap();
+            outcome.measurement.id = store.conn.last_insert_rowid();
+            assert_eq!(store.last().unwrap(), Some(outcome.measurement), "{on}");
+        }
+    }
+
+    #[test]
+    fn values_that_are_not_numbers_are_not_stored() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let mut o = full(1);
+        o.measurement.ping_ms = Some(f64::NAN);
+        o.measurement.upload_mbps = Some(f64::INFINITY);
+        o.samples.truncate(2);
+        o.samples[0].mbps = f64::NAN;
+        o.pings.truncate(2);
+        o.pings[0].rtt_ms = Some(f64::NAN);
+        store.insert(&o).unwrap();
+        let m = store.last().unwrap().unwrap();
+        assert_eq!((m.ping_ms, m.upload_mbps), (None, None));
+        let details = store.samples(m.id).unwrap().unwrap();
+        assert_eq!(details.samples, o.samples[1..]);
+        assert_eq!(details.pings, o.pings[1..]);
+    }
+
+    #[test]
+    fn range_includes_both_ends() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        store
+            .insert_all(&[full(10), full(20), full(30), full(40)])
+            .unwrap();
+        let starts = |from, to| -> Vec<i64> {
+            let found = store.range(from, to).unwrap();
+            found.iter().map(|m| m.started_at_ms).collect()
+        };
+        assert_eq!(starts(Some(20), Some(30)), [20, 30]);
+        assert_eq!(starts(Some(21), None), [30, 40]);
+        assert_eq!(starts(None, Some(9)), [0; 0]);
+        assert_eq!(starts(Some(30), Some(20)), [0; 0]);
+        assert_eq!(store.starts_since(30).unwrap(), [30, 40]);
+        let info = store.info().unwrap();
+        assert_eq!(
+            (info.count, info.first_ms, info.last_ms),
+            (4, Some(10), Some(40))
+        );
+    }
+
+    #[test]
+    fn size_limit_deletes_the_oldest_tenth_and_only_when_reached() {
+        const LIMIT: u64 = 300_000;
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, LIMIT).unwrap();
+        let mut cleanups = 0;
+        for i in 0..400_i64 {
+            // Store out of order: the start time decides what is old, not the id.
+            let start = i ^ 1;
+            let before = store.starts_since(0).unwrap();
+            let size_before = store.size().unwrap();
+            let cleanup = store.insert(&full(start)).unwrap();
+            let after = store.starts_since(0).unwrap();
+            assert_eq!(cleanup.warning, None);
+            let mut expected = before;
+            expected.push(start);
+            expected.sort_unstable();
+            if cleanup.deleted > 0 {
+                cleanups += 1;
+                assert_eq!(cleanup.deleted, expected.len().div_ceil(10));
+                assert!(size_before + LIMIT / 10 > LIMIT, "{size_before}");
+            }
+            assert_eq!(after, expected[cleanup.deleted..]);
+            assert_eq!(rows(&store, "samples"), after.len() * 80);
+            assert_eq!(rows(&store, "ping_samples"), after.len() * 90);
+            assert!(store.checkpoint().unwrap());
+            assert!(store.size().unwrap() < LIMIT);
+        }
+        assert!(cleanups > 3, "{cleanups}");
+    }
+
+    #[test]
+    fn nothing_is_deleted_one_byte_below_the_limit() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let checks: Vec<_> = (0..25).map(full).collect();
+        store.insert_all(&checks).unwrap();
+        assert!(store.checkpoint().unwrap());
+        let size = store.size().unwrap();
+        let mut cleanup = Cleanup::default();
+        store.max_bytes = size + 1;
+        store.enforce_limit(&mut cleanup).unwrap();
+        assert_eq!(cleanup.deleted, 0);
+        store.max_bytes = size;
+        store.enforce_limit(&mut cleanup).unwrap();
+        assert_eq!(cleanup.deleted, 3);
+        assert_eq!(store.starts_since(0).unwrap()[0], 3);
+    }
+
+    #[test]
+    fn newest_check_survives_a_limit_that_is_too_small() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, 1).unwrap();
+        for i in 0..5 {
+            assert_eq!(store.insert(&full(i)).unwrap().warning, None);
+            assert_eq!(store.starts_since(0).unwrap(), [i]);
+        }
+    }
+
+    #[test]
+    fn failed_compaction_deletes_only_once_and_recovers() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let checks: Vec<_> = (0..100).map(full).collect();
+        store.insert_all(&checks).unwrap();
+        assert!(store.checkpoint().unwrap());
+        store.max_bytes = store.size().unwrap();
+        let works = store.compact;
+        store.break_compaction();
+        let first = store.insert(&full(100)).unwrap();
+        assert_eq!(first.deleted, 11);
+        assert!(first.warning.is_some());
+        // The file is still large, but mostly free space: no reason to delete more.
+        let second = store.insert(&full(101)).unwrap();
+        assert_eq!(second.deleted, 0);
+        assert!(second.warning.is_some());
+        store.compact = works;
+        let third = store.insert(&full(102)).unwrap();
+        assert_eq!(third, Cleanup::default());
+        assert!(store.size().unwrap() < store.max_bytes);
+        assert_eq!(
+            store.starts_since(0).unwrap(),
+            (11..=102).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn blocked_checkpoint_is_no_reason_to_delete() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        store.insert_all(&[full(1), full(2)]).unwrap();
+        let reader = Db::open_read_only(&path).unwrap().unwrap();
+        reader
+            .conn
+            .execute_batch("BEGIN; SELECT * FROM measurements")
+            .unwrap();
+        store.conn.busy_timeout(Duration::from_millis(10)).unwrap();
+        store.max_bytes = 1;
+        assert_eq!(store.insert(&full(3)).unwrap().deleted, 0);
+        reader.conn.execute_batch("COMMIT").unwrap();
+        assert!(store.insert(&full(4)).unwrap().deleted > 0);
+    }
+
+    #[test]
+    fn readers_work_beside_an_open_write_and_after_it() {
+        let (_dir, path) = temp();
+        assert!(Db::open_read_only(&path).unwrap().is_none());
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        store.insert(&full(1)).unwrap();
+        let tx = store
+            .db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        insert_one(&tx, &full(2)).unwrap();
+        let reader = Db::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(reader.info().unwrap().count, 1);
+        tx.commit().unwrap();
+        assert_eq!(reader.info().unwrap().count, 2);
+        assert!(reader.conn.execute("DELETE FROM measurements", []).is_err());
+        drop((store, reader));
+        let reader = Db::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(reader.info().unwrap().count, 2);
+    }
+
+    #[test]
+    fn foreign_files_are_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, "my notes").unwrap();
+        let other = dir.path().join("other.db");
+        let conn = Connection::open(&other).unwrap();
+        conn.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1)")
+            .unwrap();
+        drop(conn);
+        for path in [text, other] {
+            let before = std::fs::read(&path).unwrap();
+            let opened = Store::open(&path, NO_LIMIT);
+            assert!(matches!(opened, Err(StoreError::NotOurs(_))), "{path:?}");
+            let read = Db::open_read_only(&path);
+            assert!(matches!(read, Err(StoreError::NotOurs(_))), "{path:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn newer_format_is_refused_and_reopening_keeps_the_data() {
+        let (_dir, path) = temp();
+        Store::open(&path, NO_LIMIT)
+            .unwrap()
+            .insert(&full(1))
+            .unwrap();
+        let store = Store::open(&path, NO_LIMIT).unwrap();
+        assert_eq!(store.info().unwrap().count, 1);
+        store.conn.pragma_update(None, "user_version", 99).unwrap();
+        drop(store);
+        for error in [
+            Store::open(&path, NO_LIMIT).err().unwrap(),
+            Db::open_read_only(&path).err().unwrap(),
+        ] {
+            assert!(
+                error.to_string().contains("newer scsc (format 99"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn pulses_come_back_as_buckets_and_outages() {
+        const MINUTE: i64 = 60_000;
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        assert_eq!(store.pulses(None, None).unwrap(), no_pulses());
+        let mut pulses: Vec<Pulse> = (0..10).map(|i| pulse(i * MINUTE)).collect();
+        for p in &mut pulses[5..8] {
+            p.gateway = PulseReply::Lost;
+            p.internet = PulseReply::Lost;
+        }
+        store.insert_pulses(&pulses).unwrap();
+        let all = store.pulses(None, None).unwrap();
+        assert_eq!((all.bucket_ms, all.buckets.len()), (MINUTE, 10));
+        assert_eq!(all.buckets[0].gateway.max_ms, Some(1.234));
+        assert_eq!(all.buckets[0].internet.median_ms, Some(12.345));
+        assert_eq!(all.buckets[0].isp_hop.sent, 0);
+        assert_eq!(all.buckets[5].internet.lost, 1);
+        assert_eq!(all.outages.len(), 1);
+        // The router answers outside of the range, so its silence means something.
+        let part = store.pulses(Some(5 * MINUTE), Some(6 * MINUTE)).unwrap();
+        assert_eq!(part.buckets.len(), 2);
+        assert_eq!(part.outages[0].gateway_lost, Some(true));
+    }
+
+    #[test]
+    fn pulses_before_the_oldest_check_go_with_the_old_checks() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let checks: Vec<_> = (1..=20).map(|i| full(i * 10)).collect();
+        store.insert_all(&checks).unwrap();
+        let pulses: Vec<_> = (0..200).map(pulse).collect();
+        store.insert_pulses(&pulses).unwrap();
+        assert_eq!(rows(&store, "pulses"), 200);
+        assert!(store.checkpoint().unwrap());
+        store.max_bytes = store.size().unwrap();
+        // One pulse is too few to look at the size, sixty are enough.
+        assert_eq!(store.insert_pulses(&pulses[..1]).unwrap().deleted, 0);
+        let cleanup = store.insert_pulses(&pulses[..60]).unwrap();
+        assert_eq!((cleanup.deleted, cleanup.deleted_pulses), (2, 30));
+        let first: i64 = store
+            .conn
+            .query_row("SELECT MIN(at_ms) FROM pulses", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(first, 30);
+    }
+
+    #[test]
+    fn without_checks_the_oldest_tenth_of_the_pulses_goes() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let pulses: Vec<_> = (0..9_995).map(pulse).collect();
+        store.insert_pulses(&pulses).unwrap();
+        assert!(store.checkpoint().unwrap());
+        store.max_bytes = store.size().unwrap();
+        let cleanup = store.insert_pulses(&pulses[9_900..]).unwrap();
+        assert_eq!((cleanup.deleted, cleanup.deleted_pulses), (0, 1_000));
+        let first: i64 = store
+            .conn
+            .query_row("SELECT MIN(at_ms) FROM pulses", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(first, 1_000);
+    }
+
+    #[test]
+    fn started_check_is_known_until_it_is_stored() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        store.begin_check(1_000).unwrap();
+        store.begin_check(5_000).unwrap();
+        drop(store);
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        assert_eq!(store.interrupted().unwrap(), [1_000, 5_000]);
+        assert_eq!(store.starts_since(0).unwrap(), [1_000, 5_000]);
+        store.finish_check(1_000, &full(1_002)).unwrap();
+        assert_eq!(store.interrupted().unwrap(), [5_000]);
+        assert_eq!(store.starts_since(0).unwrap(), [1_002, 5_000]);
+        // Another check, for example by hand, leaves the mark alone.
+        store.insert(&full(9_000)).unwrap();
+        assert_eq!(store.interrupted().unwrap(), [5_000]);
+    }
+
+    #[test]
+    fn stored_checks_are_flushed_to_the_disk() {
+        let (_dir, path) = temp();
+        let store = Store::open(&path, NO_LIMIT).unwrap();
+        assert_eq!(store.pragma("synchronous").unwrap(), 2);
+        let mode: String = store
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn damaged_database_is_kept_and_the_way_out_is_named() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let checks: Vec<_> = (0..50).map(full).collect();
+        store.insert_all(&checks).unwrap();
+        assert!(store.checkpoint().unwrap());
+        drop(store);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Everything but the first page, where the format is written down.
+        bytes[4_096..].fill(0x5a);
+        std::fs::write(&path, &bytes).unwrap();
+        let error = Store::open(&path, NO_LIMIT).err().unwrap().to_string();
+        assert!(
+            error.contains("is damaged") && error.contains("start again"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("move {}", path.display())),
+            "{error}"
+        );
+        let reader = Db::open_read_only(&path).unwrap().unwrap();
+        let error = reader.range(None, None).err().unwrap().to_string();
+        assert!(
+            error.contains("is damaged") && error.contains("move the file"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    const WRITER: &str = "SCSC_TEST_WRITE_TO";
+
+    /// Not a test by itself: the process that the next test kills.
+    #[test]
+    fn endless_writer() {
+        let Some(path) = std::env::var_os(WRITER) else {
+            return;
+        };
+        write_checks(Path::new(&path), i64::MAX);
+    }
+
+    fn write_checks(path: &Path, count: i64) {
+        // A small limit, so that the kill also hits deleting and compacting.
+        let mut store = Store::open(path, 300_000).unwrap();
+        let first = store.last().unwrap().map_or(0, |m| m.started_at_ms + 1);
+        for i in first..first.saturating_add(count) {
+            store.begin_check(i).unwrap();
+            store.insert_pulses(&[pulse(i)]).unwrap();
+            store.finish_check(i, &full(i)).unwrap();
+        }
+    }
+
+    #[test]
+    fn writer_goes_on_after_the_newest_check() {
+        let (dir, _) = temp();
+        let path = dir.path().join("a.db");
+        write_checks(&path, 2);
+        write_checks(&path, 1);
+        let db = Db::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(db.starts_since(0).unwrap(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn unusable_paths_and_values_are_clear_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let error = Store::open(&file.join("sub/a.db"), NO_LIMIT).err().unwrap();
+        assert!(matches!(error, StoreError::Io(..)));
+        assert!(error.to_string().contains("sub: "), "{error}");
+        let error = StoreError::OlderVersion(file).to_string();
+        assert!(error.contains("older format"));
+
+        let path = dir.path().join("a.db");
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        store.insert(&full(1)).unwrap();
+        store
+            .conn
+            .execute("UPDATE measurements SET status = 'strange'", [])
+            .unwrap();
+        let error = store.last().unwrap_err().to_string();
+        assert!(error.contains("strange"), "{error}");
+    }
+
+    #[test]
+    fn kill_at_any_time_leaves_a_whole_database() {
+        let (dir, _) = temp();
+        let path = dir.path().join("killed.db");
+        let mut newest = -1;
+        for round in 0..12 {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "store::tests::endless_writer", "--nocapture"])
+                .env(WRITER, &path)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let begin = std::time::Instant::now();
+            // Wait for new data, then a different time in each round.
+            while Db::open_read_only(&path)
+                .ok()
+                .flatten()
+                .and_then(|db| db.last().ok().flatten())
+                .is_none_or(|m| m.started_at_ms <= newest)
+            {
+                assert!(begin.elapsed() < Duration::from_secs(20), "nothing written");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(round * 17));
+            child.kill().unwrap();
+            child.wait().unwrap();
+
+            let store = Store::open(&path, NO_LIMIT).unwrap();
+            let check: String = store
+                .conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(check, "ok");
+            assert!(store.interrupted().unwrap().len() <= round as usize + 1);
+            let all = store.range(None, None).unwrap();
+            for m in &all {
+                let details = store.samples(m.id).unwrap().unwrap();
+                assert_eq!((details.samples.len(), details.pings.len()), (80, 90));
+            }
+            assert_eq!(rows(&store, "samples"), all.len() * 80);
+            newest = all.last().unwrap().started_at_ms;
+        }
+    }
+}
