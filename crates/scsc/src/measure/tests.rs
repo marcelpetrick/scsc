@@ -407,6 +407,29 @@ fn a_spare_server_saves_the_check() {
 }
 
 #[test]
+fn a_spare_server_is_tried_when_all_six_streams_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    cable(root.path());
+    let system = System::fake(root.path(), &NEVER, |_, _| None);
+    let good = TestServer::start(Mode::Normal);
+    let bad = TestServer::start(Mode::LateRefusal(6, Duration::from_millis(150), 429));
+    let mut plan = local_plan(&bad, &good);
+    plan.lookup_isp = false;
+    plan.download.streams = 6;
+    let url = good.url("/down?bytes={bytes}");
+    plan.download.spares = spare_of(ServerKind::DownloadSized { url }, good.port());
+    let m = run_on(&plan, &system).measurement;
+    assert_eq!(
+        (m.status, m.error.as_deref()),
+        (
+            Status::Ok,
+            Some("download: local down: HTTP 429, used spare instead")
+        )
+    );
+    assert_eq!(m.download_bytes, Some(10_485_760));
+}
+
+#[test]
 fn spare_servers_have_limits() {
     let server = TestServer::start(Mode::Normal);
     let mut transfer = local_plan(&server, &server).download;

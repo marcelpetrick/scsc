@@ -31,6 +31,8 @@ pub struct Counters {
     part: u64,
     /// The whole it belongs to, for example all frames.
     whole: u64,
+    /// Frequency of the channel, for counters that belong to one channel.
+    channel_mhz: Option<u32>,
 }
 
 /// The state of the wifi at one moment.
@@ -96,9 +98,12 @@ pub fn retry_pct(before: &Snapshot, after: &Snapshot) -> Option<f64> {
 }
 
 /// Growth of the part in percent of the growth of the whole.
-/// `None` when nothing was counted or the counters started again.
+/// `None` when nothing was counted, the counters started again or belong to two channels.
 pub fn share_pct(before: Option<Counters>, after: Option<Counters>) -> Option<f64> {
     let (before, after) = (before?, after?);
+    if before.channel_mhz != after.channel_mhz {
+        return None;
+    }
     let part = after.part.checked_sub(before.part)?;
     let whole = after.whole.checked_sub(before.whole)?;
     (whole > 0).then(|| (part as f64 / whole as f64 * 100.0).min(100.0))
@@ -178,6 +183,7 @@ fn parse_station(text: &str) -> Option<Counters> {
     Some(Counters {
         part: count("tx retries:")?,
         whole: count("tx packets:")?,
+        channel_mhz: None,
     })
 }
 
@@ -185,15 +191,16 @@ fn parse_survey(text: &str) -> Option<Counters> {
     let block = text
         .split("Survey data from")
         .find(|b| b.contains("[in use]"))?;
-    let time = |key: &str| {
+    let number = |key: &str| -> Option<u64> {
         let value = block
             .lines()
             .find_map(|l| l.trim_start().strip_prefix(key))?;
         value.split_whitespace().next()?.parse().ok()
     };
     Some(Counters {
-        part: time("channel busy time:")?,
-        whole: time("channel active time:")?,
+        part: number("channel busy time:")?,
+        whole: number("channel active time:")?,
+        channel_mhz: Some(u32::try_from(number("frequency:")?).ok()?),
     })
 }
 
@@ -258,7 +265,11 @@ mod tests {
         };
         Snapshot {
             link,
-            frames: Some(Counters { part, whole }),
+            frames: Some(Counters {
+                part,
+                whole,
+                channel_mhz: None,
+            }),
         }
     }
 
@@ -270,7 +281,8 @@ mod tests {
             parse_station(text),
             Some(Counters {
                 part: 4111,
-                whole: 23234
+                whole: 23234,
+                channel_mhz: None
             })
         );
         let before = snapshot_with("a", 100, 1000);
@@ -305,9 +317,25 @@ mod tests {
             parse_survey(text),
             Some(Counters {
                 part: 300,
-                whole: 1000
+                whole: 1000,
+                channel_mhz: Some(2462)
             })
         );
         assert_eq!(parse_survey(""), None);
+    }
+
+    #[test]
+    fn channel_use_needs_the_same_channel() {
+        let survey = |mhz, active, busy| {
+            parse_survey(&format!(
+                "Survey data from wlan0\n\tfrequency:\t\t\t{mhz} MHz [in use]\n\
+                \tchannel active time:\t\t{active} ms\n\tchannel busy time:\t\t{busy} ms\n"
+            ))
+        };
+        let before = survey("5180", 1000, 300);
+        assert_eq!(share_pct(before, survey("5180", 2000, 550)), Some(25.0));
+        // Another access point: the counters of its channel have nothing to do with the first.
+        assert_eq!(share_pct(before, survey("5500", 5000, 4000)), None);
+        assert_eq!(survey("?", 1000, 300), None, "an unknown channel");
     }
 }

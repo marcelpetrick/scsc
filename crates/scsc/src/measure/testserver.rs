@@ -18,6 +18,8 @@ pub enum Mode {
     Status(u16),
     /// Answers this many requests, HEAD not counted, and refuses the others.
     StatusAfter(usize, u16),
+    /// Refuses all requests: the first one when this many are there, the others after this time.
+    LateRefusal(usize, Duration, u16),
     /// Ignores the wanted range and sends 200 with much data.
     WholeFile,
     /// Accepts the request, then nothing.
@@ -28,8 +30,6 @@ pub enum Mode {
     CutUpload,
     /// Bytes per 10 ms.
     Slow(usize),
-    /// Bytes per 10 ms on the first connection, a quarter of that on the others.
-    Uneven(usize),
     /// Takes an upload at this many bytes per second on each connection.
     Steady(u64),
     SlowHead(Duration),
@@ -43,7 +43,6 @@ struct Seen {
     received: AtomicU64,
     /// Requests without HEAD.
     orders: AtomicUsize,
-    connections: AtomicUsize,
     /// Heads of the requests in lower case.
     requests: Mutex<Vec<String>>,
 }
@@ -62,11 +61,6 @@ impl TestServer {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let seen = Arc::clone(&shared);
-                let first = seen.connections.fetch_add(1, Ordering::SeqCst) == 0;
-                let mode = match mode {
-                    Mode::Uneven(bytes) => Mode::Slow(if first { bytes } else { bytes / 4 }),
-                    mode => mode,
-                };
                 thread::spawn(move || while serve(&stream, mode, &seen).is_some() {});
             }
         });
@@ -155,6 +149,14 @@ fn serve(mut stream: &TcpStream, mode: Mode, seen: &Seen) -> Option<()> {
     match mode {
         Mode::StatusAfter(good, code) if order >= good => return refuse(stream, code),
         Mode::Status(code) => return refuse(stream, code),
+        Mode::LateRefusal(all, time, code) => {
+            let start = Instant::now();
+            let enough = || order == 0 && seen.orders.load(Ordering::SeqCst) >= all;
+            while start.elapsed() < time && !enough() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            return refuse(stream, code);
+        }
         Mode::WholeFile => {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n");
             let _ = stream.write_all(&vec![7; 5_000_000]);

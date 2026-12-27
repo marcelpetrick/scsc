@@ -18,7 +18,7 @@ use crate::plan::{MAX_REQUEST, ServerKind, Transfer};
 
 const BUFFER: usize = 64 * 1024;
 const CONNECT_LIMIT: Duration = Duration::from_secs(6);
-/// Extra time for the streams to report after the end.
+/// Extra time for the streams to report after the end, and for the answers after a refusal.
 const GRACE: Duration = Duration::from_secs(1);
 const MIN_SLICE: Duration = Duration::from_millis(50);
 const MAX_SLICES: u32 = 200;
@@ -139,8 +139,12 @@ pub fn run(
     }
     activity.end();
     job.stop.store(true, Ordering::Relaxed);
+    if !is_upload && course.failures.iter().any(Failure::is_refusal) {
+        // The others are often refused as well, and only an answer shows that no data comes.
+        collect_rest(&mut course, |limit| system.receive(&receiver, limit));
+    }
     close(agents);
-    collect_rest(&receiver, &mut course);
+    collect_rest(&mut course, |limit| receiver.recv_timeout(limit).ok());
     let failed = |reason: String| Failed {
         reason,
         used: job.used(transfer.max_bytes),
@@ -159,11 +163,12 @@ fn close(agents: Vec<Agent>) {
     agents.into_iter().for_each(Agent::shutdown);
 }
 
-/// Lets the streams finish, so that they do not disturb the next phase.
-fn collect_rest(done: &Receiver<Option<Failure>>, course: &mut Course) {
+/// Lets the streams finish, so that they do not disturb the next phase. `next` waits for the
+/// result of one stream.
+fn collect_rest(course: &mut Course, next: impl Fn(Duration) -> Option<Option<Failure>>) {
     let end = Instant::now() + GRACE;
     while course.running > 0 {
-        let Ok(result) = done.recv_timeout(end.saturating_duration_since(Instant::now())) else {
+        let Some(result) = next(end.saturating_duration_since(Instant::now())) else {
             break;
         };
         course.running -= 1;
@@ -383,7 +388,9 @@ fn stream(job: &Job, agent: &Agent) -> Option<Failure> {
         let rest = bytes - moved;
         match &result {
             Err(Failure::Refused(_)) => job.refuse(rest),
-            // The rest of a request that we break off can already be on its way: it stays counted.
+            // Everything that may have left the computer is in `moved`.
+            _ if is_upload => job.give_back(rest),
+            // The rest of a download that we break off can already be on its way: it stays counted.
             Err(Failure::NoRange) => {}
             _ if rest > 0 && job.is_over() => {}
             _ => job.give_back(rest),
@@ -547,10 +554,11 @@ impl<'a> Course<'a> {
         self.points.push(Point { at, bytes });
         if let Some((interface, start)) = self.counter {
             let sent = load::statistic(system, interface, "tx_bytes");
+            let last = self.line.last().map_or(0, |p| p.bytes);
             match sent.and_then(|s| s.checked_sub(start)) {
-                Some(bytes) => self.line.push(Point { at, bytes }),
+                Some(bytes) if bytes >= last => self.line.push(Point { at, bytes }),
                 // The counter started again, for example because the interface was replaced.
-                None => (self.counter, self.line) = (None, Vec::new()),
+                _ => (self.counter, self.line) = (None, Vec::new()),
             }
         }
         at
@@ -649,7 +657,9 @@ fn download_speed(course: &Course, end: Point) -> Speed {
     let mbps =
         rate_after(&full, warm_up(window)).or_else(|| rate_after(&course.points, warm_up(end.at)));
     merge_short_end(&mut full, MIN_SLICE);
-    let mut slices = course.points.clone();
+    // The end of the window falls between two ticks. A slice up to there would be tiny.
+    let is_tick = |p: &&Point| Some(p.at) != course.window || p.at == end.at;
+    let mut slices: Vec<Point> = course.points.iter().filter(is_tick).copied().collect();
     merge_short_end(&mut slices, MIN_SLICE);
     Speed {
         mbps,
@@ -685,9 +695,14 @@ fn upload_speed(course: &Course, end: Point) -> Speed {
     let window = course.window.unwrap_or(end.at);
     let full = until(&course.line, window);
     let on_line = rate_after(&full, warm_up(window)).map(|r| r * scale);
+    let busy = if course.complete {
+        until_sent(&full)
+    } else {
+        &full
+    };
     Speed {
         mbps: larger(on_line, whole),
-        jitter_mbps: jitter(&coarse(&full, warm_up(window)), Duration::ZERO, scale),
+        jitter_mbps: jitter(&coarse(busy, warm_up(window)), Duration::ZERO, scale),
         bytes: if course.complete {
             end.bytes
         } else {
@@ -704,6 +719,13 @@ fn larger(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 
 fn until(points: &[Point], end: Duration) -> Vec<Point> {
     points.iter().copied().take_while(|p| p.at <= end).collect()
+}
+
+/// The points before the last hundredth. After it the line only waits for the answer, but pings
+/// and other programs still move its counter a little.
+fn until_sent(line: &[Point]) -> &[Point] {
+    let all = line.last().map_or(0, |p| p.bytes);
+    &line[..line.partition_point(|p| p.bytes < all - all / 100)]
 }
 
 /// The points from a moment on, about `UPLOAD_SLICE` apart.

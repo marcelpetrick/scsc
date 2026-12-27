@@ -10,8 +10,8 @@ use serde::Deserialize;
 use super::maths;
 use super::system::System;
 
-/// Short, because the every-minute watch must be done in two seconds.
-const TOOL_LIMIT: Duration = Duration::from_millis(500);
+/// Short, because the every-minute watch asks up to twice before it can ping.
+pub const TOOL_LIMIT: Duration = Duration::from_millis(500);
 
 /// Well-known addresses in the internet, the same service for IPv4 and IPv6.
 pub const INTERNET_V4: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);

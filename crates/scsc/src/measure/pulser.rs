@@ -16,7 +16,7 @@ use super::system::{System, gather};
 
 /// For the TCP connect where pings are blocked.
 const PORT: u16 = 443;
-/// Together with `TRACE_LIMIT` below two seconds.
+/// Together with `TRACE_LIMIT` below two seconds. A hanging `ip` can add one second.
 const PING_LIMIT: Duration = Duration::from_millis(1200);
 const TRACE_LIMIT: Duration = Duration::from_millis(600);
 
@@ -98,7 +98,7 @@ impl Pulser {
         }
     }
 
-    /// Takes at most about two seconds.
+    /// Takes at most about two seconds, or three when the `ip` tool hangs.
     pub fn ping(&mut self) -> Pulse {
         let never = AtomicBool::new(false);
         self.ping_on(&System::real(&never))
@@ -225,6 +225,7 @@ mod tests {
     use std::net::TcpListener;
     use std::path::Path;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
 
@@ -383,7 +384,21 @@ mod tests {
     }
 
     #[test]
-    fn time_limits_stay_below_two_seconds() {
-        assert!(PING_LIMIT + TRACE_LIMIT < Duration::from_secs(2));
+    fn time_limits_stay_below_two_or_three_seconds() {
+        // Every question for the route can hang until its limit, one after the other.
+        let questions = AtomicU32::new(0);
+        let never = AtomicBool::new(false);
+        let system = System::fake(Path::new("/none"), &never, |program, _| {
+            questions.fetch_add(u32::from(program == "ip"), Ordering::Relaxed);
+            None
+        });
+        assert_eq!(netinfo::default_route(&system), None);
+        let route = netinfo::TOOL_LIMIT * questions.load(Ordering::Relaxed);
+        let pings = TRACE_LIMIT + PING_LIMIT;
+        assert!(pings < Duration::from_secs(2), "{pings:?}");
+        assert!(
+            route + pings < Duration::from_secs(3),
+            "{route:?} {pings:?}"
+        );
     }
 }
