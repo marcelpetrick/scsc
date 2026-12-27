@@ -53,7 +53,7 @@ For a first try, start `scsc run --serve` and leave it open: the first verdicts 
 | `scsc status` | Shows what is stored, and the outages of the last 24 hours |
 | `scsc demo demo.db` | Writes made-up data, to try the dashboard with `scsc serve --open --db demo.db` |
 
-SCSC installs no background service: it collects only while it runs. `scsc help run` lists all options.
+SCSC installs no background service: it collects only while it runs. `scsc help run` lists all options. For scripts: `scsc once` ends with exit code 1 when nothing could be measured.
 
 ## Data use and privacy
 
