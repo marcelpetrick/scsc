@@ -139,6 +139,19 @@ impl Prefs {
         serde_json::to_string(self).unwrap_or_default()
     }
 
+    /// Says whether the colours changed: only then there is something to save.
+    pub fn set_slots(&mut self, down: Vec<String>, up: Vec<String>) -> bool {
+        let changed = self.down_slots != down || self.up_slots != up;
+        self.down_slots = down;
+        self.up_slots = up;
+        changed
+    }
+
+    /// What another tab of this page stored, if it can be read and differs.
+    pub fn changed_elsewhere(&self, json: Option<&str>) -> Option<Self> {
+        json.and_then(from_json).filter(|other| other != self)
+    }
+
     pub fn slots(&self, phase: Phase) -> &[String] {
         match phase {
             Phase::Download => &self.down_slots,

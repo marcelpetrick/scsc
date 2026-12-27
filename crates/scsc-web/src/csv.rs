@@ -26,17 +26,26 @@ const FIRST: [&str; 14] = [
 ];
 
 /// Text as one cell. Spreadsheets run cells that start like a formula, and names of networks
-/// come from strangers, so such text gets a leading apostrophe.
+/// come from strangers, so such text gets a leading apostrophe. With other settings than a
+/// comma a spreadsheet also starts a cell inside of the text, whatever the quotes say.
 pub fn text_cell(text: &str) -> String {
-    let guard = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        "'"
+    let mut safe = String::with_capacity(text.len() + 1);
+    for (i, part) in text.split_inclusive([';', '\t', '\n', '\r']).enumerate() {
+        // Quotes at the start of such an inner cell vanish and would only hide the formula.
+        let read = if i == 0 {
+            part
+        } else {
+            part.trim_start_matches('"')
+        };
+        if read.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            safe.push('\'');
+        }
+        safe.push_str(part);
+    }
+    if safe.contains(['"', ',', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        ""
-    };
-    if text.contains(['"', ',', '\n', '\r']) {
-        format!("\"{guard}{}\"", text.replace('"', "\"\""))
-    } else {
-        format!("{guard}{text}")
+        safe
     }
 }
 

@@ -367,7 +367,7 @@ fn cell_text(day: usize, hour: usize, spread: Option<&Spread>) -> String {
             number(s.median),
             s.count
         ),
-        None => format!("{when}: no check"),
+        None => format!("{when}: no speed measured without load"),
     }
 }
 

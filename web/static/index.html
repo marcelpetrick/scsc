@@ -116,7 +116,7 @@
           </figure>
           <figure class="chart" id="c-ping-figure">
             <figcaption><h3>Ping <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>idle</li><li><i class="key k-loaded"></i>while downloading</li></ul></figcaption>
-            <canvas id="c-ping" class="plot " data-testid="c-ping" role="img" aria-label="Ping, ms. All values are in the table of checks."></canvas>
+            <canvas id="c-ping" class="plot " data-testid="c-ping" role="img" aria-label="Ping, ms. The idle ping is in the table of checks, the ping while downloading in the details of each check."></canvas>
           </figure>
           <figure class="chart" id="c-jitter-figure">
             <figcaption><h3>Jitter <small>ms</small></h3><ul class="legend"></ul></figcaption>
@@ -128,7 +128,7 @@
           </figure>
           <figure class="chart" id="c-pulse-figure">
             <figcaption><h3>Every minute <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>internet</li><li><i class="key k-isp"></i>provider</li><li><i class="key k-gateway"></i>own router</li><li><i class="mark m-lost">×</i>lost</li><li><i class="key k-outage"></i>outage</li></ul></figcaption>
-            <canvas id="c-pulse" class="plot " data-testid="c-pulse" role="img" aria-label="Every minute, ms. All values are in the table of checks."></canvas>
+            <canvas id="c-pulse" class="plot " data-testid="c-pulse" role="img" aria-label="Pings of every minute to the internet, the provider and the own router, ms. The values are only in the tooltip of the pointer. The outages are in the key numbers."></canvas>
           </figure>
           <p class="muted hint" id="pulse-note" data-testid="pulse-note"></p>
           <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %). A triangle at the top edge is a value above the axis; its tooltip shows the number.</p>
@@ -163,7 +163,7 @@
           <section class="glass plots" tabindex="0" role="group" aria-label="Jitter chart. Arrow keys move, plus and minus zoom, zero shows all.">
           <figure class="chart" id="c-path-figure">
             <figcaption><h3>Jitter on the way <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>test server</li><li><i class="key k-isp"></i>provider</li><li><i class="key k-gateway"></i>own router</li></ul></figcaption>
-            <canvas id="c-path" class="plot tall" data-testid="c-path" role="img" aria-label="Jitter on the way, ms. All values are in the table of checks."></canvas>
+            <canvas id="c-path" class="plot tall" data-testid="c-path" role="img" aria-label="Jitter on the way, ms. The jitter to the test server is in the table of checks, the jitter to the provider and the own router in the details of each check."></canvas>
           </figure>
             <p class="muted hint">Jitter that already shows at the own router comes from the wifi or the home network. A router that is worse than the server behind it only answers pings late and is not the cause.</p>
           </section>

@@ -81,7 +81,9 @@ fn zoom_and_pan_stay_inside() {
 
 #[test]
 fn new_data_keeps_the_zoom() {
-    let (old, new) = (window(0.0, 7.0), window(1.0, 8.0));
+    // The new time is longer, so that keeping the old length would show.
+    let (old, new) = (window(0.0, 7.0), window(1.0, 10.0));
+    assert_ne!(old.clamped(&new), new);
     assert_eq!(old.follow(&old, &new), new, "everything stays everything");
     assert_eq!(window(2.0, 3.0).follow(&old, &new), window(2.0, 3.0));
     assert_eq!(
@@ -1060,6 +1062,7 @@ fn names_are_complete() {
     let states = [Status::Ok, Status::Partial, Status::Failed].map(text::status);
     assert_eq!(states, ["Complete", "Partly measured", "Failed"]);
     let mut names = Origin::ALL.map(text::origin).to_vec();
+    names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), Origin::ALL.len());
     assert_eq!(f::megabytes(12_400_000), "12.4 MB");
@@ -1211,38 +1214,48 @@ fn bucket_lines_have_a_band_and_gaps() {
 
 #[test]
 fn every_column_sorts_by_its_own_field() {
-    let mut a = check(1, MONDAY, Some(1.0));
-    let mut b = check(2, MONDAY + HOUR, Some(2.0));
-    for (m, v, name) in [(&mut a, 1.0, "x"), (&mut b, 2.0, "y")] {
-        m.upload_mbps = Some(v);
-        m.ping_ms = Some(v);
-        m.ping_jitter_ms = Some(v);
-        m.packet_loss_pct = Some(v);
-        m.ssid = Some(name.into());
-        m.isp = Some(name.into());
-        m.download_server = Some(name.into());
-        m.upload_server = Some(name.into());
-    }
-    let all = [&a, &b];
+    // Check number i stands out only in column i, so no two columns give the same order.
+    let count = Column::ALL.len();
+    let checks: Vec<Measurement> = (0..count)
+        .map(|i| {
+            let at = |c| Column::ALL[i] == c;
+            let number = |c| Some(if at(c) { 2.0 } else { 1.0 });
+            let name = |c| Some(if at(c) { "a" } else { "b" }.to_string());
+            let started = MONDAY + if at(Column::Time) { HOUR } else { 0 };
+            let mut m = check(i as i64, started, number(Column::Download));
+            m.upload_mbps = number(Column::Upload);
+            m.ping_ms = number(Column::Ping);
+            m.ping_jitter_ms = number(Column::Jitter);
+            m.packet_loss_pct = number(Column::Loss);
+            m.ssid = name(Column::Connection);
+            m.isp = name(Column::Provider);
+            m.download_server = name(Column::DownloadServer);
+            m.upload_server = name(Column::UploadServer);
+            m
+        })
+        .collect();
+    let all: Vec<&Measurement> = checks.iter().collect();
     let mut names = std::collections::BTreeSet::new();
-    for column in Column::ALL {
+    for (i, column) in Column::ALL.into_iter().enumerate() {
         names.insert(column.label());
         let mut t = Table {
+            column: Column::ALL[(i + 1) % count],
             page: 3,
             ..Table::default()
         };
         t.sort_by(column);
         assert_eq!(t.page, 0);
-        let first = t.sorted(&all)[0].id;
+        assert_eq!(t.sorted(&all)[0].id, i as i64, "{column:?}");
         t.sort_by(column);
-        assert_ne!(t.sorted(&all)[0].id, first, "{column:?} turns around");
+        let last = t.sorted(&all)[count - 1].id;
+        assert_eq!(last, i as i64, "{column:?} turns around");
     }
     assert_eq!(names.len(), Column::ALL.len());
     let mut t = Table::default();
     t.sort_by(Column::Provider);
-    assert_eq!(t.sorted(&all)[0].id, 1, "names start with A");
+    assert!(!t.descending, "names start with A");
     t.sort_by(Column::Ping);
-    assert_eq!(t.sorted(&all)[0].id, 2, "numbers start with the highest");
+    assert!(t.descending, "numbers start with the highest");
 }
 
 #[test]
@@ -1530,4 +1543,75 @@ fn servers_without_a_colour_are_named() {
     assert_eq!(text::other_servers(&[]), "not known");
     let two = ["a".to_string(), "b".to_string()];
     assert!(text::other_servers(&two).starts_with("a, b (grey"));
+}
+
+#[test]
+fn a_narrow_overview_window_can_still_be_moved() {
+    let bounds = window(0.0, 90.0);
+    let part = |w: &Window, x| overview_part(w, x, 1100.0, &bounds);
+    // One day is 12 px wide here: from 550 to 562.
+    let day = window(45.0, 46.0);
+    for (x, wanted) in [
+        (530.0, Part::Outside),
+        (545.0, Part::From),
+        (552.0, Part::Body),
+        (556.0, Part::Body),
+        (560.0, Part::Body),
+        (567.0, Part::To),
+        (582.0, Part::Outside),
+    ] {
+        assert_eq!(part(&day, x), wanted, "{x} px");
+    }
+    // Two hours are 1 px wide, and there is still something to hold.
+    let hours = window(45.0, 45.0 + 2.0 / 24.0);
+    assert_eq!(part(&hours, 547.0), Part::Body);
+    assert_eq!(part(&hours, 554.0), Part::Body);
+    assert_eq!(part(&hours, 540.0), Part::From);
+    assert_eq!(part(&hours, 561.0), Part::To);
+}
+
+#[test]
+fn csv_guard_holds_where_a_spreadsheet_splits_the_text() {
+    // With German settings a cell ends at each semicolon, and quotes inside of it do not help.
+    for (text, cell) in [
+        ("x;=1+1;", "x;'=1+1;"),
+        ("x;;@a", "x;;'@a"),
+        ("=a;-b", "'=a;'-b"),
+        ("x\t=1", "x\t'=1"),
+        ("x;\"=1+1;", "\"x;'\"\"=1+1;\""),
+        ("x\n=1+1", "\"x\n'=1+1\""),
+        ("x\r\n+1", "\"x\r\n'+1\""),
+    ] {
+        assert_eq!(csv::text_cell(text), cell);
+    }
+    for harmless in ["Cafe; Bar", "a-b;c=d", "\u{1f600};\u{e9}", ";", ""] {
+        assert_eq!(csv::text_cell(harmless), harmless);
+    }
+}
+
+#[test]
+fn only_new_colours_are_a_reason_to_save() {
+    let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let mut p = Prefs::default();
+    assert!(p.set_slots(names(&["a"]), names(&["b"])));
+    assert_eq!(
+        (&p.down_slots, &p.up_slots),
+        (&names(&["a"]), &names(&["b"]))
+    );
+    assert!(!p.set_slots(names(&["a"]), names(&["b"])), "nothing is new");
+    assert!(p.set_slots(names(&["a", "c"]), names(&["b"])));
+    assert!(p.set_slots(names(&["a", "c"]), names(&["d"])));
+}
+
+#[test]
+fn changes_of_another_tab_are_taken_over() {
+    let own = Prefs::default();
+    let mut other = own.clone();
+    other.settings.contract_down_mbps = Some(250.0);
+    other.filter.isp = Some("Net A".into());
+    assert_eq!(own.changed_elsewhere(Some(&other.to_json())), Some(other));
+    assert_eq!(own.changed_elsewhere(Some(&own.to_json())), None);
+    // A cleared or broken store is no wish of the user.
+    assert_eq!(own.changed_elsewhere(Some("{broken")), None);
+    assert_eq!(own.changed_elsewhere(None), None);
 }

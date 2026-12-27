@@ -167,10 +167,10 @@ fn load_view_pulses(app: &mut App) {
                 return;
             }
             app.pulse_request = None;
-            if let Ok(pulses) = result {
-                app.view_pulses = Some(pulses);
-                app.redraw();
-            }
+            // Without an answer those of the whole time are shown: the old ones may be of
+            // another part.
+            app.view_pulses = result.ok();
+            app.redraw();
         });
     });
 }

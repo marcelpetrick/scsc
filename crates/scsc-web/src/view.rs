@@ -90,20 +90,21 @@ pub enum Part {
 }
 
 pub fn overview_part(w: &Window, x: f64, width: f64, bounds: &Window) -> Part {
-    /// Wide enough for a finger.
+    /// To each side of an edge. Both sides together are wide enough for a finger.
     const GRIP: f64 = 12.0;
     let (from, to) = (bounds.x_of(w.from, width), bounds.x_of(w.to, width));
-    let (near_from, near_to) = ((x - from).abs(), (x - to).abs());
-    if near_from.min(near_to) <= GRIP {
-        if near_from < near_to {
-            Part::From
-        } else {
-            Part::To
-        }
-    } else if x > from && x < to {
+    let (middle, half) = ((from + to) / 2.0, (to - from) / 2.0);
+    // In a narrow window the grips make room, or else it could be sized but never moved.
+    let body = (half - GRIP).max(GRIP / 2.0);
+    let away = (x - middle).abs();
+    if away < body {
         Part::Body
-    } else {
+    } else if away > half.max(body) + GRIP {
         Part::Outside
+    } else if x < middle {
+        Part::From
+    } else {
+        Part::To
     }
 }
 

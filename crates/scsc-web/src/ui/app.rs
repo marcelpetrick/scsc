@@ -114,11 +114,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let stored = storage().and_then(|s| s.get_item(STORE).ok().flatten());
         let now = dom::now();
         let empty = Window::new(now - 1.0, now);
         Self {
-            prefs: Prefs::parse(stored.as_deref()),
+            prefs: Prefs::parse(stored().as_deref()),
             all: Vec::new(),
             info: None,
             loading: false,
@@ -205,9 +204,13 @@ impl App {
     pub fn assign_colors(&mut self) {
         let down = choices(&self.all, |m| m.download_server.as_deref());
         let up = choices(&self.all, |m| m.upload_server.as_deref());
-        self.prefs.down_slots = assign_slots(&self.prefs.down_slots, &down);
-        self.prefs.up_slots = assign_slots(&self.prefs.up_slots, &up);
-        self.save();
+        let down = assign_slots(&self.prefs.down_slots, &down);
+        let up = assign_slots(&self.prefs.up_slots, &up);
+        // This runs with every refresh, and without need it must not write over what another
+        // tab has stored.
+        if self.prefs.set_slots(down, up) {
+            self.save();
+        }
     }
 
     /// Applies the filters. `show_all` also resets the zoom.
@@ -273,11 +276,27 @@ impl App {
     /// After a changed filter or setting.
     pub fn changed(&mut self, new_time: bool) {
         self.save();
+        self.apply(new_time);
+    }
+
+    /// Another tab has stored something. It is not saved again, or else two tabs could answer
+    /// each other without end.
+    pub fn take_over(&mut self) {
+        if let Some(prefs) = self.prefs.changed_elsewhere(stored().as_deref()) {
+            let new_time = prefs.range != self.prefs.range;
+            self.prefs = prefs;
+            self.apply(new_time);
+        }
+    }
+
+    fn apply(&mut self, new_time: bool) {
         self.table.page = 0;
         self.hover = None;
         self.recompute(new_time);
         panels::render(self);
         if new_time {
+            // They belong to the time before and would hide the new ones.
+            self.view_pulses = None;
             net::load_range_pulses(self);
             net::load_view_pulses_soon(self);
         }
@@ -310,4 +329,8 @@ impl App {
 
 fn storage() -> Option<web_sys::Storage> {
     dom::window().local_storage().ok().flatten()
+}
+
+fn stored() -> Option<String> {
+    storage()?.get_item(STORE).ok().flatten()
 }

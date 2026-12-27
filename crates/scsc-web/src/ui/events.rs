@@ -68,6 +68,17 @@ fn page() {
     on(&dom::window(), "resize", |_: Event| {
         with(App::redraw);
     });
+    // The browser tells only the other tabs, never the one that stored something.
+    on(&dom::window(), "storage", |_: Event| {
+        with(App::take_over);
+    });
+    // The tooltip of a finger stays after the lift, until the next tap somewhere else.
+    on(&dom::document(), "pointerdown", |e: PointerEvent| {
+        let target = e.target().and_then(|t| t.dyn_into::<Element>().ok());
+        if !target.is_some_and(|t| chart_ids().any(|id| t.id() == id)) {
+            with(hide_tip);
+        }
+    });
 }
 
 fn on_select(id: &'static str, set: impl Fn(&mut Prefs, Option<&str>) + 'static) {
@@ -138,6 +149,12 @@ fn filters() {
     on_click("nomatch-reset", reset);
 }
 
+fn hide_tip(app: &mut App) {
+    if app.hover.take().is_some() {
+        app.redraw();
+    }
+}
+
 /// Middle of the visible time.
 fn center(app: &App) -> f64 {
     (app.view.from + app.view.to) / 2.0
@@ -188,10 +205,7 @@ fn chart_key(e: KeyboardEvent) {
             ("-" | "_", _) => zoom(app, 1.0 / 0.7),
             ("0", _) => show_all(app),
             ("Enter", _) => open_hovered(app),
-            ("Escape", _) => {
-                app.hover = None;
-                app.redraw();
-            }
+            ("Escape", _) => hide_tip(app),
             _ => return false,
         }
         true
@@ -239,14 +253,12 @@ fn open_hovered(app: &mut App) {
         .hover
         .as_ref()
         .and_then(|h| nearest(points, h.t, &app.view));
-    // In a group of checks it would be chance which one opens.
-    let width = by_id::<Element>("c-speed").map_or(0.0, |c| f64::from(c.client_width()));
-    let single = mode(
-        count_visible(points, &app.view),
-        &app.view,
-        width.max(300.0),
-        0,
-    ) == Mode::Single;
+    // In a group of checks it would be chance which one opens. The width is that of the plot,
+    // as in the drawing, or else both could disagree about what is a group.
+    let canvas = app.hover.as_ref().and_then(|h| by_id::<Element>(&h.canvas));
+    let width = canvas.map_or(0.0, |c| f64::from(c.client_width()) - LEFT - RIGHT);
+    let sight = count_visible(points, &app.view);
+    let single = mode(sight, &app.view, width, 0) == Mode::Single;
     let id = found
         .filter(|_| single)
         .and_then(|i| app.shown.get(i))
@@ -301,15 +313,16 @@ fn chart(id: &'static str) {
         with(|app| released(app, &e, true));
     });
     on_id(id, "pointercancel", |e: PointerEvent| {
-        with(|app| released(app, &e, false));
+        with(|app| {
+            // The browser took the finger for scrolling, so nobody asked for a tooltip.
+            app.hover = None;
+            released(app, &e, false);
+        });
     });
     on_id(id, "pointerleave", |e: PointerEvent| {
         // A finger leaves with every lift; its tooltip should stay readable.
         if e.pointer_type() == "mouse" {
-            with(|app| {
-                app.hover = None;
-                app.redraw();
-            });
+            with(hide_tip);
         }
     });
     on_id(id, "dblclick", |_: MouseEvent| {

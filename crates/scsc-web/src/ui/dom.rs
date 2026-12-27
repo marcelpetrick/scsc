@@ -145,8 +145,21 @@ pub fn keep_focus(container: &Element, render: impl FnOnce()) {
     for i in 0..all.length() {
         let found = all.item(i).and_then(|n| n.dyn_into::<HtmlElement>().ok());
         if let Some(e) = found.filter(|e| e.get_attribute("data-focus").as_ref() == Some(&key)) {
-            let _ = e.focus();
+            focus_in_place(&e);
             return;
         }
+    }
+}
+
+/// Without scrolling: the user may read another part of the page by now.
+fn focus_in_place(e: &HtmlElement) {
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"preventScroll".into(), &JsValue::TRUE);
+    let focus = js_sys::Reflect::get(e, &"focus".into());
+    if let Some(focus) = focus
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    {
+        let _ = focus.call1(e, &options);
     }
 }

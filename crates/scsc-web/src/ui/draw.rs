@@ -626,13 +626,13 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
     });
     plot.selection(app);
     if pulses.buckets.is_empty() {
+        let text = if app.pulses().is_some() {
+            "No every-minute pings in this time"
+        } else {
+            "The every-minute pings are not loaded"
+        };
         plot.fill("ink-2");
-        plot.text(
-            "No every-minute pings in this time",
-            LEFT + plot.w / 2.0,
-            TOP + plot.h / 2.0,
-            "center",
-        );
+        plot.text(text, LEFT + plot.w / 2.0, TOP + plot.h / 2.0, "center");
     }
     let h = app.hover.as_ref()?;
     let bucket = pulses::nearest(pulses, h.t, view);
