@@ -21,13 +21,17 @@ SCSC (simple continuous speed check) measures the internet connection about once
 
 A provider could treat known, regular speed tests better than normal traffic. So that the results show what normal use gets, each check varies at random: the minute within the hour, the servers, the amount of data, the number of connections, the order of download and upload, and the pauses. All transfers are ordinary HTTPS to public test servers.
 
+A public server can be down or refuse a request. Then the check tries one other server, chosen at random. Both tries together stay within the data limit; when less than a quarter of it is left, there is no second try. The stored server is the one the value came from, and the error text names the one that failed. The result still counts as complete.
+
+The speed of an upload over time comes from the byte counter of the network interface, because data that is handed to the system can wait there for a while. Without that counter there is no upload jitter. The counter also includes other programs, whose traffic before the check is recorded as background load.
+
 ## Finding the cause of jitter
 
-Each check pings three points at the same time: the own router, the first public router of the provider, and the test server. Jitter that already shows at the router comes from the wifi or home network; jitter that starts at the provider's router comes from the line; jitter that shows only at the server comes from further away. Ping under load, wifi signal, repeated frames, channel use, power saving, lost TCP segments and the load of the computer narrow it down. Addresses of the provider's router are not stored, and of the access point only the last two bytes.
+Each check pings three points at the same time: the own router, the first public router of the provider, and the test server. The test server is the first download server of the check. When it answers neither ping nor a TCP connection, the spare server takes its place. Ping, name lookup and connect time always belong to the server in `ping_target`, which can differ from the server of the download. If no server answers but a transfer works, the loss is stored as not measured. Jitter that already shows at the router comes from the wifi or home network; jitter that starts at the provider's router comes from the line; jitter that shows only at the server comes from further away. Ping under load, wifi signal, repeated frames, channel use, power saving, lost TCP segments and the load of the computer narrow it down. Addresses of the provider's router are not stored, and of the access point only the last two bytes.
 
 ## Every-minute watch
 
-Between the hourly checks, one ping a minute goes to the same three points, with a fixed address (1.1.1.1) as the point in the internet. It finds short outages and spikes that an hourly check cannot see. The second within the minute varies. The watch pauses while a check runs, because the check itself delays pings. When old checks are deleted, the pings from before the oldest remaining check go with them.
+Between the hourly checks, one ping a minute goes to the same three points, with a fixed address as the point in the internet: 1.1.1.1, or 2606:4700:4700::1111 where there is only IPv6. It finds short outages and spikes that an hourly check cannot see. The second within the minute varies. The watch pauses while a check runs, because the check itself delays pings. When old checks are deleted, the pings from before the oldest remaining check go with them.
 
 ## Dashboard files
 

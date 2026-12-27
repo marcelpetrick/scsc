@@ -27,7 +27,7 @@ use crate::plan::{Limits, Plan};
 use crate::schedule::HOUR;
 
 pub const DAYS: i64 = 60;
-pub const SLOW_SERVER: &str = "ovh";
+pub const SLOW_SERVER: &str = "vultr-fra";
 const MINUTE: i64 = 60_000;
 const OUTAGES: usize = 8;
 

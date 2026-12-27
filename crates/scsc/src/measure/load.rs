@@ -112,7 +112,7 @@ fn rate_mbps(before: Option<u64>, after: Option<u64>, time: Duration) -> Option<
     Some(maths::mbps(bytes, time))
 }
 
-fn statistic(system: &System, interface: &str, name: &str) -> Option<u64> {
+pub fn statistic(system: &System, interface: &str, name: &str) -> Option<u64> {
     let path = format!("sys/class/net/{interface}/statistics/{name}");
     system.read(&path)?.trim().parse().ok()
 }

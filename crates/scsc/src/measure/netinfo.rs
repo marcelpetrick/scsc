@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Which interface carries the internet traffic, and what kind it is.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use scsc_core::ConnType;
@@ -13,9 +13,15 @@ use super::system::System;
 /// Short, because the every-minute watch must be done in two seconds.
 const TOOL_LIMIT: Duration = Duration::from_millis(500);
 
+/// Well-known addresses in the internet, the same service for IPv4 and IPv6.
+pub const INTERNET_V4: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+pub const INTERNET_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub dev: String,
+    /// There is no IPv4 route, so only IPv6 addresses can be reached.
+    pub ipv6_only: bool,
     pub gateway: Option<IpAddr>,
     metric: u32,
 }
@@ -49,7 +55,12 @@ pub fn connection(system: &System) -> Option<Connection> {
     let route = default_route(system)?;
     // Some VPNs keep the normal default route and win by more exact routes or by rules.
     // Asking for the route to a public address shows them. This sends nothing.
-    let used = ip(system, &["-j", "route", "get", "1.1.1.1"])
+    let target = if route.ipv6_only {
+        INTERNET_V6.to_string()
+    } else {
+        INTERNET_V4.to_string()
+    };
+    let used = ip(system, &["-j", "route", "get", &target])
         .and_then(|text| best_route(&text))
         .map(|r| r.dev)
         .filter(|dev| classify(system, dev) == ConnType::Vpn);
@@ -68,7 +79,13 @@ pub fn default_route(system: &System) -> Option<Route> {
     ip(system, &["-j", "route", "show", "default"])
         .and_then(|text| best_route(&text))
         .or_else(|| proc_route(&system.read("proc/net/route")?))
-        .or_else(|| best_route(&ip(system, &["-j", "-6", "route", "show", "default"])?))
+        .or_else(|| {
+            let route = best_route(&ip(system, &["-j", "-6", "route", "show", "default"])?)?;
+            Some(Route {
+                ipv6_only: true,
+                ..route
+            })
+        })
 }
 
 fn ip(system: &System, args: &[&str]) -> Option<String> {
@@ -108,6 +125,7 @@ fn best_route(json: &str) -> Option<Route> {
             };
             Some(Route {
                 dev,
+                ipv6_only: false,
                 gateway,
                 metric: r.metric,
             })
@@ -129,6 +147,7 @@ fn proc_route(text: &str) -> Option<Route> {
             let gateway = Ipv4Addr::from(hex(2)?.swap_bytes());
             usable.then_some(Route {
                 dev: (*f.first()?).to_string(),
+                ipv6_only: false,
                 gateway: (!gateway.is_unspecified()).then_some(IpAddr::V4(gateway)),
                 metric: f.get(6)?.parse().ok()?,
             })
@@ -331,14 +350,35 @@ mod tests {
                 .then(|| DEFAULT.replace("wlan0", "six0"))
         };
         let system = System::fake(root.path(), &NEVER, v6);
-        assert_eq!(default_route(&system).unwrap().dev, "six0");
+        let route = default_route(&system).unwrap();
+        assert_eq!((route.dev.as_str(), route.ipv6_only), ("six0", true));
         fs::create_dir_all(root.path().join("proc/net")).unwrap();
         let line = "Iface\neth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\n";
         fs::write(root.path().join("proc/net/route"), line).unwrap();
-        assert_eq!(default_route(&system).unwrap().dev, "eth0");
+        let route = default_route(&system).unwrap();
+        assert_eq!((route.dev.as_str(), route.ipv6_only), ("eth0", false));
         assert_eq!(
             connection(&System::fake(&root.path().join("x"), &NEVER, |_, _| None)),
             None
+        );
+    }
+
+    #[test]
+    fn an_ipv6_only_network_is_asked_for_an_ipv6_route() {
+        let root = tempfile::tempdir().unwrap();
+        let device = root.path().join("sys/class/net/tun0");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("type"), "65534\n").unwrap();
+        let never = AtomicBool::new(false);
+        let system = System::fake(root.path(), &never, |_, args| match args {
+            ["-j", "-6", ..] => Some(r#"[{"dst":"default","dev":"eth0"}]"#.into()),
+            [.., "2606:4700:4700::1111"] => Some(r#"[{"dst":"x","dev":"tun0"}]"#.into()),
+            _ => None,
+        });
+        let connection = connection(&system).unwrap();
+        assert_eq!(
+            (connection.interface.as_str(), connection.vpn_active),
+            ("tun0", true)
         );
     }
 

@@ -19,16 +19,20 @@ pub struct Server {
 pub enum ServerKind {
     /// GET, with `{bytes}` in the URL replaced by the wanted size.
     DownloadSized { url: String },
-    /// GET of a large static file with a `Range: bytes=0-N` header. `file_bytes` is its size.
+    /// GET of a part of a static file, `Range: bytes=A-B`, from a random place in the file.
+    /// `file_bytes` is its size.
     DownloadRange { url: String, file_bytes: u64 },
-    /// POST of random bytes.
-    Upload { url: String },
+    /// POST of random bytes, at most `max_request` in one request.
+    Upload { url: String, max_request: u64 },
 }
 
 /// Limits for one transfer. It ends at whichever comes first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
     pub server: Server,
+    /// Other servers for the same job, in random order. The first one is used when `server`
+    /// gives no result.
+    pub spares: Vec<Server>,
     pub max_duration: Duration,
     /// Total over all streams.
     pub max_bytes: u64,
@@ -50,8 +54,10 @@ pub struct Plan {
 
 /// 1 MiB, the unit of the caps on the command line.
 pub const MIB: u64 = 1_048_576;
-/// Largest allowed cap. No file of a download server is smaller than this.
+/// Largest allowed cap.
 pub const MAX_CAP_MIB: u64 = 1_000;
+/// Largest single request. Some servers refuse more.
+pub const MAX_REQUEST: u64 = 25_000_000;
 
 /// What the user allows a check to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,9 +90,12 @@ impl Plan {
     }
 }
 
-fn transfer(rng: &mut fastrand::Rng, servers: [Server; 3], cap: u64) -> Transfer {
+fn transfer(rng: &mut fastrand::Rng, mut servers: Vec<Server>, cap: u64) -> Transfer {
+    let server = servers.swap_remove(rng.usize(..servers.len()));
+    rng.shuffle(&mut servers);
     Transfer {
-        server: servers[rng.usize(..servers.len())].clone(),
+        server,
+        spares: servers,
         max_duration: Duration::from_millis(rng.u64(7_000..=11_000)),
         // Not less than 75 %: small transfers measure less exactly.
         max_bytes: rng.u64((cap - cap / 4)..=cap),
@@ -103,8 +112,12 @@ fn server(name: &str, host: &str, kind: ServerKind) -> Server {
     }
 }
 
-pub(crate) fn download_servers() -> [Server; 3] {
-    [
+pub(crate) fn download_servers() -> Vec<Server> {
+    let range = |name, host, path, file_bytes| {
+        let url = format!("https://{host}{path}");
+        server(name, host, ServerKind::DownloadRange { url, file_bytes })
+    };
+    vec![
         server(
             "cloudflare",
             "speed.cloudflare.com",
@@ -112,37 +125,52 @@ pub(crate) fn download_servers() -> [Server; 3] {
                 url: "https://speed.cloudflare.com/__down?bytes={bytes}".into(),
             },
         ),
-        server(
-            "ovh",
-            "proof.ovh.net",
-            ServerKind::DownloadRange {
-                url: "https://proof.ovh.net/files/1Gb.dat".into(),
-                file_bytes: 1_073_741_824,
-            },
-        ),
-        server(
+        range(
             "wtnet",
             "speedtest.wtnet.de",
-            ServerKind::DownloadRange {
-                url: "https://speedtest.wtnet.de/files/1000mb.bin".into(),
-                file_bytes: 1_048_576_000,
-            },
+            "/files/1000mb.bin",
+            1_048_576_000,
+        ),
+        range(
+            "vultr-fra",
+            "fra-de-ping.vultr.com",
+            "/vultr.com.100MB.bin",
+            104_857_600,
+        ),
+        range(
+            "core-backbone-fra",
+            "fra.lg.core-backbone.com",
+            "/files/100MB.test",
+            100_000_000,
+        ),
+        range(
+            "scaleway",
+            "scaleway.testdebit.info",
+            "/100M.iso",
+            100_000_000,
         ),
     ]
 }
 
-pub(crate) fn upload_servers() -> [Server; 3] {
-    let upload = |name, host, path| {
+pub(crate) fn upload_servers() -> Vec<Server> {
+    let upload = |name, host, path, max_request| {
         let url = format!("https://{host}{path}");
-        server(name, host, ServerKind::Upload { url })
+        server(name, host, ServerKind::Upload { url, max_request })
     };
-    [
-        upload("cloudflare", "speed.cloudflare.com", "/__up"),
-        upload("wtnet", "speedtest.wtnet.de", "/backend/empty.php"),
+    vec![
+        upload("cloudflare", "speed.cloudflare.com", "/__up", MAX_REQUEST),
+        upload(
+            "wtnet",
+            "speedtest.wtnet.de",
+            "/backend/empty.php",
+            MAX_REQUEST,
+        ),
+        // Answers 8 MiB with HTTP 413.
         upload(
             "clouvider-fra",
             "fra.speedtest.clouvider.net",
             "/backend/empty.php",
+            4 * MIB,
         ),
     ]
 }
@@ -185,6 +213,30 @@ mod tests {
     }
 
     #[test]
+    fn all_other_servers_are_spares_in_random_order() {
+        let plans = plans(&Limits::default());
+        for (part, all) in [
+            (
+                (|p| &p.download) as fn(&Plan) -> &Transfer,
+                download_servers(),
+            ),
+            (|p| &p.upload, upload_servers()),
+        ] {
+            let mut orders = BTreeSet::new();
+            for t in plans.iter().map(part) {
+                let names: Vec<_> = std::iter::once(&t.server)
+                    .chain(&t.spares)
+                    .map(|s| s.name.clone())
+                    .collect();
+                assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), all.len());
+                orders.insert(names);
+            }
+            let possible: usize = (1..=all.len()).product();
+            assert_eq!(orders.len(), possible);
+        }
+    }
+
+    #[test]
     fn default_caps_are_10_and_20_mib() {
         let limits = Limits::default();
         assert_eq!(limits.max_down_bytes, 10_485_760);
@@ -202,7 +254,14 @@ mod tests {
             .iter()
             .map(|p| p.upload.server.name.as_str())
             .collect();
-        assert_eq!(downloads, ["cloudflare", "ovh", "wtnet"].into());
+        let expected = [
+            "cloudflare",
+            "core-backbone-fra",
+            "scaleway",
+            "vultr-fra",
+            "wtnet",
+        ];
+        assert_eq!(downloads, expected.into());
         assert_eq!(uploads, ["cloudflare", "clouvider-fra", "wtnet"].into());
         for server in download_servers().into_iter().chain(upload_servers()) {
             let url = match &server.kind {
@@ -211,10 +270,14 @@ mod tests {
                     url
                 }
                 ServerKind::DownloadRange { url, file_bytes } => {
-                    assert!(*file_bytes >= MAX_CAP_MIB * MIB);
+                    assert!(*file_bytes >= MAX_REQUEST);
                     url
                 }
-                ServerKind::Upload { url } => url,
+                ServerKind::Upload { url, max_request } => {
+                    let small = server.name == "clouvider-fra";
+                    assert_eq!(*max_request, if small { 4 * MIB } else { MAX_REQUEST });
+                    url
+                }
             };
             assert!(
                 url.starts_with(&format!("https://{}/", server.host)),

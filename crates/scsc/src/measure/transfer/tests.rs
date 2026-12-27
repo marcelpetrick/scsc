@@ -17,13 +17,20 @@ fn points(values: &[(u64, u64)]) -> Vec<Point> {
         .collect()
 }
 
-fn course(values: &[(u64, u64)], complete: bool) -> Course {
+fn course(values: &[(u64, u64)], complete: bool) -> Course<'static> {
     Course {
         points: points(values),
         failures: Vec::new(),
         complete,
         running: 0,
+        line: Vec::new(),
+        counter: None,
+        window: None,
     }
+}
+
+fn failed<T>(reason: &str) -> Result<T, String> {
+    Err(reason.into())
 }
 
 const TEN_SECONDS: Duration = Duration::from_secs(10);
@@ -82,8 +89,8 @@ fn jitter_is_the_spread_after_the_warm_up() {
         (400, 1_500_000),
     ]);
     let expected = (128.0_f64 / 3.0).sqrt();
-    assert!((jitter(&p, Duration::from_millis(100)).unwrap() - expected).abs() < 1e-6);
-    assert_eq!(jitter(&p, Duration::from_millis(150)), None);
+    assert!((jitter(&p, Duration::from_millis(100), 1.0).unwrap() - expected).abs() < 1e-6);
+    assert_eq!(jitter(&p, Duration::from_millis(150), 1.0), None);
 }
 
 #[test]
@@ -96,10 +103,7 @@ fn small_upload_counts_until_the_answer() {
     let report = judge(&c, Phase::Upload, TEN_SECONDS).unwrap();
     assert!((report.mbps - 20.0).abs() < 1e-6, "{}", report.mbps);
     assert_eq!(report.ms, 400);
-    assert!(
-        report.samples.iter().all(|s| s.mbps > 0.0),
-        "waiting is not a standstill"
-    );
+    assert_eq!((report.samples, report.jitter_mbps), (Vec::new(), None));
 }
 
 #[test]
@@ -112,9 +116,9 @@ fn stalled_or_refused_is_an_error() {
         judge(&refused, Phase::Upload, TEN_SECONDS),
         Err("HTTP 413".into())
     );
-    assert!(
-        judge(&refused, Phase::Download, TEN_SECONDS).is_ok(),
-        "received data is real"
+    assert_eq!(
+        judge(&refused, Phase::Download, TEN_SECONDS),
+        Err("HTTP 413".into())
     );
 }
 
@@ -137,7 +141,7 @@ fn stores_at_most_sixty_samples_and_loses_no_byte() {
 #[test]
 fn tiny_last_slice_is_merged() {
     let mut p = points(&[(0, 0), (50, 10), (100, 20), (101, 90)]);
-    merge_short_end(&mut p);
+    merge_short_end(&mut p, MIN_SLICE);
     assert_eq!(p, points(&[(0, 0), (50, 10), (101, 90)]));
 }
 
@@ -150,6 +154,7 @@ fn transfer(kind: ServerKind, max_bytes: u64, max_ms: u64, streams: usize) -> Tr
     };
     Transfer {
         server,
+        spares: Vec::new(),
         max_duration: Duration::from_millis(max_ms),
         max_bytes,
         streams,
@@ -170,6 +175,7 @@ fn upload(server: &TestServer, max_bytes: u64, max_ms: u64, streams: usize) -> T
     transfer(
         ServerKind::Upload {
             url: server.url("/up"),
+            max_request: MAX_REQUEST,
         },
         max_bytes,
         max_ms,
@@ -179,7 +185,8 @@ fn upload(server: &TestServer, max_bytes: u64, max_ms: u64, streams: usize) -> T
 
 fn measure(transfer: &Transfer, phase: Phase) -> Result<Report, String> {
     let never = AtomicBool::new(false);
-    run(&System::real(&never), transfer, phase, &Activity::default())
+    let system = System::real(&never);
+    run(&system, "none", transfer, phase, &Activity::default()).map_err(|f| f.reason)
 }
 
 #[test]
@@ -327,13 +334,20 @@ fn stop_ends_a_running_transfer_and_all_its_threads() {
         let system = System::real(&stop);
         let begin = Instant::now();
         let result = thread::scope(|scope| {
-            let result =
-                scope.spawn(|| run(&system, &transfer, Phase::Download, &Activity::default()));
+            let result = scope.spawn(|| {
+                run(
+                    &system,
+                    "none",
+                    &transfer,
+                    Phase::Download,
+                    &Activity::default(),
+                )
+            });
             thread::sleep(Duration::from_millis(200));
             stop.store(true, Ordering::Relaxed);
             result.join().unwrap()
         });
-        assert_eq!(result, Err("stopped".into()));
+        assert_eq!(result.unwrap_err().reason, "stopped");
         assert!(
             begin.elapsed() < Duration::from_secs(1),
             "{:?}",
@@ -349,11 +363,12 @@ fn nothing_is_sent_after_a_stop() {
     let transfer = sized(&server, MIB, 1000, 2);
     let result = run(
         &System::real(&stop),
+        "none",
         &transfer,
         Phase::Download,
         &Activity::default(),
     );
-    assert_eq!(result, Err("stopped".into()));
+    assert_eq!(result, Err(Failed::early("stopped")));
     thread::sleep(Duration::from_millis(100));
     assert!(server.requests().is_empty());
 }
@@ -418,21 +433,229 @@ fn readable_errors() {
         "timed out"
     );
     assert!(!is_unreachable(&ureq::Error::StatusCode(500)));
+    let secret = "certificate for private.example";
+    let io = |kind| ureq::Error::Io(io::Error::new(kind, secret));
+    use io::ErrorKind::*;
+    for (error, text) in [
+        (io(InvalidData), NO_TLS),
+        (io(ConnectionRefused), "connection refused"),
+        (io(HostUnreachable), "server not reachable"),
+        (io(TimedOut), "timed out"),
+        (io(ConnectionReset), "connection lost"),
+        (ureq::Error::ConnectionFailed, "server not reachable"),
+        (ureq::Error::Tls("private"), NO_TLS),
+        (ureq::Error::BadUri(secret.into()), "unexpected answer"),
+    ] {
+        assert_eq!(describe(&error), text);
+    }
 }
 
 #[test]
 fn closed_port_and_wrong_kind() {
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let kind = ServerKind::Upload {
-        url: format!("http://{address}/up"),
+        url: "http://127.0.0.1:1/up".into(),
+        max_request: MAX_REQUEST,
     };
     let closed = transfer(kind, MIB, 1000, 1);
-    assert!(measure(&closed, Phase::Upload).is_err());
+    assert_eq!(
+        measure(&closed, Phase::Upload),
+        failed("connection refused")
+    );
     assert_eq!(
         measure(&closed, Phase::Download),
         Err("the server is of the wrong kind".into())
     );
+}
+
+#[test]
+fn one_refused_stream_is_an_error() {
+    // Two of three streams get data, the third one a refusal.
+    let server = TestServer::start(Mode::StatusAfter(2, 429));
+    let transfer = sized(&server, 9_000_000, 5000, 3);
+    assert_eq!(measure(&transfer, Phase::Download), failed("HTTP 429"));
+}
+
+#[test]
+fn an_answer_without_the_range_is_an_error() {
+    let server = TestServer::start(Mode::WholeFile);
+    let kind = ServerKind::DownloadRange {
+        url: server.url("/file"),
+        file_bytes: 5_000_000,
+    };
+    let result = measure(&transfer(kind, 4_000_000, 3000, 2), Phase::Download);
+    assert_eq!(result, failed("the server ignores the wanted range"));
+}
+
+#[test]
+fn upload_requests_respect_the_server_limit() {
+    let server = TestServer::start(Mode::Normal);
+    let mut transfer = upload(&server, 10 * MIB, 5000, 2);
+    transfer.server.kind = ServerKind::Upload {
+        url: server.url("/up"),
+        max_request: 2 * MIB,
+    };
+    assert!(measure(&transfer, Phase::Upload).is_ok());
+    let requests = server.requests();
+    let sizes: Vec<u64> = requests
+        .iter()
+        .filter(|r| r.starts_with("post "))
+        .filter_map(|r| {
+            r.split_once("content-length: ")?
+                .1
+                .lines()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert_eq!(sizes, [2 * MIB; 5]);
+}
+
+#[test]
+fn the_window_ends_with_the_first_stream() {
+    // 200 Mbit/s with all streams, then one slow stream finishes alone.
+    let values = [
+        (0, 0),
+        (500, 12_500_000),
+        (1000, 25_000_000),
+        (3000, 26_000_000),
+    ];
+    let mut c = course(&values, true);
+    c.window = Some(Duration::from_millis(1000));
+    let report = judge(&c, Phase::Download, TEN_SECONDS).unwrap();
+    assert!((report.mbps - 200.0).abs() < 1e-6, "{}", report.mbps);
+    assert_eq!((report.ms, report.bytes), (3000, 26_000_000));
+    assert_eq!(report.samples.last().map(|s| s.t_ms), Some(3000));
+}
+
+#[test]
+fn a_slow_last_stream_does_not_lower_the_rate() {
+    // 16 and 4 Mbit/s: together 20, but the slow stream needs four times as long.
+    let server = TestServer::start(Mode::Uneven(20_000));
+    let report = measure(&sized(&server, 2_000_000, 8000, 2), Phase::Download).unwrap();
+    assert_eq!(report.bytes, 2_000_000);
+    assert!((13.0..=22.0).contains(&report.mbps), "{}", report.mbps);
+}
+
+fn upload_over_a_line(server: &TestServer, transfer: &Transfer) -> Report {
+    let root = tempfile::tempdir().unwrap();
+    let never = AtomicBool::new(false);
+    let system = System::fake(root.path(), &never, |_, _| None);
+    server.while_counted(root.path(), "eth0", || {
+        run(
+            &system,
+            "eth0",
+            transfer,
+            Phase::Upload,
+            &Activity::default(),
+        )
+        .unwrap()
+    })
+}
+
+#[test]
+fn a_steady_line_has_no_upload_jitter() {
+    // Two streams with 20 Mbit/s each.
+    let server = TestServer::start(Mode::Steady(2_500_000));
+    let report = upload_over_a_line(&server, &upload(&server, 10_000_000, 10_000, 2));
+    assert!((36.0..44.0).contains(&report.mbps), "{}", report.mbps);
+    let jitter = report.jitter_mbps.unwrap();
+    assert!(jitter < 4.0, "{jitter}");
+    assert!(
+        (6..=9).contains(&report.samples.len()),
+        "{}",
+        report.samples.len()
+    );
+    let rates: Vec<f64> = report.samples.iter().map(|s| s.mbps).collect();
+    assert!(rates.iter().all(|r| (30.0..50.0).contains(r)), "{rates:?}");
+    assert_eq!(report.bytes, 10_000_000);
+}
+
+#[test]
+fn an_upload_cut_by_time_counts_what_was_sent() {
+    let server = TestServer::start(Mode::Steady(2_500_000));
+    let report = upload_over_a_line(&server, &upload(&server, 100 * MIB, 1500, 1));
+    assert!((17.0..23.0).contains(&report.mbps), "{}", report.mbps);
+    // 1.5 s with 2.5 MB/s. The socket buffers took more.
+    assert!(
+        (3_000_000..4_400_000).contains(&report.bytes),
+        "{}",
+        report.bytes
+    );
+}
+
+#[test]
+fn a_counter_that_starts_again_is_not_used() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("sys/class/net/eth0/statistics");
+    std::fs::create_dir_all(&folder).unwrap();
+    let set = |n: &str| std::fs::write(folder.join("tx_bytes"), n).unwrap();
+    let never = AtomicBool::new(false);
+    let system = System::fake(root.path(), &never, |_, _| None);
+    let server = TestServer::start(Mode::Normal);
+    let job = Job::new(&upload(&server, MIB, 1000, 1), 1);
+    set("500");
+    let mut c = Course::new(&system, Some("eth0"));
+    set("700");
+    c.record(&system, &job);
+    assert_eq!(c.line.last().map(|p| p.bytes), Some(200));
+    set("3");
+    c.record(&system, &job);
+    assert_eq!((c.line.len(), c.points.len()), (0, 3));
+}
+
+#[test]
+fn a_failed_server_reports_the_used_data() {
+    let server = TestServer::start(Mode::StatusAfter(2, 429));
+    let transfer = sized(&server, 9_000_000, 5000, 3);
+    let never = AtomicBool::new(false);
+    let system = System::real(&never);
+    let result = run(
+        &system,
+        "none",
+        &transfer,
+        Phase::Download,
+        &Activity::default(),
+    );
+    let used = result.unwrap_err().used;
+    // Also data that was still on its way counts.
+    assert!(
+        server.sent() <= used && used <= 6_000_000,
+        "{} {used}",
+        server.sent()
+    );
+}
+
+#[test]
+fn a_refused_request_uses_no_data_also_after_the_end() {
+    let server = TestServer::start(Mode::Status(429));
+    let job = Job::new(&sized(&server, MIB, 5000, 1), 1);
+    let agent = super::super::http_agent(Duration::from_secs(5));
+    let refuse = || {
+        thread::scope(|scope| {
+            let stream = scope.spawn(|| stream(&job, &agent));
+            // The request is on its way when the check ends.
+            while job.unclaimed.load(Ordering::Relaxed) == MIB && !stream.is_finished() {
+                std::hint::spin_loop();
+            }
+            job.stop.store(true, Ordering::Relaxed);
+            stream.join().unwrap()
+        })
+    };
+    assert_eq!(refuse(), Some(Failure::Refused("HTTP 429".into())));
+    assert_eq!(job.claim(1), None, "no other stream may ask for it again");
+    assert_eq!(job.used(MIB), 0);
+}
+
+#[test]
+fn pings_do_not_wait_forever() {
+    let stop = AtomicBool::new(true);
+    assert!(!Activity::default().wait_for_begin(&System::real(&stop)));
+    let activity = Activity::default();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _end = activity.guard();
+        activity.begin();
+        panic!("on purpose");
+    }));
+    assert!(result.is_err() && !activity.is_running());
 }

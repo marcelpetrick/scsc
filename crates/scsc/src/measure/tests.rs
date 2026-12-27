@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{fs, net::TcpListener};
 
 use super::testserver::{Mode, TestServer};
 use super::*;
-use crate::plan::{Server, ServerKind};
+use crate::plan::{MAX_REQUEST, ServerKind};
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -18,6 +18,7 @@ fn transfer(name: &str, host: &str, port: u16, kind: ServerKind, max_bytes: u64)
     };
     Transfer {
         server,
+        spares: Vec::new(),
         max_duration: Duration::from_secs(8),
         max_bytes,
         streams: 3,
@@ -36,11 +37,18 @@ fn plan(download: Transfer, upload: Transfer) -> Plan {
     }
 }
 
+fn upload_to(url: String) -> ServerKind {
+    ServerKind::Upload {
+        url,
+        max_request: MAX_REQUEST,
+    }
+}
+
 fn local_plan(down: &TestServer, up: &TestServer) -> Plan {
     let sized = ServerKind::DownloadSized {
         url: down.url("/down?bytes={bytes}"),
     };
-    let upload = ServerKind::Upload { url: up.url("/up") };
+    let upload = upload_to(up.url("/up"));
     plan(
         transfer("local down", "127.0.0.1", down.port(), sized, 10_485_760),
         transfer("local up", "127.0.0.1", up.port(), upload, 2_000_000),
@@ -136,7 +144,9 @@ fn whole_check_of_a_laptop() {
         TestServer::start(Mode::Slow(150_000)),
         TestServer::start(Mode::LateAnswer(Duration::from_millis(400))),
     );
-    let outcome = run_on(&local_plan(&down, &up), &system);
+    let outcome = up.while_counted(root.path(), "wlan0", || {
+        run_on(&local_plan(&down, &up), &system)
+    });
     let m = &outcome.measurement;
 
     assert_eq!((m.status, m.error.as_deref()), (Status::Ok, None));
@@ -236,13 +246,13 @@ fn one_broken_server_gives_a_partial_result() {
     let m = run_on(&local_plan(&good, &bad), &system).measurement;
     assert_eq!(
         (m.status, m.error.as_deref()),
-        (Status::Partial, Some("upload: HTTP 503"))
+        (Status::Partial, Some("upload: local up: HTTP 503"))
     );
     assert_eq!(
         (m.upload_mbps, m.upload_bytes, m.upload_ms),
         (None, None, None)
     );
-    assert!(m.download_mbps.is_some());
+    assert!(m.download_mbps.is_some() && m.upload_server.is_none());
     assert_eq!(
         (m.conn_type, m.link_speed_mbps),
         (ConnType::Ethernet, Some(1000.0))
@@ -260,11 +270,7 @@ fn unreachable_servers_give_a_failed_result() {
     let system = System::fake(root.path(), &NEVER, |p, a| {
         tools(&calls, p, a).filter(|_| p != "ping")
     });
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let closed = 1;
     let url = format!("http://127.0.0.1:{closed}/");
     let down = transfer(
         "down",
@@ -273,20 +279,25 @@ fn unreachable_servers_give_a_failed_result() {
         ServerKind::DownloadSized { url: url.clone() },
         1000,
     );
-    let up = transfer("up", "127.0.0.1", closed, ServerKind::Upload { url }, 1000);
+    let up = transfer("up", "127.0.0.1", closed, upload_to(url), 1000);
     let mut plan = plan(down, up);
     let m = run_on(&plan, &system).measurement;
     assert_eq!(m.status, Status::Failed);
     assert_eq!(m.packet_loss_pct, Some(100.0));
     let error = m.error.unwrap();
     assert!(
-        error.starts_with("ping: no reply; upload: ") && error.contains("; download: "),
+        error.contains("; download: down: connection refused"),
         "{error}"
     );
+    assert!(error.starts_with("ping: down: no reply; upload: up: "));
     // A name with a zero byte is refused before any name lookup leaves the computer.
     plan.download.server.host = "no\0host".into();
     let m = run_on(&plan, &system).measurement;
-    assert!(m.error.unwrap().starts_with("ping: host name not found"));
+    assert!(
+        m.error
+            .unwrap()
+            .starts_with("ping: down: host name not found")
+    );
     assert_eq!((m.dns_ms, m.packet_loss_pct), (None, None));
 }
 
@@ -331,9 +342,7 @@ fn real_check() {
     let down = ServerKind::DownloadSized {
         url: format!("https://{host}/__down?bytes={{bytes}}"),
     };
-    let up = ServerKind::Upload {
-        url: format!("https://{host}/__up"),
-    };
+    let up = upload_to(format!("https://{host}/__up"));
     let (down, up) = (
         transfer("down", host, 443, down, 4_000_000),
         transfer("up", host, 443, up, 2_000_000),
@@ -341,4 +350,141 @@ fn real_check() {
     let outcome = run(&plan(down, up));
     println!("{outcome:#?}\n{:?}", Pulser::new().ping());
     assert_eq!(outcome.measurement.status, Status::Ok);
+}
+
+fn spare_of(kind: ServerKind, port: u16) -> Vec<Server> {
+    let server = |name: &str| Server {
+        name: name.into(),
+        host: "127.0.0.1".into(),
+        port,
+        kind: kind.clone(),
+    };
+    vec![server("spare"), server("never used")]
+}
+
+fn cable(root: &Path) {
+    laptop(root);
+    let route = "Iface\neth0 00000000 0100A8C0 0003 0 0 0 00000000\n";
+    fs::write(root.join("proc/net/route"), route).unwrap();
+}
+
+#[test]
+fn a_spare_server_saves_the_check() {
+    let root = tempfile::tempdir().unwrap();
+    cable(root.path());
+    let system = System::fake(root.path(), &NEVER, |_, _| None);
+    let good = TestServer::start(Mode::Normal);
+    let bad = TestServer::start(Mode::StatusAfter(1, 429));
+    let mut plan = local_plan(&bad, &bad);
+    // One server cannot be reached, the other one refuses two of three requests.
+    plan.upload.server.kind = upload_to("http://127.0.0.1:1/up".into());
+    plan.lookup_isp = false;
+    plan.download.max_bytes = 6_000_000;
+    let url = good.url("/down?bytes={bytes}");
+    plan.download.spares = spare_of(ServerKind::DownloadSized { url }, good.port());
+    plan.upload.spares = spare_of(upload_to(good.url("/up")), good.port());
+    let m = run_on(&plan, &system).measurement;
+    assert_eq!(m.status, Status::Ok);
+    assert_eq!(
+        m.error.as_deref(),
+        Some(
+            "upload: local up: connection refused, used spare instead; \
+             download: local down: HTTP 429, used spare instead"
+        )
+    );
+    let spare = Some("spare");
+    assert_eq!(
+        (m.download_server.as_deref(), m.upload_server.as_deref()),
+        (spare, spare)
+    );
+    // The limit holds for both servers together.
+    assert!(good.sent() + bad.sent() <= 6_000_000);
+    assert!(good.received() + bad.received() <= 2_000_000);
+    assert_eq!(m.download_bytes, Some(good.sent() as i64));
+}
+
+#[test]
+fn spare_servers_have_limits() {
+    let server = TestServer::start(Mode::Normal);
+    let mut transfer = local_plan(&server, &server).download;
+    let kind = transfer.server.kind.clone();
+    transfer.spares = spare_of(kind, server.port());
+    let calls = AtomicUsize::new(0);
+    let fail_with = |used| {
+        calls.store(0, Ordering::Relaxed);
+        let (result, problem) = with_spare(&transfer, |t| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let reason = format!("{} broke", t.max_bytes);
+            Err(Failed { reason, used })
+        });
+        assert!(result.is_none());
+        (calls.load(Ordering::Relaxed), problem.unwrap())
+    };
+    let both = "local down: 10485760 broke, spare: 10000000 broke";
+    assert_eq!(fail_with(485_760), (2, both.into()), "one spare, not two");
+    let one = "local down: 10485760 broke";
+    assert_eq!(
+        fail_with(9_000_000),
+        (1, one.into()),
+        "too little data left"
+    );
+}
+
+#[test]
+fn a_silent_server_is_not_a_loss_of_the_line() {
+    let root = tempfile::tempdir().unwrap();
+    laptop(root.path());
+    let calls = AtomicUsize::new(1);
+    // Everything but the test servers answers pings.
+    let system = System::fake(root.path(), &NEVER, |p, a| {
+        tools(&calls, p, a).filter(|_| p != "ping" || a.last() == Some(&ROUTER))
+    });
+    let good = TestServer::start(Mode::Normal);
+    let mut plan = local_plan(&good, &good);
+    plan.lookup_isp = false;
+    plan.download.server.port = 1;
+
+    // The transfers show that the line works, but no spare server is there to ping.
+    let outcome = run_on(&plan, &system);
+    let m = outcome.measurement;
+    assert_eq!((m.status, m.packet_loss_pct), (Status::Partial, None));
+    assert_eq!(m.error.as_deref(), Some("ping: local down: no reply"));
+    assert!(outcome.pings.iter().all(|p| p.point == PingPoint::Gateway));
+
+    plan.download.spares = spare_of(plan.download.server.kind.clone(), good.port());
+    plan.download.spares[0].host = "localhost".into();
+    let m = run_on(&plan, &system).measurement;
+    assert_eq!((m.status, m.packet_loss_pct), (Status::Ok, Some(0.0)));
+    assert_eq!(
+        m.error.as_deref(),
+        Some("ping: local down: no reply, used spare instead")
+    );
+    // Lookup, connect and ping belong to the same server.
+    assert_eq!(m.ping_target.as_deref(), Some("localhost (tcp)"));
+    assert!(m.dns_ms.is_some() && m.tcp_connect_ms.is_some());
+    assert_eq!(m.gateway_ping_ms, Some(2.0));
+}
+
+#[test]
+fn a_crash_of_a_transfer_ends_its_pings() {
+    let stop = AtomicBool::new(false);
+    let system = System::fake(Path::new("/none"), &stop, |_, _| None);
+    let probe = Some(Probe::Icmp(ROUTER.into()));
+    let idle = Idle {
+        samples: Vec::new(),
+        server: probe.clone(),
+        gateway: probe,
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let crash = || with_pings(&system, &idle, |_| panic!("on purpose")).is_ok();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(crash));
+            let _ = sender.send(result.is_err());
+        });
+        let ended = receiver.recv_timeout(Duration::from_secs(5));
+        // Frees pings that still wait, so that the test ends in any case.
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(ended, Ok(true));
+    });
 }

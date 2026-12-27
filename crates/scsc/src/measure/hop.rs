@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::thread;
 use std::time::Duration;
 
-use super::system::System;
+use super::system::{System, gather};
 
 const MAX_HOPS: u8 = 8;
 
@@ -24,13 +24,11 @@ pub fn find(
         let threads: Vec<_> = (first..=MAX_HOPS)
             .map(|hops| {
                 let target = &target;
-                scope.spawn(move || router_at(system, target, hops, limit))
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || router_at(system, target, hops, limit))
             })
             .collect();
-        threads
-            .into_iter()
-            .map(|t| t.join().ok().flatten())
-            .collect()
+        threads.into_iter().map(gather).collect()
     });
     first_public(&hops)
 }

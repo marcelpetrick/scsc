@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 use jiff::{Timestamp, Zoned};
 use scsc_core::{ConnType, Measurement, Phase, PingPoint, PingSample, Status, ThroughputSample};
 
-use crate::plan::{Plan, Transfer};
+use crate::plan::{Plan, Server, Transfer};
 use netinfo::Connection;
 use ping::{Probe, Reply};
-use system::System;
-use transfer::{Activity, Report};
+use system::{System, gather};
+use transfer::{Activity, Failed, Report};
 
 pub use pulser::Pulser;
 
@@ -85,14 +85,19 @@ fn check(plan: &Plan, system: &System, connection: &Connection, mut m: Measureme
     }
 
     let mut errors = Vec::new();
-    let idle = idle_test(plan, system, connection, &mut m, &mut errors);
+    let mut idle = idle_test(plan, system, connection, &mut m, &mut errors);
     // Before the transfers, because our own traffic would count as a busy channel.
     let channel_after = has_wifi
         .then(|| wifi::channel_use(system, &connection.lower))
         .flatten();
     m.wifi_channel_busy_pct = wifi::share_pct(channel_before, channel_after);
 
-    let samples = transfers(plan, system, &idle, &mut m, &mut errors);
+    let samples = transfers(plan, system, &connection.lower, &idle, &mut m, &mut errors);
+    if m.ping_ms.is_none() && !no_speed(&m) {
+        // The line works, so the silence is the choice of the server and not a loss.
+        m.packet_loss_pct = None;
+        idle.samples.retain(|s| s.point != PingPoint::Server);
+    }
 
     if let Some(before) = wifi_before {
         let after = wifi::snapshot(system, &connection.lower);
@@ -107,6 +112,10 @@ fn check(plan: &Plan, system: &System, connection: &Connection, mut m: Measureme
         samples,
         pings: idle.samples,
     }
+}
+
+fn no_speed(m: &Measurement) -> bool {
+    m.download_mbps.is_none() && m.upload_mbps.is_none()
 }
 
 fn fill_connection(
@@ -152,7 +161,28 @@ struct Idle {
     gateway: Option<Probe>,
 }
 
-/// Pings own router, provider and server at the same time.
+/// The idle test of one server.
+struct Far {
+    setup: ping::Setup,
+    replies: Vec<Reply>,
+    /// `None` when it answered nothing.
+    probe: Option<Probe>,
+}
+
+fn ping_server(system: &System, setup: ping::Setup, count: usize, start: Instant) -> Far {
+    let icmp = setup.address.map_or(Vec::new(), |a| {
+        ping::icmp_series(system, &a.ip().to_string(), count, start)
+    });
+    let (replies, probe) = with_tcp_fallback(system, icmp, setup.address, count, start);
+    Far {
+        setup,
+        replies,
+        probe,
+    }
+}
+
+/// Pings own router, provider and server at the same time. When the server is silent, a spare
+/// one is tried: one dead server says nothing about the line.
 fn idle_test(
     plan: &Plan,
     system: &System,
@@ -160,17 +190,23 @@ fn idle_test(
     m: &mut Measurement,
     errors: &mut Vec<String>,
 ) -> Idle {
-    let server = &plan.download.server;
-    let setup = ping::setup(system, &server.host, server.port);
-    (m.dns_ms, m.tcp_connect_ms, m.ip_version) =
-        (setup.dns_ms, setup.tcp_connect_ms, setup.ip_version);
+    let mut server = &plan.download.server;
+    let setup = |server: &Server| ping::setup(system, &server.host, server.port);
+    let first = setup(server);
 
     let gateway = connection
         .gateway
         .map(|a| netinfo::ping_target(a, &connection.lower));
-    let target = setup.address.map(|a| a.ip());
-    let isp_hop = target
-        .and_then(|ip| hop::find(system, ip, gateway.is_some(), Duration::from_millis(1500)))
+    let isp_hop = first
+        .address
+        .and_then(|a| {
+            hop::find(
+                system,
+                a.ip(),
+                gateway.is_some(),
+                Duration::from_millis(1500),
+            )
+        })
         .map(|ip| ip.to_string());
 
     let start = Instant::now();
@@ -178,35 +214,30 @@ fn idle_test(
         Some(target) => ping::icmp_series(system, &target, plan.ping_count, start),
         None => Vec::new(),
     };
-    let (near, middle, far) = thread::scope(|scope| {
-        let near = scope.spawn(|| icmp(gateway.clone()));
-        let middle = scope.spawn(|| icmp(isp_hop));
-        let far = icmp(target.map(|ip| ip.to_string()));
-        (
-            near.join().unwrap_or_default(),
-            middle.join().unwrap_or_default(),
-            far,
-        )
+    let (near, middle, mut far) = thread::scope(|scope| {
+        let near = thread::Builder::new().spawn_scoped(scope, || icmp(gateway.clone()));
+        let middle = thread::Builder::new().spawn_scoped(scope, || icmp(isp_hop));
+        let far = ping_server(system, first, plan.ping_count, start);
+        (gather(near), gather(middle), far)
     });
-
-    let (far, server_probe) = with_tcp_fallback(system, far, setup.address, plan.ping_count, start);
-    let method = if matches!(server_probe, Some(Probe::Tcp(_))) {
-        "tcp"
-    } else {
-        "icmp"
-    };
-    m.ping_target = Some(format!("{} ({method})", server.host));
-    let stats = ping::stats(&far);
-    if stats.median.is_none() {
-        let reason = if target.is_some() {
+    if far.probe.is_none() {
+        let reason = if far.setup.address.is_some() {
             "no reply"
         } else {
             "host name not found"
         };
-        errors.push(format!("ping: {reason}"));
+        let mut text = format!("ping: {}: {reason}", server.name);
+        if let Some(spare) = plan.download.spares.first() {
+            let second = ping_server(system, setup(spare), plan.ping_count, start);
+            if second.probe.is_some() {
+                text += &format!(", used {} instead", spare.name);
+                (server, far) = (spare, second);
+            }
+        }
+        errors.push(text);
     }
-    (m.ping_ms, m.ping_min_ms, m.ping_max_ms) = (stats.median, stats.min, stats.max);
-    (m.ping_jitter_ms, m.packet_loss_pct) = (stats.jitter, stats.loss_pct);
+    fill_server_ping(m, server, &far);
+    let (far, server_probe) = (far.replies, far.probe);
 
     // Many routers ignore pings. That is not a loss.
     let answering = |replies: Vec<Reply>| {
@@ -244,6 +275,23 @@ fn idle_test(
     }
 }
 
+/// All these values belong to the server that `ping_target` names. It can be another one than
+/// the server of the download.
+fn fill_server_ping(m: &mut Measurement, server: &Server, far: &Far) {
+    let method = if matches!(far.probe, Some(Probe::Tcp(_))) {
+        "tcp"
+    } else {
+        "icmp"
+    };
+    m.ping_target = Some(format!("{} ({method})", server.host));
+    let setup = &far.setup;
+    (m.dns_ms, m.tcp_connect_ms, m.ip_version) =
+        (setup.dns_ms, setup.tcp_connect_ms, setup.ip_version);
+    let stats = ping::stats(&far.replies);
+    (m.ping_ms, m.ping_min_ms, m.ping_max_ms) = (stats.median, stats.min, stats.max);
+    (m.ping_jitter_ms, m.packet_loss_pct) = (stats.jitter, stats.loss_pct);
+}
+
 /// Some networks block pings to the internet. Then the time of a TCP connect has to do.
 fn with_tcp_fallback(
     system: &System,
@@ -269,6 +317,7 @@ fn with_tcp_fallback(
 fn transfers(
     plan: &Plan,
     system: &System,
+    interface: &str,
     idle: &Idle,
     m: &mut Measurement,
     errors: &mut Vec<String>,
@@ -286,61 +335,103 @@ fn transfers(
         if step > 0 {
             system.sleep(plan.pause);
         }
-        let loaded = loaded_transfer(system, transfer, phase, idle);
-        gateway_times.extend(loaded.gateway_times);
-        let ping = maths::median(&loaded.server_times);
         let name = match phase {
             Phase::Download => "download",
             Phase::Upload => "upload",
         };
-        let report = loaded
-            .report
-            .map_err(|e| errors.push(format!("{name}: {e}")))
-            .ok();
-        fill_transfer(m, phase, transfer, report.as_ref(), ping);
-        samples.extend(report.into_iter().flat_map(|r| r.samples));
+        let attempt = |t: &Transfer| {
+            with_pings(system, idle, |activity| {
+                transfer::run(system, interface, t, phase, activity)
+            })
+        };
+        let (result, problem) = with_spare(transfer, attempt);
+        errors.extend(problem.map(|p| format!("{name}: {p}")));
+        if let Some((server, loaded)) = result {
+            gateway_times.extend(&loaded.gateway_times);
+            fill_transfer(m, phase, server, &loaded);
+            samples.extend(loaded.report.samples);
+        }
     }
     m.gateway_loaded_ping_ms = maths::median(&gateway_times);
     samples
 }
 
 struct Loaded {
-    report: Result<Report, String>,
+    report: Report,
     server_times: Vec<f64>,
     gateway_times: Vec<f64>,
 }
 
-fn loaded_transfer(system: &System, transfer: &Transfer, phase: Phase, idle: &Idle) -> Loaded {
+/// Smallest share of the data limit that is worth another try.
+const MIN_REST: u64 = 4;
+
+/// Tries the planned server and, if it fails, one spare server with the data that is left.
+/// The text tells what went wrong, also when the spare one worked.
+fn with_spare(
+    transfer: &Transfer,
+    attempt: impl Fn(&Transfer) -> Result<Loaded, Failed>,
+) -> (Option<(&Server, Loaded)>, Option<String>) {
+    let failed = match attempt(transfer) {
+        Ok(loaded) => return (Some((&transfer.server, loaded)), None),
+        Err(failed) => failed,
+    };
+    let problem = format!("{}: {}", transfer.server.name, failed.reason);
+    let left = transfer.max_bytes.saturating_sub(failed.used);
+    let enough = left >= transfer.max_bytes / MIN_REST;
+    let Some(spare) = transfer.spares.first().filter(|_| enough) else {
+        return (None, Some(problem));
+    };
+    let second = Transfer {
+        server: spare.clone(),
+        spares: Vec::new(),
+        max_bytes: left,
+        ..transfer.clone()
+    };
+    match attempt(&second) {
+        Ok(loaded) => (
+            Some((spare, loaded)),
+            Some(format!("{problem}, used {} instead", spare.name)),
+        ),
+        Err(failed) => (
+            None,
+            Some(format!("{problem}, {}: {}", spare.name, failed.reason)),
+        ),
+    }
+}
+
+/// Runs a transfer and pings server and router while it moves data.
+fn with_pings(
+    system: &System,
+    idle: &Idle,
+    transfer: impl FnOnce(&Activity) -> Result<Report, Failed>,
+) -> Result<Loaded, Failed> {
     let activity = Activity::default();
     thread::scope(|scope| {
         let watch = |probe: &Option<Probe>| match probe {
             Some(probe) => ping::while_active(system, &activity, probe),
             None => Vec::new(),
         };
-        let server = scope.spawn(move || watch(&idle.server));
-        let gateway = scope.spawn(move || watch(&idle.gateway));
-        let report = transfer::run(system, transfer, phase, &activity);
-        activity.end();
-        Loaded {
-            report,
-            server_times: server.join().unwrap_or_default(),
-            gateway_times: gateway.join().unwrap_or_default(),
-        }
+        let server = thread::Builder::new().spawn_scoped(scope, move || watch(&idle.server));
+        let gateway = thread::Builder::new().spawn_scoped(scope, move || watch(&idle.gateway));
+        let report = {
+            let _end = activity.guard();
+            transfer(&activity)
+        };
+        let (server_times, gateway_times) = (gather(server), gather(gateway));
+        Ok(Loaded {
+            report: report?,
+            server_times,
+            gateway_times,
+        })
     })
 }
 
-fn fill_transfer(
-    m: &mut Measurement,
-    phase: Phase,
-    transfer: &Transfer,
-    report: Option<&Report>,
-    ping: Option<f64>,
-) {
-    let mbps = report.map(|r| r.mbps);
-    let jitter = report.and_then(|r| r.jitter_mbps);
-    let bytes = report.map(|r| r.bytes);
-    let ms = report.map(|r| r.ms);
-    let server = Some(transfer.server.name.clone());
+fn fill_transfer(m: &mut Measurement, phase: Phase, server: &Server, loaded: &Loaded) {
+    let report = &loaded.report;
+    let (mbps, jitter) = (Some(report.mbps), report.jitter_mbps);
+    let (bytes, ms) = (Some(report.bytes), Some(report.ms));
+    let ping = maths::median(&loaded.server_times);
+    let server = Some(server.name.clone());
     match phase {
         Phase::Download => {
             (m.download_mbps, m.download_jitter_mbps, m.download_server) = (mbps, jitter, server);

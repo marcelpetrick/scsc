@@ -3,18 +3,29 @@
 //! early when the check is stopped. Tests replace the tools and the files.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread;
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: u64 = 1_000_000;
 /// How often a wait looks at the stop flag.
 const TICK: Duration = Duration::from_millis(20);
 const LOOKUP_URL: &str = "https://ipinfo.io/json";
+
+/// Starts a thread. False when the computer has no room for one; the plain `thread::spawn`
+/// would panic then.
+pub fn spawn(work: impl FnOnce() + Send + 'static) -> bool {
+    thread::Builder::new().spawn(work).is_ok()
+}
+
+/// The result of a scoped thread, or nothing when it could not start or crashed.
+pub fn gather<T: Default>(thread: io::Result<ScopedJoinHandle<'_, T>>) -> T {
+    thread.ok().and_then(|t| t.join().ok()).unwrap_or_default()
+}
 
 type Tool<'a> = Box<dyn Fn(&str, &[&str], Duration) -> Option<String> + Sync + 'a>;
 
@@ -120,7 +131,8 @@ fn output(program: &str, args: &[&str], limit: Duration, stop: &AtomicBool) -> O
         .ok()?;
     let (sender, receiver) = mpsc::channel();
     if let Some(pipe) = child.stdout.take() {
-        thread::spawn(move || {
+        // Without the thread the channel closes, and the result is None.
+        spawn(move || {
             let mut bytes = Vec::new();
             let _ = pipe.take(MAX_OUTPUT).read_to_end(&mut bytes);
             let _ = sender.send(bytes);
@@ -157,6 +169,20 @@ mod tests {
     #[test]
     fn returns_text_also_when_the_tool_fails() {
         assert_eq!(shell("echo loss; exit 1", LONG).as_deref(), Some("loss\n"));
+    }
+
+    #[test]
+    fn a_crashed_or_missing_thread_gives_nothing() {
+        thread::scope(|scope| {
+            let builder = thread::Builder::new;
+            assert_eq!(gather(builder().spawn_scoped(scope, || vec![1])), [1]);
+            let crash = || -> Vec<u8> { panic!("on purpose") };
+            assert_eq!(gather(builder().spawn_scoped(scope, crash)), [0; 0]);
+            assert_eq!(
+                gather::<Vec<u8>>(Err(io::ErrorKind::WouldBlock.into())),
+                [0; 0]
+            );
+        });
     }
 
     #[test]

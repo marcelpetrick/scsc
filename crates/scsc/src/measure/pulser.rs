@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The every-minute watch: one ping each to the own router, the provider and the internet.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,12 +10,12 @@ use jiff::Timestamp;
 use scsc_core::{Pulse, PulseReply};
 
 use super::hop;
-use super::netinfo::{self, Route};
+use super::netinfo::{self, INTERNET_V4, INTERNET_V6, Route};
 use super::ping::Probe;
-use super::system::System;
+use super::system::{System, gather};
 
-/// The port is for the TCP connect where pings are blocked.
-const INTERNET: (Ipv4Addr, u16) = (Ipv4Addr::new(1, 1, 1, 1), 443);
+/// For the TCP connect where pings are blocked.
+const PORT: u16 = 443;
 /// Together with `TRACE_LIMIT` below two seconds.
 const PING_LIMIT: Duration = Duration::from_millis(1200);
 const TRACE_LIMIT: Duration = Duration::from_millis(600);
@@ -28,7 +28,9 @@ const SILENT_PULSES: u32 = 5;
 
 /// Remembers the points between the pings. Their addresses are never stored or printed.
 pub struct Pulser {
-    internet: SocketAddr,
+    internet_v4: SocketAddr,
+    /// For networks without IPv4. Otherwise the watch would show one long outage there.
+    internet_v6: SocketAddr,
     known: Known,
 }
 
@@ -90,7 +92,8 @@ impl Default for Pulser {
 impl Pulser {
     pub fn new() -> Self {
         Pulser {
-            internet: INTERNET.into(),
+            internet_v4: (INTERNET_V4, PORT).into(),
+            internet_v6: (INTERNET_V6, PORT).into(),
             known: Known::default(),
         }
     }
@@ -106,8 +109,13 @@ impl Pulser {
         let Some(route) = netinfo::default_route(system) else {
             return offline(at_ms);
         };
-        self.known.refresh(system, route, self.internet);
-        let (gateway, isp_hop, internet) = self.known.ask_all(system, self.internet);
+        let target = if route.ipv6_only {
+            self.internet_v6
+        } else {
+            self.internet_v4
+        };
+        self.known.refresh(system, route, target);
+        let (gateway, isp_hop, internet) = self.known.ask_all(system, target);
         Pulse {
             at_ms,
             gateway: record(&mut self.known.gateway, gateway),
@@ -144,22 +152,22 @@ impl Known {
             Probe::Icmp(point.as_ref()?.address.clone()).once(system, PING_LIMIT)
         };
         thread::scope(|scope| {
-            let gateway = scope.spawn(|| ask(&self.gateway));
-            let isp_hop = scope.spawn(|| ask(&self.isp_hop));
-            let tcp = scope.spawn(|| {
+            let start = thread::Builder::new;
+            let gateway = start().spawn_scoped(scope, || ask(&self.gateway));
+            let isp_hop = start().spawn_scoped(scope, || ask(&self.isp_hop));
+            let tcp = start().spawn_scoped(scope, || {
                 let tcp = Probe::Tcp(internet);
                 (!self.icmp_works)
                     .then(|| tcp.once(system, PING_LIMIT))
                     .flatten()
             });
             let icmp = Probe::Icmp(internet.ip().to_string()).once(system, PING_LIMIT);
-            let get = |t: thread::ScopedJoinHandle<'_, Option<f64>>| t.join().ok().flatten();
             (
-                get(gateway),
-                get(isp_hop),
+                gather(gateway),
+                gather(isp_hop),
                 Internet {
                     icmp,
-                    tcp: get(tcp),
+                    tcp: gather(tcp),
                 },
             )
         })
@@ -326,7 +334,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut pulser = Pulser {
-            internet: listener.local_addr().unwrap(),
+            internet_v4: listener.local_addr().unwrap(),
             ..Pulser::default()
         };
         let mut ping = |now: Answers| {
@@ -349,6 +357,29 @@ mod tests {
         let (gateway, isp_hop, internet) = ping((Some("10.0.0.1"), false, false, false));
         assert_eq!((gateway, isp_hop), (NotTried, NotTried));
         assert!(matches!(internet, Ms(_)));
+    }
+
+    #[test]
+    fn a_network_with_only_ipv6_is_not_an_outage() {
+        let never = AtomicBool::new(false);
+        let system = System::fake(Path::new("/none"), &never, |program, args| {
+            if program == "ip" {
+                let route = r#"[{"dst":"default","gateway":"fe80::1","dev":"wlan0"}]"#;
+                return args.contains(&"-6").then(|| route.into());
+            }
+            let reached = args.last() == Some(&"::1");
+            reached.then(|| "64 bytes from ::1: icmp_seq=1 ttl=60 time=7 ms\n".into())
+        });
+        // Nothing listens on port 1, and nothing leaves the computer.
+        let mut pulser = Pulser {
+            internet_v4: "127.0.0.1:1".parse().unwrap(),
+            internet_v6: "[::1]:1".parse().unwrap(),
+            ..Pulser::default()
+        };
+        assert_eq!(pulser.ping_on(&system).internet, PulseReply::Ms(7.0));
+        let real = Pulser::default();
+        assert_eq!(real.internet_v6.to_string(), "[2606:4700:4700::1111]:443");
+        assert_eq!(real.internet_v4.to_string(), "1.1.1.1:443");
     }
 
     #[test]

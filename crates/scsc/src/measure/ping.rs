@@ -3,11 +3,10 @@
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use super::maths;
-use super::system::System;
+use super::system::{System, spawn};
 use super::transfer::Activity;
 
 const INTERVAL: Duration = Duration::from_millis(200);
@@ -103,7 +102,7 @@ pub fn answered(replies: &[Reply]) -> usize {
 pub fn while_active(system: &System, activity: &Activity, probe: &Probe) -> Vec<f64> {
     const PAUSE: Duration = Duration::from_millis(100);
     let mut times = Vec::new();
-    if !activity.wait_for_begin() {
+    if !activity.wait_for_begin(system) {
         return times;
     }
     // The first moments still show an idle line.
@@ -227,7 +226,7 @@ fn resolve(system: &System, host: &str, port: u16) -> Vec<SocketAddr> {
     }
     let (sender, receiver) = mpsc::channel();
     let host = host.to_string();
-    thread::spawn(move || {
+    spawn(move || {
         let found: Vec<_> = (host.as_str(), port)
             .to_socket_addrs()
             .map(Iterator::collect)
@@ -241,6 +240,7 @@ fn resolve(system: &System, host: &str, port: u16) -> Vec<SocketAddr> {
 mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
+    use std::thread;
 
     use super::*;
 
@@ -348,10 +348,7 @@ rtt min/avg/max/mdev = 10.000/23.400/48.200/17.000 ms
 
     #[test]
     fn tcp_gives_up_on_a_closed_port() {
-        let address = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let address = "127.0.0.1:1".parse().unwrap();
         let replies = tcp_series(&System::real(&NEVER), address, 40, Instant::now());
         assert_eq!((replies.len(), answered(&replies)), (HOPELESS, 0));
     }

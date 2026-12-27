@@ -11,18 +11,21 @@ use std::time::{Duration, Instant};
 use scsc_core::{Phase, ThroughputSample};
 use ureq::{Agent, SendBody};
 
+use super::load;
 use super::maths;
-use super::system::System;
-use crate::plan::{ServerKind, Transfer};
+use super::system::{System, spawn};
+use crate::plan::{MAX_REQUEST, ServerKind, Transfer};
 
-/// Some servers refuse larger requests.
-const MAX_REQUEST: u64 = 25_000_000;
 const BUFFER: usize = 64 * 1024;
 const CONNECT_LIMIT: Duration = Duration::from_secs(6);
 /// Extra time for the streams to report after the end.
 const GRACE: Duration = Duration::from_secs(1);
 const MIN_SLICE: Duration = Duration::from_millis(50);
 const MAX_SLICES: u32 = 200;
+/// Slices of an upload. Shorter ones show how the network card empties its queue in steps.
+const UPLOAD_SLICE: Duration = Duration::from_millis(250);
+/// Share of our data in all that the interface sends; the rest are headers.
+const PAYLOAD_SHARE: f64 = 0.95;
 const MAX_STORED: usize = 60;
 /// A transfer that broke off before this time says nothing about the speed.
 const MIN_BROKEN: Duration = Duration::from_secs(1);
@@ -33,9 +36,28 @@ const MAX_STRIKES: u32 = 3;
 pub struct Report {
     pub mbps: f64,
     pub jitter_mbps: Option<f64>,
+    /// Received, or handed to the system for sending. After an upload that ran into the time
+    /// limit some of it may still wait there, but never more than the interface has sent.
     pub bytes: i64,
     pub ms: i64,
     pub samples: Vec<ThroughputSample>,
+}
+
+/// Why a server gave no result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failed {
+    pub reason: String,
+    /// Bytes that may have gone over the line. They count towards the limit of the check.
+    pub used: u64,
+}
+
+impl Failed {
+    fn early(reason: impl Into<String>) -> Self {
+        Failed {
+            reason: reason.into(),
+            used: 0,
+        }
+    }
 }
 
 /// Tells the loaded ping when data flows.
@@ -58,52 +80,78 @@ impl Activity {
         self.0.load(Ordering::Acquire) == Self::RUNNING
     }
 
+    /// Calls `end` when it is dropped, also after a crash. Otherwise the pings would wait forever.
+    pub fn guard(&self) -> impl Drop + '_ {
+        EndGuard(self)
+    }
+
     /// False when the transfer never started.
-    pub fn wait_for_begin(&self) -> bool {
-        while self.0.load(Ordering::Acquire) == 0 {
+    pub fn wait_for_begin(&self, system: &System) -> bool {
+        while self.0.load(Ordering::Acquire) == 0 && !system.stopped() {
             thread::sleep(Duration::from_millis(2));
         }
         self.is_running()
     }
 }
 
-/// Runs one phase. The caller must call `activity.end()` afterwards, also after an error.
+struct EndGuard<'a>(&'a Activity);
+
+impl Drop for EndGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// Runs one phase with one server. The caller must hold `activity.guard()` for as long.
+/// `interface` is the network interface whose counter shows what an upload really sent.
 pub fn run(
     system: &System,
+    interface: &str,
     transfer: &Transfer,
     phase: Phase,
     activity: &Activity,
-) -> Result<Report, String> {
+) -> Result<Report, Failed> {
     let is_upload = matches!(transfer.server.kind, ServerKind::Upload { .. });
     if is_upload != (phase == Phase::Upload) {
-        return Err("the server is of the wrong kind".into());
+        return Err(Failed::early("the server is of the wrong kind"));
     }
     if transfer.streams == 0 || transfer.max_bytes == 0 {
-        return Err("nothing to transfer".into());
+        return Err(Failed::early("nothing to transfer"));
     }
     if system.stopped() {
-        return Err("stopped".into());
+        return Err(Failed::early("stopped"));
     }
-    let agents = connect_all(system, transfer)?;
+    let agents = connect_all(system, transfer).map_err(Failed::early)?;
     let job = Arc::new(Job::new(transfer, agents.len()));
+    let mut course = Course::new(system, is_upload.then_some(interface));
     let (sender, receiver) = mpsc::channel();
     activity.begin();
+    let mut started = true;
     for agent in &agents {
         let (job, sender, agent) = (Arc::clone(&job), sender.clone(), agent.clone());
-        thread::spawn(move || {
+        started &= spawn(move || {
             let _ = sender.send(stream(&job, &agent));
         });
     }
     drop(sender);
-    let mut course = watch(system, &job, &receiver, agents.len());
+    if started {
+        watch(system, &job, &receiver, agents.len(), &mut course);
+    }
     activity.end();
     job.stop.store(true, Ordering::Relaxed);
     close(agents);
     collect_rest(&receiver, &mut course);
+    let failed = |reason: String| Failed {
+        reason,
+        used: job.used(transfer.max_bytes),
+    };
     if system.stopped() {
-        return Err("stopped".into());
+        return Err(failed("stopped".into()));
     }
-    judge(&course, phase, transfer.max_duration)
+    if !started {
+        return Err(failed("the computer has no room for more threads".into()));
+    }
+    judge(&course, phase, transfer.max_duration).map_err(failed)
 }
 
 /// Wakes every request that still waits for the network.
@@ -124,21 +172,23 @@ fn collect_rest(done: &Receiver<Option<Failure>>, course: &mut Course) {
 }
 
 /// Opens one connection per stream before the clock starts. A HEAD request does that, and the
-/// connection stays open for the first real request. Its HTTP status does not matter.
+/// connection stays open for the first real request. Its HTTP status does not matter. A server
+/// that turns away one of the connections would only look slow with the others.
 fn connect_all(system: &System, transfer: &Transfer) -> Result<Vec<Agent>, String> {
     let url = match &transfer.server.kind {
         ServerKind::DownloadSized { url } => url.replace("{bytes}", "0"),
-        ServerKind::DownloadRange { url, .. } | ServerKind::Upload { url } => url.clone(),
+        ServerKind::DownloadRange { url, .. } | ServerKind::Upload { url, .. } => url.clone(),
     };
     let (sender, receiver) = mpsc::channel();
+    let mut refused = None;
     let mut waiting: Vec<Option<Agent>> = Vec::new();
     for number in 0..transfer.streams {
         let agent = super::http_agent(CONNECT_LIMIT);
         let (worker, sender, url) = (agent.clone(), sender.clone(), url.clone());
         waiting.push(Some(agent));
-        thread::spawn(move || {
+        spawn(move || {
             let error = worker.head(&url).call().err().filter(is_unreachable);
-            let _ = sender.send((number, error.map(|e| describe(&e))));
+            let _ = sender.send((number, error.map(Failure::from)));
         });
     }
     let end = Instant::now() + CONNECT_LIMIT + GRACE;
@@ -151,13 +201,21 @@ fn connect_all(system: &System, transfer: &Transfer) -> Result<Vec<Agent>, Strin
         };
         match failed {
             None => agents.extend(waiting[number].take()),
-            Some(text) => error = Some(text),
+            Some(Failure::Refused(text)) => {
+                refused = Some(text);
+                break;
+            }
+            Some(failure) => error = Some(failure.text().to_string()),
         }
     }
     close(waiting.into_iter().flatten().collect());
     if system.stopped() {
         close(agents);
         return Err("stopped".into());
+    }
+    if let Some(text) = refused {
+        close(agents);
+        return Err(text);
     }
     if agents.is_empty() {
         return Err(error.unwrap_or_else(|| "timed out".into()));
@@ -177,14 +235,31 @@ fn is_unreachable(error: &ureq::Error) -> bool {
     }
 }
 
+/// Only fixed texts: those of the library can hold names, for example from a certificate.
 fn describe(error: &ureq::Error) -> String {
-    match error {
-        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
-        ureq::Error::Timeout(_) => "timed out".into(),
-        ureq::Error::HostNotFound => "host name not found".into(),
-        other => other.to_string(),
-    }
+    use io::ErrorKind::{
+        ConnectionRefused, HostUnreachable, InvalidData, NetworkUnreachable, TimedOut,
+    };
+    let text = match error {
+        ureq::Error::StatusCode(code) => return format!("HTTP {code}"),
+        ureq::Error::Timeout(_) => "timed out",
+        ureq::Error::HostNotFound => "host name not found",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => NO_TLS,
+        ureq::Error::Io(e) => match e.kind() {
+            ConnectionRefused => "connection refused",
+            HostUnreachable | NetworkUnreachable => "server not reachable",
+            TimedOut => "timed out",
+            // How TLS problems arrive.
+            InvalidData => NO_TLS,
+            _ => "connection lost",
+        },
+        ureq::Error::ConnectionFailed => "server not reachable",
+        _ => "unexpected answer",
+    };
+    text.into()
 }
+
+const NO_TLS: &str = "secure connection failed";
 
 /// What all streams of one phase share.
 struct Job {
@@ -194,22 +269,34 @@ struct Job {
     request_size: u64,
     /// Bytes that no request has taken yet. Keeps the total below the limit.
     unclaimed: AtomicU64,
+    /// Bytes that the server refused to move. They were not used, and no other stream may ask
+    /// for them again.
+    refused: AtomicU64,
     moved: AtomicU64,
     stop: AtomicBool,
+    /// A stream was cut off before it was done.
+    cut_off: AtomicBool,
 }
 
 impl Job {
     fn new(transfer: &Transfer, streams: usize) -> Self {
         // One request per stream if possible: every further one costs a round trip without data.
         let share = transfer.max_bytes.div_ceil(streams.max(1) as u64);
+        let largest = match &transfer.server.kind {
+            ServerKind::DownloadSized { .. } => MAX_REQUEST,
+            ServerKind::DownloadRange { file_bytes, .. } => MAX_REQUEST.min(*file_bytes),
+            ServerKind::Upload { max_request, .. } => *max_request,
+        };
         Job {
             kind: transfer.server.kind.clone(),
             start: Instant::now(),
             max_duration: transfer.max_duration,
-            request_size: share.min(MAX_REQUEST),
+            request_size: share.min(largest),
             unclaimed: AtomicU64::new(transfer.max_bytes),
+            refused: AtomicU64::new(0),
             moved: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            cut_off: AtomicBool::new(false),
         }
     }
 
@@ -221,6 +308,11 @@ impl Job {
         self.stop.load(Ordering::Relaxed) || self.time_left().is_zero()
     }
 
+    fn cut_off(&self) -> Option<Failure> {
+        self.cut_off.store(true, Ordering::Relaxed);
+        None
+    }
+
     fn claim(&self, most: u64) -> Option<u64> {
         let take = |left: u64| (left > 0).then(|| left - left.min(most));
         let left = self
@@ -228,6 +320,16 @@ impl Job {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
             .ok()?;
         Some(left.min(most))
+    }
+
+    fn refuse(&self, bytes: u64) {
+        self.refused.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes that may have gone over the line.
+    fn used(&self, limit: u64) -> u64 {
+        let unused = [&self.unclaimed, &self.refused].map(|n| n.load(Ordering::Relaxed));
+        limit.saturating_sub(unused.iter().sum())
     }
 
     fn give_back(&self, bytes: u64) {
@@ -239,6 +341,8 @@ impl Job {
 enum Failure {
     /// The server said no.
     Refused(String),
+    /// It sends the whole file instead of the wanted part.
+    NoRange,
     Broken(String),
 }
 
@@ -246,7 +350,12 @@ impl Failure {
     fn text(&self) -> &str {
         match self {
             Failure::Refused(text) | Failure::Broken(text) => text,
+            Failure::NoRange => "the server ignores the wanted range",
         }
+    }
+
+    fn is_refusal(&self) -> bool {
+        !matches!(self, Failure::Broken(_))
     }
 }
 
@@ -254,28 +363,35 @@ impl From<ureq::Error> for Failure {
     fn from(error: ureq::Error) -> Self {
         match error {
             ureq::Error::StatusCode(_) => Failure::Refused(describe(&error)),
+            ureq::Error::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                Failure::Refused(describe(&error))
+            }
             _ => Failure::Broken(describe(&error)),
         }
     }
 }
 
-/// Sends one request after the other until a limit is reached.
+/// Sends one request after the other until a limit is reached. Without a failure and without
+/// `cut_off` it found nothing left to do.
 fn stream(job: &Job, agent: &Agent) -> Option<Failure> {
     let is_upload = matches!(job.kind, ServerKind::Upload { .. });
     let mut strikes = 0;
     while !job.is_over() {
-        let bytes = match &job.kind {
-            ServerKind::DownloadRange { file_bytes, .. } => job.request_size.min(*file_bytes),
-            _ => job.request_size,
-        };
-        let bytes = job.claim(bytes)?;
+        let bytes = job.claim(job.request_size)?;
         let mut moved = 0;
         let result = request(job, agent, bytes, &mut moved);
-        job.give_back(bytes - moved);
+        let rest = bytes - moved;
+        match &result {
+            Err(Failure::Refused(_)) => job.refuse(rest),
+            // The rest of a request that we break off can already be on its way: it stays counted.
+            Err(Failure::NoRange) => {}
+            _ if rest > 0 && job.is_over() => {}
+            _ => job.give_back(rest),
+        }
         let answered = result.is_ok();
         let failure = match result {
-            Err(refused @ Failure::Refused(_)) => return Some(refused),
-            Err(_) if job.is_over() => return None,
+            Err(refused) if refused.is_refusal() => return Some(refused),
+            Err(_) if job.is_over() => return job.cut_off(),
             Err(broken) => broken,
             Ok(()) => Failure::Broken("the server sent no data".into()),
         };
@@ -289,7 +405,7 @@ fn stream(job: &Job, agent: &Agent) -> Option<Failure> {
             thread::sleep(Duration::from_millis(100));
         }
     }
-    None
+    job.cut_off()
 }
 
 fn request(job: &Job, agent: &Agent, bytes: u64, moved: &mut u64) -> Result<(), Failure> {
@@ -307,9 +423,12 @@ fn request(job: &Job, agent: &Agent, bytes: u64, moved: &mut u64) -> Result<(), 
                 .get(url)
                 .header("Range", format!("bytes={first}-{last}"));
             let response = call.config().timeout_global(limit).build().call()?;
+            if response.status() != ureq::http::StatusCode::PARTIAL_CONTENT {
+                return Err(Failure::NoRange);
+            }
             receive(job, response, bytes, moved)
         }
-        ServerKind::Upload { url } => {
+        ServerKind::Upload { url, .. } => {
             let mut body = RandomBody {
                 job,
                 left: bytes,
@@ -384,10 +503,17 @@ struct Point {
     bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Course {
+struct Course<'a> {
     /// Starts at zero, ends when the phase ended.
     points: Vec<Point>,
+    /// What the network interface sent since the start, all programs and headers included.
+    /// Empty when the interface does not tell.
+    line: Vec<Point>,
+    /// Interface and its counter at the start.
+    counter: Option<(&'a str, u64)>,
+    /// When the first stream found nothing left to do. From then on the others may no longer
+    /// fill the line.
+    window: Option<Duration>,
     failures: Vec<Failure>,
     /// All bytes were moved and, for an upload, answered.
     complete: bool,
@@ -395,33 +521,71 @@ struct Course {
     running: usize,
 }
 
-/// Records the progress until all streams are done or the time is up.
-fn watch(system: &System, job: &Job, done: &Receiver<Option<Failure>>, streams: usize) -> Course {
+const ZERO: Point = Point {
+    at: Duration::ZERO,
+    bytes: 0,
+};
+
+impl<'a> Course<'a> {
+    fn new(system: &System, interface: Option<&'a str>) -> Self {
+        let counter = interface.and_then(|i| Some((i, load::statistic(system, i, "tx_bytes")?)));
+        Course {
+            points: vec![ZERO],
+            line: counter.map(|_| ZERO).into_iter().collect(),
+            counter,
+            window: None,
+            failures: Vec::new(),
+            complete: false,
+            running: 0,
+        }
+    }
+
+    /// Notes the progress and returns the time.
+    fn record(&mut self, system: &System, job: &Job) -> Duration {
+        let at = job.start.elapsed();
+        let bytes = job.moved.load(Ordering::Relaxed);
+        self.points.push(Point { at, bytes });
+        if let Some((interface, start)) = self.counter {
+            let sent = load::statistic(system, interface, "tx_bytes");
+            match sent.and_then(|s| s.checked_sub(start)) {
+                Some(bytes) => self.line.push(Point { at, bytes }),
+                // The counter started again, for example because the interface was replaced.
+                None => (self.counter, self.line) = (None, Vec::new()),
+            }
+        }
+        at
+    }
+}
+
+/// Records the progress until all streams are done, one is refused or the time is up.
+fn watch(
+    system: &System,
+    job: &Job,
+    done: &Receiver<Option<Failure>>,
+    streams: usize,
+    course: &mut Course,
+) {
     let slice = MIN_SLICE.max(job.max_duration / MAX_SLICES);
-    let now = || Point {
-        at: job.start.elapsed(),
-        bytes: job.moved.load(Ordering::Relaxed),
-    };
-    let mut points = vec![Point {
-        at: Duration::ZERO,
-        bytes: 0,
-    }];
-    let mut failures = Vec::new();
-    let mut running = streams;
+    course.running = streams;
     let mut next = slice;
-    while running > 0 && !job.time_left().is_zero() && !system.stopped() {
+    while course.running > 0 && !job.time_left().is_zero() && !system.stopped() {
         let wait = next
             .min(job.max_duration)
             .saturating_sub(job.start.elapsed());
         match done.recv_timeout(wait) {
             Ok(result) => {
-                running -= 1;
-                failures.extend(result);
+                course.running -= 1;
+                if result.is_none() && course.window.is_none() && !job.is_over() {
+                    course.window = Some(course.record(system, job));
+                }
+                course.failures.extend(result);
+                if course.failures.iter().any(Failure::is_refusal) {
+                    break;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
-                let point = now();
-                points.push(point);
-                while next <= point.at {
+                let at = course.record(system, job);
+                while next <= at {
                     next += slice;
                 }
             }
@@ -429,18 +593,21 @@ fn watch(system: &System, job: &Job, done: &Receiver<Option<Failure>>, streams: 
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    let end = now();
-    if points.last().is_some_and(|p| p.at < end.at) {
-        points.push(end);
-    }
-    let complete =
-        running == 0 && failures.is_empty() && job.unclaimed.load(Ordering::Relaxed) == 0;
-    Course {
-        points,
-        failures,
-        complete,
-        running,
-    }
+    course.record(system, job);
+    course.complete = course.running == 0
+        && course.failures.is_empty()
+        && !job.cut_off.load(Ordering::Relaxed)
+        && job.unclaimed.load(Ordering::Relaxed) == 0;
+}
+
+/// Speed values of one phase.
+struct Speed {
+    mbps: Option<f64>,
+    jitter_mbps: Option<f64>,
+    bytes: u64,
+    slices: Vec<Point>,
+    /// Turns the counted bytes of the slices into bytes of our data.
+    scale: f64,
 }
 
 fn judge(course: &Course, phase: Phase, max_duration: Duration) -> Result<Report, String> {
@@ -452,39 +619,126 @@ fn judge(course: &Course, phase: Phase, max_duration: Duration) -> Result<Report
             .to_string()
     };
     let end = *course.points.last().ok_or("no data")?;
+    // With one refused stream the others would only show a slow line.
+    let refused = course.failures.iter().any(Failure::is_refusal);
     // An upload counts before the server has answered, so a failure makes the count worthless.
     let unproven = phase == Phase::Upload && (!course.failures.is_empty() || is_stuck(course));
     let broken_off = !course.complete && end.at < max_duration && end.at < MIN_BROKEN;
-    if unproven || broken_off {
+    if refused || unproven || broken_off {
         return Err(reason("the server stopped answering"));
     }
-    let mut mbps = rate_after(&course.points, warm_up(end.at));
-    let mut points = course.points.clone();
-    if phase == Phase::Upload && course.complete {
-        // The socket buffers took much of a small upload during the warm-up. The time up to
-        // the answer of the server is exact, so the rate over everything is a safe lower limit.
-        let whole = rate_after(&course.points, Duration::ZERO);
-        mbps = whole.map(|w| mbps.map_or(w, |m| m.max(w)));
-        cut_wait_for_answer(&mut points);
-    }
-    let mbps = mbps.ok_or_else(|| reason("no data after the warm-up"))?;
-    merge_short_end(&mut points);
+    let speed = match phase {
+        Phase::Download => download_speed(course, end),
+        Phase::Upload => upload_speed(course, end),
+    };
+    let samples = samples(&thin_out(&speed.slices, MAX_STORED), phase, speed.scale);
     Ok(Report {
-        mbps,
-        jitter_mbps: jitter(&points, warm_up(end.at)),
-        bytes: i64::try_from(end.bytes).unwrap_or(i64::MAX),
+        mbps: speed
+            .mbps
+            .ok_or_else(|| reason("no data after the warm-up"))?,
+        jitter_mbps: speed.jitter_mbps,
+        bytes: i64::try_from(speed.bytes).unwrap_or(i64::MAX),
         ms: end.at.as_millis() as i64,
-        samples: samples(&thin_out(&points, MAX_STORED), phase),
+        samples,
     })
 }
 
-/// Nothing was handed out in the last quarter and no answer came: the bytes only filled the
+fn download_speed(course: &Course, end: Point) -> Speed {
+    let window = course.window.unwrap_or(end.at);
+    let mut full = until(&course.points, window);
+    let mbps =
+        rate_after(&full, warm_up(window)).or_else(|| rate_after(&course.points, warm_up(end.at)));
+    merge_short_end(&mut full, MIN_SLICE);
+    let mut slices = course.points.clone();
+    merge_short_end(&mut slices, MIN_SLICE);
+    Speed {
+        mbps,
+        jitter_mbps: jitter(&full, warm_up(window), 1.0),
+        bytes: end.bytes,
+        slices,
+        scale: 1.0,
+    }
+}
+
+/// Our own count runs ahead: it grows in lumps when the socket buffer takes data. What the
+/// interface sent shows the real course.
+fn upload_speed(course: &Course, end: Point) -> Speed {
+    let sent = course.line.last().map_or(0, |p| p.bytes);
+    // Up to the answers of the server the time is exact. A safe lower limit.
+    let whole = rate_after(&course.points, Duration::ZERO).filter(|_| course.complete);
+    let believable = sent > 0 && (!course.complete || sent >= end.bytes / 10 * 9);
+    if !believable {
+        let counted = rate_after(&course.points, warm_up(end.at));
+        return Speed {
+            mbps: larger(counted, whole),
+            jitter_mbps: None,
+            bytes: end.bytes,
+            slices: Vec::new(),
+            scale: 1.0,
+        };
+    }
+    let scale = if course.complete {
+        (end.bytes as f64 / sent as f64).min(1.0)
+    } else {
+        PAYLOAD_SHARE
+    };
+    let window = course.window.unwrap_or(end.at);
+    let full = until(&course.line, window);
+    let on_line = rate_after(&full, warm_up(window)).map(|r| r * scale);
+    Speed {
+        mbps: larger(on_line, whole),
+        jitter_mbps: jitter(&coarse(&full, warm_up(window)), Duration::ZERO, scale),
+        bytes: if course.complete {
+            end.bytes
+        } else {
+            end.bytes.min(sent)
+        },
+        slices: coarse(&course.line, Duration::ZERO),
+        scale,
+    }
+}
+
+fn larger(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.into_iter().chain(b).max_by(f64::total_cmp)
+}
+
+fn until(points: &[Point], end: Duration) -> Vec<Point> {
+    points.iter().copied().take_while(|p| p.at <= end).collect()
+}
+
+/// The points from a moment on, about `UPLOAD_SLICE` apart.
+fn coarse(points: &[Point], from: Duration) -> Vec<Point> {
+    let mut kept: Vec<Point> = Vec::new();
+    for point in points.iter().filter(|p| p.at >= from) {
+        // The points come a little irregularly.
+        let due = |last: &Point| point.at - last.at + MIN_SLICE / 5 >= UPLOAD_SLICE;
+        if kept.last().is_none_or(due) {
+            kept.push(*point);
+        }
+    }
+    if let (Some(last), Some(end)) = (kept.last(), points.last())
+        && last.at < end.at
+    {
+        kept.push(*end);
+        merge_short_end(&mut kept, UPLOAD_SLICE);
+    }
+    kept
+}
+
+/// Hardly anything moved in the last quarter and no answer came: the bytes only filled the
 /// socket buffers.
 fn is_stuck(course: &Course) -> bool {
-    let Some(end) = course.points.last().filter(|_| !course.complete) else {
+    let on_line = course.line.last().is_some_and(|p| p.bytes > 0);
+    let points = if on_line {
+        &course.line
+    } else {
+        &course.points
+    };
+    let Some(end) = points.last().filter(|_| !course.complete) else {
         return false;
     };
-    rate_after(&course.points, end.at * 3 / 4).is_none()
+    let whole = rate_after(points, Duration::ZERO).unwrap_or(0.0);
+    rate_after(points, end.at * 3 / 4).is_none_or(|rate| rate < whole / 10.0)
 }
 
 /// The time in which TCP is still speeding up.
@@ -518,27 +772,19 @@ fn slice_rate(pair: &[Point]) -> f64 {
     maths::mbps(pair[1].bytes - pair[0].bytes, pair[1].at - pair[0].at)
 }
 
-fn jitter(points: &[Point], warm_up: Duration) -> Option<f64> {
+fn jitter(points: &[Point], warm_up: Duration, scale: f64) -> Option<f64> {
     let rates: Vec<f64> = points
         .windows(2)
         .filter(|w| w[0].at >= warm_up)
-        .map(slice_rate)
+        .map(|w| slice_rate(w) * scale)
         .collect();
     maths::standard_deviation(&rates)
 }
 
-/// While the last bytes are in the socket buffers nothing more is counted. That is not a
-/// standstill of the line.
-fn cut_wait_for_answer(points: &mut Vec<Point>) {
-    while matches!(points[..], [.., a, b] if a.bytes == b.bytes) {
-        points.pop();
-    }
-}
-
 /// The last slice can be tiny, and its rate would be noise.
-fn merge_short_end(points: &mut Vec<Point>) {
+fn merge_short_end(points: &mut Vec<Point>, slice: Duration) {
     if let [.., _, b, c] = points[..]
-        && c.at - b.at < MIN_SLICE / 2
+        && c.at - b.at < slice / 2
     {
         points.remove(points.len() - 2);
     }
@@ -555,13 +801,13 @@ fn thin_out(points: &[Point], most: usize) -> Vec<Point> {
     kept
 }
 
-fn samples(points: &[Point], phase: Phase) -> Vec<ThroughputSample> {
+fn samples(points: &[Point], phase: Phase, scale: f64) -> Vec<ThroughputSample> {
     points
         .windows(2)
         .map(|w| ThroughputSample {
             phase,
             t_ms: w[1].at.as_millis() as i64,
-            mbps: slice_rate(w),
+            mbps: slice_rate(w) * scale,
         })
         .collect()
 }

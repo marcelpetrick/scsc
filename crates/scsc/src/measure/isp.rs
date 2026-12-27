@@ -2,13 +2,12 @@
 //! Name of the internet provider, from a public lookup service.
 
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
 use ureq::Agent;
 
-use super::system::System;
+use super::system::{System, spawn};
 
 const LIMIT: Duration = Duration::from_secs(5);
 const MAX_REPLY: u64 = 64 * 1024;
@@ -37,7 +36,7 @@ pub fn lookup(system: &System) -> Provider {
     let agent = super::http_agent(LIMIT);
     let (sender, receiver) = mpsc::channel();
     let (worker, url) = (agent.clone(), system.lookup_url.clone());
-    thread::spawn(move || {
+    spawn(move || {
         let _ = sender.send(fetch(&worker, &url));
     });
     let text = system.receive(&receiver, LIMIT * 2).flatten();
@@ -79,6 +78,7 @@ fn split_org(org: &str) -> (Option<u32>, Option<String>) {
 mod tests {
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
+    use std::thread;
     use std::time::Instant;
 
     use super::super::testserver::{Mode, TestServer};
