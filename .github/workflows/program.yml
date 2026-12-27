@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds and packs the program for each released kind of processor. release.yml calls this for
+# a version tag. ci.yml calls it before that, so that a broken build shows up before the tag.
+name: Program
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  program:
+    name: ${{ matrix.target }}
+    # The oldest runner decides the oldest glibc on which the program starts: 2.35.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      # Show the result for both, also when one fails.
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      # No cache here: a release is built from the tagged commit alone.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke test
+        env:
+          PIPELINE_PART: build
+        run: ./localPipeline.sh
+      - name: Pack
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(rustc --print host-tuple)" = "$TARGET"
+          .github/scripts/release.sh package "$TARGET" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7

@@ -28,39 +28,9 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   program:
-    name: ${{ matrix.target }}
+    name: program
     needs: tag
-    # The oldest runner decides the oldest glibc on which the program starts: 2.35.
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-    steps:
-      # No cache here: a release is built from the tagged commit alone.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build and smoke test
-        env:
-          PIPELINE_PART: build
-        run: ./localPipeline.sh
-      - name: Pack
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          test "$(rustc --print host-tuple)" = "$TARGET"
-          .github/scripts/release.sh package "$TARGET" dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: program-${{ matrix.target }}
-          path: dist/*.tar.gz
-          if-no-files-found: error
-          retention-days: 7
+    uses: ./.github/workflows/program.yml
 
   documents:
     name: SBOM and changelog

@@ -4,10 +4,57 @@ SCSC (simple continuous speed check) measures the internet connection about once
 
 | Crate | Job |
 |---|---|
-| `crates/scsc-core` | Data types (`model`) and pure analysis (`analysis`). No I/O. Used by all others. |
+| `crates/scsc-core` | Data types (`model`) and pure analysis (`analysis`). No I/O. Used by the next three. |
 | `crates/scsc` | One binary: collector (`measure`, `plan`, `schedule`, `store`) and dashboard server (`server`). |
 | `crates/scsc-web` | The dashboard. Draws and handles events; numbers come from `scsc_core::analysis`. |
-| `xtask` | `cargo xtask web` builds the dashboard into `web/dist`; `cargo xtask build` also builds the release binary. |
+| `crates/scsc-e2e` | End-to-end tests: starts the release binary with demo data and drives the dashboard in a real browser. Its example `screenshots` takes the pictures in `docs/img`. Not part of the program. |
+| `xtask` | `cargo xtask web` builds the dashboard into `web/dist`; `cargo xtask build` also builds the release binary; `cargo xtask licenses` writes the license texts of all crates for the release archive. |
+
+## System context (C4 level 1)
+
+Purpose: who uses SCSC, and which systems outside of it take part. Scope: SCSC as a whole on one computer.
+
+```mermaid
+flowchart TB
+    user["<b>User</b><br/>[Person]<br/>Wants to know whether the line is slow and why it jitters"]
+    scsc["<b>SCSC</b><br/>[Software system]<br/>Checks the connection, stores the results and shows them"]
+    tools["<b>Linux and its tools</b><br/>[External system]<br/>ip, ping, iw, nmcli, /proc and /sys"]
+    near["<b>Own router and first router of the provider</b><br/>[External system]"]
+    servers["<b>Public test servers</b><br/>[External system]<br/>Listed in D-003"]
+    fixed["<b>1.1.1.1</b><br/>[External system]<br/>Fixed point in the internet"]
+    isp["<b>ipinfo.io</b><br/>[External system]<br/>Knows the provider of an address"]
+
+    user -->|"starts and stops it in a terminal, reads the dashboard in a browser"| scsc
+    scsc -->|"reads route, wifi and load; sends pings with it"| tools
+    scsc -->|"pings in each check and once a minute"| near
+    scsc -->|"downloads, uploads and pings in each check [HTTPS, ICMP or TCP]"| servers
+    scsc -->|"pings once a minute between the checks [ICMP or TCP]"| fixed
+    scsc -->|"asks for provider and country in each check, can be turned off [HTTPS]"| isp
+```
+
+## Containers (C4 level 2)
+
+Purpose: the parts that run or hold data, and how they talk to each other. Scope: inside SCSC. Collector and dashboard server are the same binary, `scsc`. `scsc run --serve` runs both in one process; `scsc run` and `scsc serve` run them one by one.
+
+```mermaid
+flowchart TB
+    user["<b>User</b><br/>[Person]"]
+    outside["<b>Systems outside</b><br/>[External systems]<br/>See the system context"]
+
+    subgraph scsc["SCSC [Software system]"]
+        collector["<b>Collector</b><br/>[Container: Rust, scsc run or scsc once]<br/>Plans, measures and stores"]
+        db[("<b>Database</b><br/>[Container: SQLite file]<br/>Checks, samples, pings and the size limit")]
+        server["<b>Dashboard server</b><br/>[Container: Rust, scsc run --serve or scsc serve]<br/>Only on 127.0.0.1"]
+        page["<b>Dashboard</b><br/>[Container: WebAssembly, HTML and CSS in the browser]<br/>Analyses and draws"]
+    end
+
+    user -->|"starts and stops [terminal]"| collector
+    user -->|"looks at results [browser]"| page
+    collector -->|"measures"| outside
+    collector -->|"writes checks and pings, deletes the oldest [SQL]"| db
+    server -->|"only reads [SQL]"| db
+    page -->|"loads its files, asks for the data [HTTP, JSON]"| server
+```
 
 ## Rules
 

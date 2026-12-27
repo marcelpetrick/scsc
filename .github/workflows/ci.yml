@@ -50,3 +50,13 @@ jobs:
         env:
           PIPELINE_PART: ${{ matrix.part }}
         run: ./localPipeline.sh
+
+  # The release build on both kinds of processor. It takes long, so not for every branch.
+  # Not for a version tag either: there release.yml starts it.
+  program:
+    name: program
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/wip/v') ||
+      github.base_ref == 'main'
+    uses: ./.github/workflows/program.yml

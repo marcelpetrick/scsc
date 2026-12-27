@@ -362,6 +362,18 @@ mod tests {
     }
 
     #[test]
+    fn a_version_at_the_end_of_a_name_is_no_file_type() {
+        let files = [
+            ("a-1.0.0/LICENSE-APACHE-2.0", "Apache"),
+            ("a-1.0.0/LICENSE-2.0.html", "page"),
+            ("a-1.0.0/release-2.0", "notes"),
+        ];
+        let registry = Registry::new("version", &files);
+        let texts = registry.texts(&["a"], &[]).unwrap();
+        assert_eq!(texts.keys().collect::<Vec<_>>(), ["Apache"]);
+    }
+
+    #[test]
     fn the_note_of_sqlite_is_required() {
         let source = "/*\n** 2001\n**\n** The author disclaims copyright to this source code.  In place of\n\
                       ** a legal notice, here is a blessing:\n**\n**    May you do good.\n**\n\

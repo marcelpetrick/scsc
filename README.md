@@ -31,7 +31,9 @@ The dashboard, with made-up demo data:
 
 ## Install
 
-SCSC runs on Linux. It uses the programs `ip`, `ping` and, for wifi details, `iw`.
+SCSC runs on Linux with an x86_64 or aarch64 (64-bit ARM) processor and glibc 2.35 or newer, for example Ubuntu 22.04, Debian 12 or Fedora 36. `uname -m` prints the processor, `ldd --version` the version of glibc. The downloads do not start on Alpine Linux (no glibc) or RHEL 9 (glibc 2.34).
+
+SCSC uses the programs `ip`, `ping` and, for wifi details, `iw`.
 
 1. Download the `.tar.gz` for your computer from the [latest release](https://github.com/marcelpetrick/scsc/releases/latest).
 2. Unpack it: `tar xzf scsc-*.tar.gz`
@@ -39,6 +41,8 @@ SCSC runs on Linux. It uses the programs `ip`, `ping` and, for wifi details, `iw
 4. Run `scsc --version`. It prints the version.
 
 ## Use
+
+For a first try, start `scsc run --serve` and leave it open: the first verdicts need some checks, and before that the dashboard says "not enough data".
 
 | Command | What it does |
 |---|---|
@@ -56,8 +60,8 @@ SCSC installs no background service: it collects only while it runs. `scsc help 
 - A check transfers at most 10 MiB down and 20 MiB up, about 23 GB a month if it runs all the time. Change this with `--max-down-mib` and `--max-up-mib`. With 10 MiB, single download results scatter on a fast line; look at the medians, or raise the limit.
 - Results stay on your computer. The dashboard can be opened only from this computer.
 - The checks contact public test servers (Cloudflare, wtnet, Vultr, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off). Like every server you contact, they see your public IP address.
-- The name of the provider comes from ipinfo.io. `--no-isp-lookup` turns that off.
-- SCSC does not store your public IP address or your location. The database does hold the name of your wifi and of your computer, so look at it before you share it or a CSV export.
+- The name and network number of your provider and the country come from ipinfo.io. `--no-isp-lookup` turns that off.
+- SCSC does not store your public IP address, your city or your coordinates. It does store the country, your provider, and the names of your wifi and your computer. All of these are also in a CSV export, so look at it before you share it or the database.
 
 ## Build and test
 

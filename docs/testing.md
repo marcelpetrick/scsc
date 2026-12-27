@@ -68,7 +68,7 @@ This does a real speed check and transfers data. There are no mutation tests ([D
 
 ## Line coverage
 
-The script divides the executed lines by the lines that can be executed, without rounding: 9899 of 10000 lines fail. It lists each line that did not run. The minimum and all exceptions stand together at the top of `localPipeline.sh`:
+The script divides the executed lines by the lines that can be executed, without rounding: 9899 of 10000 lines fail. It lists each line that did not run. The minimum and the exceptions stand together at the top of `localPipeline.sh`. The one for `build.rs` stands only in this table:
 
 | Not counted | Reason |
 |---|---|
@@ -83,9 +83,11 @@ Put calculations of the dashboard next to `ui`, not into it, so that they count.
 
 `.github/workflows/ci.yml` runs on every push to a branch and on every pull request, with four jobs side by side: `lint`, `dependencies` (`supply` and `sbom`), `test`, and `build` (`build` and `e2e`). It needs no secrets.
 
+On `main`, on branches that start with `wip/v` and on pull requests to `main`, it also runs `.github/workflows/program.yml`. This builds, tests and packs the program on x86_64 and on aarch64. The release uses the same file, so a broken release build shows up before the tag. The archives of such a run stay on its page for 7 days; CI never publishes them.
+
 ## Release
 
-1. Set the version in the root `Cargo.toml`, run `./localPipeline.sh`, commit, and wait until CI is green on `main`.
+1. Set the version in the root `Cargo.toml`, run `./localPipeline.sh`, commit, and wait until CI is green on `main`, with both `program` jobs.
 2. Tag that commit `v<version>` and push the tag. This starts `.github/workflows/release.yml`.
 3. Open the release page. The release is complete when it lists two programs (`.tar.gz`), three SBOM files (`.cdx.json`), `CHANGELOG.md` and `SHA256SUMS`.
 
@@ -95,7 +97,7 @@ Each archive holds the program, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES.tx
 
 If a job fails for a reason outside the project, such as a lost connection, use "Re-run failed jobs" on the page of the run. If the last job already created a release, delete that release first, but keep the tag.
 
-GitHub removes the Ubuntu 22.04 runners on 2027-04-17, and switches them off for some hours on 2027-03-23, 03-30, 04-06 and 04-13. Before that, move the `program` job to `ubuntu-24.04` and `ubuntu-24.04-arm`. The programs then need glibc 2.39.
+GitHub removes the Ubuntu 22.04 runners on 2027-04-17, and switches them off for some hours on 2027-03-23, 03-30, 04-06 and 04-13. Before that, change the runners in `.github/workflows/program.yml` to `ubuntu-24.04` and `ubuntu-24.04-arm`. The programs then need glibc 2.39; correct the README as well.
 
 To check a download, put it next to `SHA256SUMS` and run `sha256sum --check --ignore-missing SHA256SUMS`. It prints `OK`.
 
@@ -109,5 +111,3 @@ To see the changelog of a local tag: `.github/scripts/release.sh changelog v<ver
 | Crates | `Cargo.lock` |
 | Checking tools, with checksums | `check_tools` in `localPipeline.sh` |
 | Actions, as full commit IDs | `.github/workflows/` |
-
-Rust stays on 1.100.1 for now, although 1.101.0 is out since 2026-12-24. Tests, build and end-to-end tests pass with 1.101.0, but its clippy has five new findings (`unnecessary_lazy_evaluations`) in `stats.rs`, `verdict.rs`, `ping.rs` and `transfer.rs`. When these are fixed, set the version in `rust-toolchain.toml` and run `./localPipeline.sh`.

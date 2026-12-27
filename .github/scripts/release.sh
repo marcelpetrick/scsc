@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# The steps of a release that need more than one line. Used by .github/workflows/release.yml.
+# The steps of a release that need more than one line. Used by release.yml and
+# program.yml in .github/workflows.
 #
 #   release.sh check-tag <tag>          fails unless the tag is v<version in Cargo.toml>
 #   release.sh package <target> <dir>   packs target/release/scsc, README, LICENSE and the license
