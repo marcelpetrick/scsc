@@ -147,9 +147,15 @@ impl Prefs {
         changed
     }
 
-    /// What another tab of this page stored, if it can be read and differs.
+    /// What another window stored, if it can be read and differs. Each window keeps its own
+    /// view, so that two of them can stand side by side.
     pub fn changed_elsewhere(&self, json: Option<&str>) -> Option<Self> {
-        json.and_then(from_json).filter(|other| other != self)
+        let other: Self = json.and_then(from_json)?;
+        let other = Self {
+            tab: self.tab,
+            ..other
+        };
+        (other != *self).then_some(other)
     }
 
     pub fn slots(&self, phase: Phase) -> &[String] {

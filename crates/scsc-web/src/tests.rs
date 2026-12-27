@@ -1764,6 +1764,12 @@ fn changes_of_another_tab_are_taken_over() {
     other.filter.isp = Some("Net A".into());
     assert_eq!(own.changed_elsewhere(Some(&other.to_json())), Some(other));
     assert_eq!(own.changed_elsewhere(Some(&own.to_json())), None);
+    // Two windows can show different views side by side.
+    let jitter = Prefs {
+        tab: Tab::Jitter,
+        ..own.clone()
+    };
+    assert_eq!(own.changed_elsewhere(Some(&jitter.to_json())), None);
     // A cleared or broken store is no wish of the user.
     assert_eq!(own.changed_elsewhere(Some("{broken")), None);
     assert_eq!(own.changed_elsewhere(None), None);

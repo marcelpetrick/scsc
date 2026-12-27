@@ -284,8 +284,14 @@ impl App {
     pub fn take_over(&mut self) {
         if let Some(prefs) = self.prefs.changed_elsewhere(stored().as_deref()) {
             let new_time = prefs.range != self.prefs.range;
+            let same_checks = !new_time && prefs.filter == self.prefs.filter;
+            let page = self.table.page;
             self.prefs = prefs;
             self.apply(new_time);
+            if same_checks && page > 0 {
+                self.table.page = page;
+                panels::render(self);
+            }
         }
     }
 
