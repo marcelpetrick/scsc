@@ -662,7 +662,9 @@ fn an_upload_cut_by_time_has_the_rate_of_the_line() {
 #[test]
 fn an_upload_cut_by_time_counts_what_was_sent() {
     let server = TestServer::start(Mode::Steady(2_500_000));
-    let report = upload_over_a_line(&server, &upload(&server, 100 * MIB, 1500, 1));
+    // An upload that stands still in its last quarter is refused. A busy computer can pause this
+    // test for some time, so the quarter must not be short.
+    let report = upload_over_a_line(&server, &upload(&server, 100 * MIB, 6000, 1));
     // Much more waits in the socket buffers.
     let on_the_line = server.received() * 105 / 100;
     assert!(
@@ -670,7 +672,7 @@ fn an_upload_cut_by_time_counts_what_was_sent() {
         "{} {on_the_line}",
         report.bytes
     );
-    assert!(report.ms >= 1500, "{} ms", report.ms);
+    assert!(report.ms >= 6000, "{} ms", report.ms);
 }
 
 #[test]
