@@ -9,7 +9,7 @@
 | 2d | Pipeline: `localPipeline.sh`, CI, release workflow | REQ-016 | done |
 | 3 | Review in a fresh context, merge, real checks | all | done |
 | 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | done |
-| 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | in progress; left: CI green on `main` with both `program` jobs, the yes of the owner, the tag `v0.1.0`, a look at the release page |
+| 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | done with the tag `v0.1.0` |
 
 ## Risks
 
@@ -31,4 +31,5 @@
 | 2026-12-26 | Public release through GitHub Actions, README, screenshots | step 5, D-012 |
 | 2026-12-26 | Collector on demand in a terminal | D-011, REQ-017 |
 | 2026-12-26 | Crash-safe | REQ-018 |
+| 2026-12-27 | Finish everything, up to the public release | step 5 |
 | 2026-12-27 | More work side by side: up to eight subagents | AGENTS.md |
