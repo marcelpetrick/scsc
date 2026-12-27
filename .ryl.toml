@@ -1,0 +1,21 @@
+# YAML rules, checked by ryl in localPipeline.sh.
+
+[files]
+yaml = ["*.yaml", "*.yml"]
+
+[lint]
+strict = true
+
+[lint.rules]
+braces = "enable"
+brackets = "enable"
+colons = "enable"
+commas = "enable"
+comments-indentation = "enable"
+empty-lines = "enable"
+hyphens = "enable"
+indentation = "enable"
+key-duplicates = "enable"
+new-line-at-end-of-file = "enable"
+new-lines = "enable"
+trailing-spaces = "enable"

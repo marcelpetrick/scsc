@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs localPipeline.sh, split into parts that run side by side.
+name: CI
+
+on:
+  push:
+    # Branches only: for a version tag, release.yml calls this workflow.
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A newer push makes the run on a branch useless. On main and for releases each run counts.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
+
+jobs:
+  pipeline:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            part: lint
+            minutes: 20
+          - name: dependencies
+            part: supply sbom
+            minutes: 15
+          - name: test
+            part: test
+            minutes: 30
+          - name: build
+            part: build e2e
+            minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run the pipeline
+        env:
+          PIPELINE_PART: ${{ matrix.part }}
+        run: ./localPipeline.sh

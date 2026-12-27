@@ -1,5 +1,7 @@
 /target
 /web/dist
+/.pipeline-tools
+/.rumdl_cache
 *.db
 *.db-wal
 *.db-shm

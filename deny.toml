@@ -1,0 +1,40 @@
+# Rules for the dependencies, checked by cargo-deny in localPipeline.sh.
+
+[graph]
+# Only what is shipped: the program for Linux, and the dashboard.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "wasm32-unknown-unknown",
+]
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Each license here may be combined with a program under GPL-3.0-or-later.
+# Where a crate offers a choice, one license from this list is enough.
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "GPL-3.0-or-later",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+exceptions = [
+  # The list of root certificates. It is data, not code, and the license only asks to pass on its text.
+  { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[bans]
+# Two versions of a crate cost size only, and the choice is up to the crates in between.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds and publishes a release from a version tag. See docs/testing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: tag fits the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: .github/scripts/release.sh check-tag "$TAG"
+
+  checks:
+    name: checks
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+
+  program:
+    name: ${{ matrix.target }}
+    needs: tag
+    # The oldest runner decides the oldest glibc on which the program starts: 2.35.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      # No cache here: a release is built from the tagged commit alone.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke test
+        env:
+          PIPELINE_PART: build
+        run: ./localPipeline.sh
+      - name: Pack
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(rustc --print host-tuple)" = "$TARGET"
+          .github/scripts/release.sh package "$TARGET" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  documents:
+    name: SBOM and changelog
+    needs: tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The changelog needs all commits and tags.
+          fetch-depth: 0
+      - name: Write the SBOM
+        env:
+          PIPELINE_PART: sbom
+        run: ./localPipeline.sh
+      - name: Write the changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          cp target/sbom/*.cdx.json dist/
+          .github/scripts/release.sh changelog "$TAG" > dist/CHANGELOG.md
+          cat dist/CHANGELOG.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: documents
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: [checks, program, documents]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          for file in "scsc-${TAG#v}"-{x86_64,aarch64}-unknown-linux-gnu.tar.gz \
+              scsc-{x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,dashboard}.cdx.json CHANGELOG.md; do
+            test -s "$file" || { echo "error: $file is missing" >&2; exit 1; }
+          done
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "SCSC $TAG" --notes-file CHANGELOG.md -- *

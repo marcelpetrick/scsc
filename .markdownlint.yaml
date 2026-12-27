@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Read by rumdl, and by editors that use markdownlint.
+default: true
+# One paragraph is one line, so that a change of one word does not move the others.
+MD013: false
+# Table separators are written as |---|, whatever the style of the other rows.
+MD060: false
