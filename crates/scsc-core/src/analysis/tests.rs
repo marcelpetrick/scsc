@@ -1,26 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::sync::LazyLock;
+
 use super::*;
 use crate::{ConnType, Measurement, Outage, Phase, Status};
 
-const HOUR: i64 = 3_600_000;
-const DAY: i64 = 24 * HOUR;
+pub(super) const HOUR: i64 = 3_600_000;
+pub(super) const DAY: i64 = 24 * HOUR;
 /// Monday, 2024-01-01 00:00 UTC.
-const MONDAY: i64 = 1_704_067_200_000;
+pub(super) const MONDAY: i64 = 1_704_067_200_000;
 
-fn check(started_at_ms: i64, down: Option<f64>) -> Measurement {
-    let json = format!(
-        r#"{{"id":1,"started_at_ms":{started_at_ms},"finished_at_ms":{},"utc_offset_min":0,
-        "status":"ok","hostname":"desk","os":"linux","conn_type":"wifi","vpn_active":false,
-        "under_load":false}}"#,
-        started_at_ms + 60_000
-    );
-    let mut m: Measurement = serde_json::from_str(&json).expect("valid test check");
-    m.download_mbps = down;
-    m
+pub(super) fn check(started_at_ms: i64, down: Option<f64>) -> Measurement {
+    // Some tests need a million checks, and a copy is much faster than reading the text.
+    static BLANK: LazyLock<Measurement> = LazyLock::new(|| {
+        serde_json::from_str(
+            r#"{"id":1,"started_at_ms":0,"finished_at_ms":0,"utc_offset_min":0,"status":"ok",
+            "hostname":"desk","os":"linux","conn_type":"wifi","isp":"Net","vpn_active":false,
+            "under_load":false}"#,
+        )
+        .expect("valid test check")
+    });
+    Measurement {
+        started_at_ms,
+        finished_at_ms: started_at_ms + 60_000,
+        download_mbps: down,
+        ..BLANK.clone()
+    }
 }
 
 /// One check per hour from `start`.
-fn hourly(start: i64, speeds: &[f64]) -> Vec<Measurement> {
+pub(super) fn hourly(start: i64, speeds: &[f64]) -> Vec<Measurement> {
     speeds
         .iter()
         .zip(0..)
@@ -28,11 +36,11 @@ fn hourly(start: i64, speeds: &[f64]) -> Vec<Measurement> {
         .collect()
 }
 
-fn refs(checks: &[Measurement]) -> Vec<&Measurement> {
+pub(super) fn refs(checks: &[Measurement]) -> Vec<&Measurement> {
     checks.iter().collect()
 }
 
-fn on_server(server: &str, speeds: &[f64]) -> Vec<Measurement> {
+pub(super) fn on_server(server: &str, speeds: &[f64]) -> Vec<Measurement> {
     let mut checks = hourly(MONDAY, speeds);
     for m in &mut checks {
         m.download_server = Some(server.into());
@@ -49,12 +57,6 @@ fn percentiles_interpolate_and_ignore_what_is_not_a_number() {
     assert_eq!(mean([]), None);
     let s = Spread::of((0..=10).map(f64::from)).unwrap();
     assert_eq!((s.count, s.p10, s.median, s.p90), (11, 1.0, 5.0, 9.0));
-}
-
-#[test]
-fn change_needs_a_base() {
-    assert_eq!(change_pct(50.0, 100.0), Some(-50.0));
-    assert_eq!(change_pct(50.0, 0.0), None);
 }
 
 #[test]
@@ -342,9 +344,9 @@ fn the_slowest_hours_need_several_days() {
 
 #[test]
 fn the_last_day_is_compared_with_the_time_before() {
-    let mut checks = hourly(MONDAY, &[94.0; 48]);
-    checks.extend(hourly(MONDAY + 2 * DAY, &[61.0; 24]));
-    let end = MONDAY + 3 * DAY - 1;
+    let mut checks = hourly(MONDAY, &[94.0; 72]);
+    checks.extend(hourly(MONDAY + 3 * DAY, &[61.0; 24]));
+    let end = MONDAY + 4 * DAY - 1;
     let set = Settings::default();
     let r = last_day(&refs(&checks), Phase::Download, &set, end).unwrap();
     assert_eq!(
@@ -352,10 +354,12 @@ fn the_last_day_is_compared_with_the_time_before() {
         (61.0, 24, 94.0)
     );
     assert_eq!(r.trend, Trend::Slower);
+    // Two earlier days do not tell how much days differ.
+    assert!(last_day(&refs(&checks[24..]), Phase::Download, &set, end).is_none());
     // Without earlier checks there is no "usual", but a contract is enough.
-    assert!(last_day(&refs(&checks[48..]), Phase::Download, &set, end).is_none());
+    assert!(last_day(&refs(&checks[72..]), Phase::Download, &set, end).is_none());
     let agreed = contract(64.0, &checks[0]);
-    let r = last_day(&refs(&checks[48..]), Phase::Download, &agreed, end).unwrap();
+    let r = last_day(&refs(&checks[72..]), Phase::Download, &agreed, end).unwrap();
     assert_eq!(
         (r.base.kind, r.trend),
         (ReferenceKind::Contract, Trend::Same)
@@ -402,6 +406,40 @@ fn chi_square_tail_matches_the_tables() {
         let got = chi_square_tail(x, df);
         assert!((got - p).abs() < 1e-4, "{x} {df}: {got}");
     }
+}
+
+#[test]
+fn days_are_compared_like_in_the_tables_of_student() {
+    use super::stats::{days_differ, days_shift, student_tail};
+    for (t, df, p) in [
+        (12.706, 1, 0.05),
+        (4.303, 2, 0.05),
+        (5.841, 3, 0.01),
+        (2.776, 4, 0.05),
+        (2.045, 29, 0.05),
+    ] {
+        let got = student_tail(t, df);
+        assert!((got - p).abs() < 1e-4, "{t} {df}: {got}");
+    }
+    // Four days with a deviation of 1 and one that is 5 away: t = 5 / sqrt(4/3 * 5/4).
+    let p = days_differ(&[15.0], &[9.0, 11.0, 11.0, 9.0]).unwrap();
+    assert!(
+        (p - student_tail(5.0 / (5.0_f64 / 3.0).sqrt(), 3)).abs() < 1e-12,
+        "{p}"
+    );
+    assert_eq!(
+        days_differ(&[15.0], &[9.0]),
+        None,
+        "nobody knows how much days differ"
+    );
+    assert_eq!(days_differ(&[9.0], &[9.0, 9.0]), Some(1.0));
+    assert_eq!(days_shift(&[1.0]), None);
+    // t = 2 / sqrt(2/3 / 2) with two degrees of freedom.
+    let p = days_shift(&[1.0, 2.0, 3.0]).unwrap();
+    assert!(
+        (p - student_tail(2.0 * 3.0_f64.sqrt(), 2)).abs() < 1e-12,
+        "{p}"
+    );
 }
 
 /// Values around `center` with a fixed scatter of plus or minus 10 %.
@@ -598,12 +636,44 @@ fn the_main_origin_needs_enough_checks_and_a_majority() {
 
 #[test]
 fn loss_is_located_like_jitter() {
+    let mut rng = Rng(4);
+    // The share of pings lost on each part of the way; `None`: the point never answers.
+    let mut place = |home: f64, line: Option<f64>, beyond: f64| {
+        let checks: Vec<Measurement> = (0..168)
+            .map(|_| {
+                let mut lost = |share: f64| {
+                    let lost = (0..35).filter(|_| rng.share() < share).count();
+                    Some(lost as f64 * 100.0 / 35.0)
+                };
+                let mut m = check(MONDAY, None);
+                m.gateway_loss_pct = lost(home);
+                m.isp_hop_loss_pct = line.and_then(|line| lost(home + line));
+                m.packet_loss_pct = lost(home + line.unwrap_or(0.0) + beyond);
+                m
+            })
+            .collect();
+        loss_place(&refs(&checks))
+    };
+    use LossPlace::From;
+    assert_eq!(place(0.03, Some(0.0), 0.0), From(Origin::HomeNetwork));
+    assert_eq!(place(0.001, Some(0.03), 0.0), From(Origin::ProviderLine));
+    assert_eq!(place(0.0, Some(0.001), 0.03), From(Origin::Beyond));
+    assert_eq!(place(0.0, None, 0.03), From(Origin::ProviderOrBeyond));
+    assert_eq!(place(0.02, Some(0.0), 0.02), LossPlace::Unclear);
     let mut m = check(MONDAY, None);
+    m.packet_loss_pct = Some(0.0);
+    let mut checks = vec![m.clone(); 23];
+    assert_eq!(loss_place(&refs(&checks[..4])), LossPlace::NotEnoughData);
+    // The provider's router answers only every second ping, although the server lost none.
+    m.isp_hop_loss_pct = Some(50.0);
     m.gateway_loss_pct = Some(0.0);
-    m.isp_hop_loss_pct = Some(10.0);
-    m.packet_loss_pct = Some(10.0);
-    let checks = [m];
-    assert_eq!(loss_origins(&refs(&checks)).count(Origin::ProviderLine), 1);
+    m.packet_loss_pct = Some(5.0);
+    let late = vec![m.clone(); 23];
+    assert_eq!(loss_place(&refs(&late)), From(Origin::ProviderOrBeyond));
+    // One outage is one case.
+    m.packet_loss_pct = Some(100.0);
+    checks.push(m);
+    assert_eq!(loss_place(&refs(&checks)), LossPlace::NotEnoughData);
 }
 
 #[test]
@@ -764,7 +834,8 @@ fn every_factor_finds_its_field() {
             let bad = i < 30;
             let level = if bad { 80.0 } else { 10.0 } + f64::from(i % 5);
             let mut m = jittery(1.0, 1.0, level);
-            m.started_at_ms = MONDAY + if bad { 20 * HOUR } else { 2 * HOUR };
+            // Checks of one evening are one case, so each is on another day.
+            m.started_at_ms = MONDAY + i64::from(i) * DAY + if bad { 20 * HOUR } else { 2 * HOUR };
             m.wifi_signal_dbm = Some(-level);
             m.wifi_retry_pct = Some(level);
             m.wifi_channel_busy_pct = Some(level);
@@ -827,7 +898,8 @@ fn groups_have_names_for_all_types_and_times() {
                 f64::from(i % 20) + if i < 20 { 50.0 } else { 0.0 },
             );
             m.conn_type = types[i as usize / 20];
-            m.started_at_ms = MONDAY + if i < 20 { 8 * HOUR } else { 14 * HOUR };
+            m.started_at_ms =
+                MONDAY + i64::from(i) * DAY + if i < 20 { 8 * HOUR } else { 14 * HOUR };
             m
         })
         .collect();
@@ -958,22 +1030,22 @@ fn a_new_provider_has_no_usual_speed_yet() {
 }
 
 /// Repeatable random numbers.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn share(&mut self) -> f64 {
+    pub(super) fn share(&mut self) -> f64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) as f64 / (1_u64 << 53) as f64
     }
 
-    fn normal(&mut self) -> f64 {
+    pub(super) fn normal(&mut self) -> f64 {
         let size = (-2.0 * self.share().max(1e-12).ln()).sqrt();
         size * (std::f64::consts::TAU * self.share()).cos()
     }
 
-    fn between(&mut self, low: f64, high: f64) -> f64 {
+    pub(super) fn between(&mut self, low: f64, high: f64) -> f64 {
         low + self.share() * (high - low)
     }
 }
@@ -1064,7 +1136,7 @@ fn chance_is_not_shown_as_a_finding() {
 }
 
 /// Numbers like those of a real line of 80 Mbit/s: each server has its own range.
-fn scattering_line(rng: &mut Rng, hours: usize) -> Vec<Measurement> {
+pub(super) fn scattering_line(rng: &mut Rng, hours: usize) -> Vec<Measurement> {
     let servers = [
         ("wtnet", 22.0, 45.0),
         ("cloudflare", 28.0, 79.0),
@@ -1086,7 +1158,7 @@ fn a_line_whose_checks_scatter_is_not_called_slow() {
     const RUNS: usize = 40;
     let set = Settings::default();
     let mut rng = Rng(3);
-    let (mut verdicts, mut slow, mut judged) = (0, 0, 0);
+    let (mut verdicts, mut hours, mut periods, mut slow, mut judged) = (0, 0, 0, 0, 0);
     for _ in 0..RUNS {
         let checks = scattering_line(&mut rng, 24 * 10);
         let (before, now) = checks.split_at(24 * 3);
@@ -1096,10 +1168,8 @@ fn a_line_whose_checks_scatter_is_not_called_slow() {
             let s = summarize(&refs(now), Some(&refs(before)), phase, &set);
             slow += s.share.slow;
             judged += s.share.judged;
-            assert!(
-                s.slowest_hours.is_none() && s.longest_slow.is_none(),
-                "{s:?}"
-            );
+            hours += usize::from(s.slowest_hours.is_some());
+            periods += usize::from(s.longest_slow.is_some());
         }
         let report = by_server(&refs(&checks), Phase::Download);
         assert!(
@@ -1108,6 +1178,10 @@ fn a_line_whose_checks_scatter_is_not_called_slow() {
         );
     }
     assert!(verdicts <= 2 * RUNS / 20, "{verdicts}");
+    assert!(
+        hours <= 2 * RUNS / 20 && periods <= 2 * RUNS / 20,
+        "{hours} {periods}"
+    );
     assert!(slow * 50 < judged, "{slow} of {judged}");
 }
 

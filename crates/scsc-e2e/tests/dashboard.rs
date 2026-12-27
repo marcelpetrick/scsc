@@ -33,6 +33,7 @@ fn within(checks: &[Measurement], from: i64, to: i64) -> Vec<&Measurement> {
 }
 
 type Speed = fn(&Measurement) -> Option<f64>;
+type Server = fn(&Measurement) -> Option<String>;
 
 fn idle(checks: &[&Measurement], speed: Speed) -> Option<f64> {
     median(
@@ -43,10 +44,11 @@ fn idle(checks: &[&Measurement], speed: Speed) -> Option<f64> {
     )
 }
 
-/// Medians of the last day and of similar hours of the 30 days before, both on the connection
-/// that was used most in the last day. Similar: at most one hour earlier or later; each hour
-/// counts as often as the last day has it.
-fn last_day(checks: &[Measurement], now: i64, speed: Speed) -> (f64, f64) {
+/// Median of the last day, and its share of what the same servers reached at similar hours of
+/// the 30 days before, both on the connection that was used most in the last day. Similar: at
+/// most one hour earlier or later; each hour counts as often as the last day has it. A server
+/// needs 10 earlier checks.
+fn last_day(checks: &[Measurement], now: i64, speed: Speed, server: Server) -> (f64, f64) {
     let key = |m: &Measurement| (m.conn_type, m.isp.clone(), m.ssid.clone());
     let useful = |m: &&Measurement| !m.under_load && speed(m).is_some();
     let day = within(checks, now - DAY, now);
@@ -57,23 +59,35 @@ fn last_day(checks: &[Measurement], now: i64, speed: Speed) -> (f64, f64) {
     }
     let main = counts.into_iter().max_by_key(|(_, count)| *count);
     let main = main.expect("checks in the last day").0;
-    let same = |list: Vec<&Measurement>| -> Vec<(i64, f64)> {
+    let same = |list: Vec<&Measurement>| -> Vec<(i64, f64, Option<String>)> {
         let own = list.into_iter().filter(|m| key(m) == main && !m.under_load);
         own.filter_map(|m| {
             let local = m.started_at_ms + i64::from(m.utc_offset_min) * 60_000;
-            Some((local.rem_euclid(DAY) / HOUR, speed(m)?))
+            Some((local.rem_euclid(DAY) / HOUR, speed(m)?, server(m)))
         })
         .collect()
     };
     let earlier = same(within(checks, now - 31 * DAY, now - DAY));
+    let usual = |name: &Option<String>| {
+        let own = || earlier.iter().filter(|e| e.2 == *name).map(|e| e.1);
+        median(own()).filter(|_| own().count() >= 10)
+    };
+    // Hour, speed and share of the usual speed of the server.
+    let shares = |list: &[(i64, f64, Option<String>)]| -> Vec<(i64, f64, f64)> {
+        let known = list.iter();
+        known
+            .filter_map(|(hour, v, name)| Some((*hour, *v, v / usual(name)?)))
+            .collect()
+    };
+    let (day, earlier) = (shares(&same(day)), shares(&earlier));
     let near = |a: i64, b: i64| [0, 1, 23].contains(&(a - b).abs());
     let around = |hour: i64| earlier.iter().filter(|e| near(e.0, hour)).count();
-    let day: Vec<(i64, f64)> = same(day).into_iter().filter(|d| around(d.0) >= 3).collect();
+    let day: Vec<(i64, f64, f64)> = day.into_iter().filter(|d| around(d.0) >= 3).collect();
     let mut weighted: Vec<(f64, f64)> = earlier
         .iter()
-        .map(|(hour, v)| {
+        .map(|(hour, _, share)| {
             let weights = day.iter().filter(|d| near(d.0, *hour));
-            (*v, weights.map(|d| 1.0 / around(d.0) as f64).sum())
+            (*share, weights.map(|d| 1.0 / around(d.0) as f64).sum())
         })
         .collect();
     weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -84,7 +98,8 @@ fn last_day(checks: &[Measurement], now: i64, speed: Speed) -> (f64, f64) {
         sum >= half
     });
     let recent = median(day.iter().map(|d| d.1)).expect("comparable checks");
-    (recent, middle.expect("earlier checks").0)
+    let share = median(day.iter().map(|d| d.2)).expect("comparable checks");
+    (recent, share / middle.expect("earlier checks").0)
 }
 
 /// First number in a text such as "168 of 1440 checks".
@@ -140,17 +155,21 @@ fn headline_and_tiles_match_the_numbers_of_the_api() {
     }
 
     let headline = page.text("headline");
-    let directions: [(&str, Speed); 2] = [
-        ("Download", |m| m.download_mbps),
-        ("Upload", |m| m.upload_mbps),
+    let directions: [(&str, Speed, Server); 2] = [
+        (
+            "Download",
+            |m| m.download_mbps,
+            |m| m.download_server.clone(),
+        ),
+        ("Upload", |m| m.upload_mbps, |m| m.upload_server.clone()),
     ];
-    for (name, speed) in directions {
-        let (recent, usual) = last_day(&checks, now, speed);
+    for (name, speed, server) in directions {
+        let (recent, share) = last_day(&checks, now, speed, server);
         assert!(
             headline.contains(&shown(recent)),
             "{name} {recent}: {headline}"
         );
-        let word = match recent / usual {
+        let word = match share {
             r if r < 0.7 => "is slower than usual",
             r if r < 0.9 => "is a little slower than usual",
             r if r > 1.3 => "is faster than usual",
@@ -163,7 +182,7 @@ fn headline_and_tiles_match_the_numbers_of_the_api() {
         let open = word != "as usual" && headline.contains(&format!("{name} varies too much"));
         assert!(
             both || own || open,
-            "{name} {recent} of {usual}: {headline}"
+            "{name} {recent}, share {share}: {headline}"
         );
     }
     page.wait_text("basis", "on the same connection");
@@ -195,8 +214,8 @@ fn slow_checks_are_measured_by_the_time_before() {
     page.wait_text("tile-download", "median of the whole time");
     // The demo has 60 days, so nothing is known about the time before the last 90.
     page.click("range-quarter");
-    page.wait_text("insights", "no earlier data to compare with");
-    page.wait_text("tile-slow", "no earlier data to compare with");
+    page.wait_text("insights", "too little earlier data to compare with");
+    page.wait_text("tile-slow", "too little earlier data to compare with");
     page.assert_clean();
 }
 

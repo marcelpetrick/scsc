@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::buckets::hour_of_day;
+use super::buckets::{hour_of_day, local_day};
 use super::stats::ranks;
 use super::{Band, Metric, chi_square_tail, kruskal_wallis, median};
 use crate::{ConnType, Measurement};
@@ -289,33 +289,77 @@ fn numbers(factor: Factor, checks: &[&Measurement]) -> Option<Candidate> {
     })
 }
 
+/// One group of checks with the values that are tested.
+struct Members {
+    side: Side,
+    values: Vec<f64>,
+}
+
+/// The two groups with the largest gap that is clear by itself: that all groups together
+/// differ says nothing about two of them. The limit is divided by the number of pairs.
+fn clear_pair(groups: &[Members]) -> Option<(&Side, &Side)> {
+    let pairs = (groups.len() * (groups.len() - 1) / 2) as f64;
+    let mut largest = SIZEABLE;
+    let mut found = None;
+    for a in groups {
+        for b in groups {
+            let times = a.side.median_ms / b.side.median_ms;
+            let clear = || {
+                kruskal_wallis(&[a.values.clone(), b.values.clone()])
+                    .is_some_and(|(_, p)| p * pairs < CHANCE)
+            };
+            if times > largest && clear() {
+                largest = times;
+                found = Some((&a.side, &b.side));
+            }
+        }
+    }
+    found
+}
+
 fn groups(factor: Factor, checks: &[&Measurement]) -> Option<Candidate> {
-    let mut by_name: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<(i64, f64)>> = BTreeMap::new();
     for m in checks {
         if let (Some(name), Some(jitter)) = (factor.group(m), Metric::Jitter.of(m)) {
-            by_name.entry(name).or_default().push(jitter);
+            by_name
+                .entry(name)
+                .or_default()
+                .push((local_day(m), jitter));
         }
     }
     by_name.retain(|_, values| values.len() >= MIN_PER_GROUP);
-    let mut sides: Vec<Side> = by_name
-        .iter()
-        .filter_map(|(name, values)| {
-            let median_ms = median(values.iter().copied())?;
-            Some(Side {
-                label: name.clone(),
-                median_ms,
-                checks: values.len(),
+    // Neighbouring hours resemble each other: one bad evening is one case, not six.
+    let tested = |values: &[(i64, f64)]| -> Vec<f64> {
+        let jitter = |part: &[(i64, f64)]| median(part.iter().map(|v| v.1));
+        if factor == Factor::TimeOfDay {
+            let days = values.chunk_by(|a, b| a.0 == b.0);
+            days.filter_map(jitter).collect()
+        } else {
+            values.iter().map(|v| v.1).collect()
+        }
+    };
+    let groups: Vec<Members> = by_name
+        .into_iter()
+        .filter_map(|(label, values)| {
+            Some(Members {
+                side: Side {
+                    label,
+                    median_ms: median(values.iter().map(|v| v.1))?,
+                    checks: values.len(),
+                },
+                values: tested(&values),
             })
         })
         .collect();
-    let values: Vec<Vec<f64>> = by_name.into_values().collect();
+    let values: Vec<Vec<f64>> = groups.iter().map(|g| g.values.clone()).collect();
     let count: usize = values.iter().map(Vec::len).sum();
     let (h, chance) = kruskal_wallis(&values)?;
     // For two groups this equals the size of Spearman's rho, so both kinds compare fairly.
     let strength = (h / (count - 1) as f64).sqrt().min(1.0);
-    sides.sort_by(|a, b| a.median_ms.total_cmp(&b.median_ms));
-    let better = sides.first()?.clone();
-    let worse = sides.last()?.clone();
+    let first = &groups.first()?.side;
+    // Without a clear pair both sides are the same, and the caller drops the factor.
+    let (worse, better) = clear_pair(&groups).unwrap_or((first, first));
+    let (worse, better) = (worse.clone(), better.clone());
     let side = |m: &&Measurement| {
         Metric::Jitter.of(m)?;
         let name = factor.group(m)?;

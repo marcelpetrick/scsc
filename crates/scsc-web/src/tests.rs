@@ -411,13 +411,14 @@ fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
         },
         base: Reference { mbps: base, kind },
         trend: Trend::of(median, base, true, &Settings::default()),
+        same_servers: None,
     })
 }
 
 #[test]
 fn the_headline_answers_in_plain_words() {
     let say = |down: Option<LastDay>, up: Option<LastDay>, now| {
-        let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), now);
+        let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), now, false);
         (mood, format!("{line}|{basis}"))
     };
     let usual = ReferenceKind::Median;
@@ -567,6 +568,7 @@ fn hourly(from: i64, n: i64, down: f64, jitter: f64) -> Vec<Measurement> {
         .map(|i| {
             let mut m = check(i, from + i * HOUR, Some(down));
             m.ping_jitter_ms = Some(jitter);
+            m.isp = Some("Net".into());
             m
         })
         .collect()
@@ -592,7 +594,7 @@ fn tiles_of(now: &[Measurement], earlier: Option<&[Measurement]>) -> Vec<Tile> {
 #[test]
 fn tiles_show_the_change_and_whether_it_is_good() {
     let now = hourly(MONDAY, 6, 60.0, 2.0);
-    let before = hourly(MONDAY - 48 * HOUR, 48, 100.0, 4.0);
+    let before = hourly(MONDAY - 72 * HOUR, 72, 100.0, 4.0);
     let t = tiles_of(&now, Some(&before));
     let ids: Vec<&str> = t.iter().map(|t| t.id).collect();
     assert_eq!(
@@ -611,7 +613,7 @@ fn tiles_show_the_change_and_whether_it_is_good() {
     let alone = tiles_of(&now, Some(&[]));
     assert!(alone[0].note.contains("too little earlier data"));
     assert_eq!(alone[4].value, "");
-    assert!(alone[4].note.contains("no earlier data to compare"));
+    assert!(alone[4].note.contains("too little earlier data to compare"));
     let all = tiles_of(&before, None);
     assert_eq!(all[0].note, "median of the whole time");
     assert_eq!(
@@ -621,14 +623,14 @@ fn tiles_show_the_change_and_whether_it_is_good() {
     // The same speeds at two places, only the mixture changed.
     let mixed = |home: i64, office: i64| -> Vec<Measurement> {
         let mut all = hourly(MONDAY, home, 100.0, 2.0);
-        let mut there = hourly(MONDAY + 48 * HOUR, office, 500.0, 2.0);
+        let mut there = hourly(MONDAY + 96 * HOUR, office, 500.0, 2.0);
         for m in &mut there {
             m.isp = Some("Office Net".into());
         }
         all.append(&mut there);
         all
     };
-    let moved = tiles_of(&mixed(5, 20), Some(&mixed(50, 40)));
+    let moved = tiles_of(&mixed(5, 20), Some(&mixed(90, 80)));
     assert_eq!(
         (moved[0].value.as_str(), moved[0].tone),
         ("500", Tone::Neutral)
@@ -653,7 +655,7 @@ fn tiles_show_the_change_and_whether_it_is_good() {
     };
     let wide = tiles_of(
         &spread(MONDAY, 6, 8.0),
-        Some(&spread(MONDAY - 48 * HOUR, 48, 1.5)),
+        Some(&spread(MONDAY - 72 * HOUR, 72, 1.0)),
     );
     assert_eq!(wide[0].tone, Tone::Neutral);
     assert!(wide[0].note.contains("varies too much"), "{}", wide[0].note);
@@ -960,7 +962,9 @@ fn insights_name_hours_and_the_longest_period() {
         share: Share {
             judged: 50,
             slow: 5,
+            scattered: 4,
         },
+        unnamed: false,
         slowest_hours: Some(hours),
         longest_slow: Some(SlowPeriod {
             from_ms: MONDAY,
@@ -979,7 +983,7 @@ fn insights_name_hours_and_the_longest_period() {
     assert_eq!(
         lines[0],
         "Download: 5 of 50 checks were slow (10 %), at these hours usually 8 %. 12 more have too \
-         little to compare with on their connection. Slowest hours: 19 to 22 h, 42 % of the median \
+         little to compare with on their connection and server. Slowest hours: 19 to 22 h, 42 % of the median \
          of the same day. Longest slow period: 4 h from 1 Jan 2024, 00:00 (5 checks)."
     );
     assert_eq!(lines[1], "Upload: not enough data in the chosen time.");
@@ -990,13 +994,26 @@ fn insights_name_hours_and_the_longest_period() {
     let say = |s: &PhaseSummary| text::insights(s, s, &utc).remove(1);
     assert_eq!(
         say(&open),
-        "Upload: no earlier data to compare with on the same connection."
+        "Upload: too little earlier data to compare with, a test server needs 10 checks on the \
+         same connection."
     );
     open.usual.period = Period::WholeTime;
     assert_eq!(
         say(&open),
-        "Upload: not enough data on the same connection."
+        "Upload: not enough data, a test server needs 10 checks on the same connection."
     );
+    open.unnamed = true;
+    assert!(say(&open).contains("the provider is not known (its lookup is off or failed)"));
+    // The scatter hides so many checks that the few slow ones alone would mislead.
+    let hidden = PhaseSummary {
+        share: Share {
+            judged: 168,
+            slow: 5,
+            scattered: 60,
+        },
+        ..open
+    };
+    assert!(say(&hidden).contains("60 more were below the limit too, but this line usually"));
 }
 
 #[test]
@@ -1013,8 +1030,9 @@ fn every_trend_has_words() {
             },
             base: Reference { mbps: 100.0, kind },
             trend: Trend::of(median, 100.0, true, &set),
+            same_servers: None,
         };
-        let (mood, line, _) = text::headline(None, Some(&day), true);
+        let (mood, line, _) = text::headline(None, Some(&day), true, false);
         (mood, line)
     };
     let usual = ReferenceKind::Median;
@@ -1289,6 +1307,7 @@ fn both_directions_below_the_contract() {
         last(95.0, 100.0, contract).as_ref(),
         last(20.0, 40.0, contract).as_ref(),
         true,
+        false,
     );
     assert_eq!(basis, "Compared with the contract for Cable, Net A.");
     assert_eq!(mood, text::Mood::Bad);
@@ -1344,7 +1363,10 @@ fn the_reference_line_names_each_connection() {
             mbps,
             2.0,
         ));
-        for m in checks.iter_mut().filter(|m| m.isp.is_none()) {
+        for m in checks
+            .iter_mut()
+            .filter(|m| m.isp.as_deref() == Some("Net"))
+        {
             m.isp = Some(format!("Net {i}"));
             m.conn_type = ConnType::Ethernet;
         }
@@ -1414,24 +1436,155 @@ fn places_close_to_each_other_are_both_named() {
             .sentence
             .contains("do not show where")
     );
-    assert!(text::loss(both).starts_with("Loss starts about equally in the line"));
     let far = MainOrigin::Between(
         place(Origin::Beyond, 14.0),
         place(Origin::ProviderOrBeyond, 13.0),
     );
-    assert!(text::loss(far).contains("first router (14 %) and at the provider or further out"));
-    let home = MainOrigin::From(Origin::HomeNetwork);
-    assert_eq!(text::loss(home), "Most loss starts in the home network.");
-    for (main, words) in [
-        (MainOrigin::Mixed, "none stands out"),
-        (MainOrigin::MostlyCalm, "Hardly any"),
-        (MainOrigin::MostlyUnknown, "do not show where"),
-        (MainOrigin::NotEnoughData, "Not enough checks"),
-    ] {
-        assert!(text::loss(main).contains(words), "{words}");
-    }
+    let far = say(far).sentence;
+    assert!(far.contains("first router (14 %) and at the provider or further out"));
     let unknown = MainOrigin::Between(place(Origin::Calm, 1.0), place(Origin::Unknown, 1.0));
-    assert!(text::loss(unknown).contains("no clear place"));
+    assert!(say(unknown).sentence.contains("no clear place"));
+}
+
+#[test]
+fn lost_pings_have_a_place_only_when_they_are_many() {
+    for (place, words) in [
+        (LossPlace::NotEnoughData, "Not enough checks"),
+        (
+            LossPlace::HardlyAny(0.33),
+            "Hardly any pings get lost (0.33 %)",
+        ),
+        (LossPlace::Unclear, "do not show clearly"),
+        (
+            LossPlace::From(Origin::HomeNetwork),
+            "Most lost pings get lost in the home network.",
+        ),
+    ] {
+        assert!(text::loss(place).contains(words), "{words}");
+    }
+    let of = |server| {
+        let mut m = check(1, MONDAY, None);
+        (m.gateway_loss_pct, m.isp_hop_loss_pct) = (Some(0.0), Some(0.0));
+        m.packet_loss_pct = server;
+        text::loss_of_check(&Path::loss(&m))
+    };
+    assert_eq!(
+        [of(None), of(Some(0.0)), of(Some(2.9)), of(Some(40.0))],
+        [
+            "Not clear",
+            "Calm",
+            "Too few lost pings to say",
+            "Beyond the provider's router"
+        ]
+    );
+}
+
+#[test]
+fn a_heat_map_of_several_connections_says_so() {
+    assert!(text::heat_readout(None, 1).ends_with("without checks under load."));
+    let mixed = text::heat_readout(Some("Mon 8-9 h: median 30 Mbit/s, 4 checks".into()), 2);
+    assert_eq!(
+        mixed,
+        "Mon 8-9 h: median 30 Mbit/s, 4 checks 2 connections are mixed here: choose one in the \
+         filters to compare hours."
+    );
+}
+
+#[test]
+fn other_servers_and_a_missing_provider_are_explained() {
+    let mut day = last(43.0, 40.0, ReferenceKind::Median).unwrap();
+    day.trend = Trend::Slower;
+    day.same_servers = Some(0.6);
+    let (_, line, basis) = text::headline(Some(&day), None, true, false);
+    assert!(
+        line.starts_with(
+            "Download is slower than usual: 43 Mbit/s, 60 % of the usual speed of the same test \
+             servers in the last 24 h."
+        ),
+        "{line}"
+    );
+    assert!(
+        basis.contains("Other test servers than before were used"),
+        "{basis}"
+    );
+    let (_, line, basis) = text::headline(None, None, true, true);
+    assert!(line.starts_with("Not enough data"));
+    assert!(basis.contains("lookup is off or failed"), "{basis}");
+
+    let nameless = |from: i64, n: i64, down: f64| {
+        let mut checks = hourly(from, n, down, 2.0);
+        for m in &mut checks {
+            (m.conn_type, m.isp) = (ConnType::Ethernet, None);
+        }
+        checks
+    };
+    let before = nameless(MONDAY - 96 * HOUR, 96, 100.0);
+    let t = tiles_of(&nameless(MONDAY, 24, 50.0), Some(&before));
+    assert_eq!((t[0].value.as_str(), t[0].tone), ("50", Tone::Neutral));
+    assert!(
+        t[0].note.contains("the provider is not known"),
+        "{}",
+        t[0].note
+    );
+    assert!(
+        t[4].note.contains("the provider is not known"),
+        "{}",
+        t[4].note
+    );
+}
+
+/// The first ten checks of a real line: they scatter, one upload was bad because of a weak
+/// signal, and one ping got lost.
+#[test]
+fn the_first_ten_checks_give_a_calm_page() {
+    let down = [84.0, 41.0, 97.0, 62.0, 110.0, 55.0, 73.0, 90.0, 48.0, 101.0];
+    let up = [77.0, 82.0, 65.0, 79.0, 7.4, 80.0, 71.0, 78.0, 81.0, 74.0];
+    let mut checks = hourly(MONDAY + 9 * HOUR, 10, 0.0, 2.0);
+    for (i, m) in checks.iter_mut().enumerate() {
+        (m.download_mbps, m.upload_mbps) = (Some(down[i]), Some(up[i]));
+        m.ssid = Some("Home".into());
+        m.wifi_signal_dbm = Some(if i == 4 { -72.0 } else { -62.0 });
+        let names = ["cloudflare", "wtnet", "vultr", "scaleway"];
+        m.download_server = Some(names[i % 4].into());
+        m.upload_server = Some(names[i % 3].into());
+        m.ping_target = m.download_server.clone();
+        (m.gateway_loss_pct, m.isp_hop_loss_pct) = (Some(0.0), Some(0.0));
+        m.packet_loss_pct = Some(if i == 6 { 100.0 / 30.0 } else { 0.0 });
+    }
+    let all: Vec<&Measurement> = checks.iter().collect();
+    let set = Settings::default();
+    let end = MONDAY + 20 * HOUR;
+    let day = |phase| last_day(&all, phase, &set, end);
+    let (mood, line, basis) = text::headline(
+        day(Phase::Download).as_ref(),
+        day(Phase::Upload).as_ref(),
+        true,
+        last_day_unnamed(&all, end),
+    );
+    assert_eq!(mood, text::Mood::Unknown);
+    assert_eq!(line, "Not enough data to compare in the last 24 h.");
+    for missing in [
+        "10 checks with the same test server",
+        "3 days",
+        "contracted speed",
+    ] {
+        assert!(basis.contains(missing), "{missing}: {basis}");
+    }
+    for earlier in [None, Some(&[][..])] {
+        let calm = |t: &Tile| t.tone == Tone::Neutral;
+        assert!(tiles_of(&checks, earlier).iter().all(calm));
+        let none: Option<&[&Measurement]> = earlier.map(|_| &[][..]);
+        let of = |phase| summarize(&all, none, phase, &set);
+        for line in text::insights(&of(Phase::Download), &of(Phase::Upload), &utc) {
+            assert!(line.contains("a test server needs 10 checks"), "{line}");
+            assert!(!line.contains("low"), "nothing is called slow: {line}");
+        }
+    }
+    assert!(text::loss(loss_place(&all)).contains("Hardly any pings get lost (0.33 %)"));
+    let servers = by_server(&all, Phase::Upload).verdict;
+    assert_eq!(servers, ServerVerdict::NotEnoughData);
+    assert_eq!(jitter_origins(&all, &set).main(), MainOrigin::MostlyCalm);
+    assert!(jitter_factors(&all).found.is_empty());
 }
 
 #[test]
@@ -1501,7 +1654,7 @@ fn an_unclear_day_is_called_unclear() {
     let day = |kind| {
         let mut day = last(45.0, 60.0, kind).unwrap();
         day.trend = Trend::of(45.0, 60.0, false, &Settings::default());
-        text::headline(Some(&day), last(80.0, 81.0, kind).as_ref(), true)
+        text::headline(Some(&day), last(80.0, 81.0, kind).as_ref(), true, false)
     };
     let (mood, line, _) = day(ReferenceKind::Median);
     assert_eq!(mood, text::Mood::Unknown);

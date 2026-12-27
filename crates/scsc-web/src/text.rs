@@ -62,6 +62,11 @@ fn state(day: &LastDay) -> &'static str {
 
 fn speeds(day: &LastDay) -> String {
     let (now, base) = (number(day.recent.median), number(day.base.mbps));
+    // With other servers than before the two medians would contradict the verdict.
+    if let Some(share) = day.same_servers.filter(|_| day.trend != Trend::Same) {
+        let share = share * 100.0;
+        return format!("{now} Mbit/s, {share:.0} % of the usual speed of the same test servers");
+    }
     match (day.trend, day.base.kind) {
         (Trend::Same, _) => format!("{now} Mbit/s"),
         (Trend::Faster, _) => format!("{now} instead of {base} Mbit/s"),
@@ -105,15 +110,26 @@ fn compared(days: &[(Phase, &LastDay)]) -> String {
         })
         .collect();
     parts.dedup();
+    if days.iter().any(|(_, d)| d.same_servers.is_some()) {
+        parts.push(
+            "Other test servers than before were used, so each check is compared with the same \
+             server."
+                .into(),
+        );
+    }
     parts.join(" ")
 }
 
+const UNNAMED: &str = "the provider is not known (its lookup is off or failed), so earlier checks \
+                       may be from another line";
+
 /// Was the last day slower? The worse direction comes first. `until_now`: the chosen time
-/// ends now, otherwise the text says which day it means.
+/// ends now, otherwise the text says which day it means. `unnamed`: the provider is missing.
 pub fn headline(
     down: Option<&LastDay>,
     up: Option<&LastDay>,
     until_now: bool,
+    unnamed: bool,
 ) -> (Mood, String, String) {
     let when = if until_now {
         "in the last 24 h"
@@ -134,11 +150,16 @@ pub fn headline(
     known.sort_by_key(|(_, d)| rank(d));
     let Some((first_phase, first)) = known.first() else {
         let text = format!("Not enough data to compare {when}.");
-        let basis = format!(
-            "This needs at least {MIN_CHECKS} checks in 24 h and {MIN_EARLIER} at similar hours \
-             of the 30 days before on the same connection (type, network and provider), or a \
-             contracted speed in the settings."
-        );
+        let basis = if unnamed {
+            format!("Nothing to compare with: {UNNAMED}. A contracted speed in the settings helps.")
+        } else {
+            format!(
+                "This needs at least {MIN_CHECKS} checks in 24 h. From the 30 days before it needs \
+                 {MIN_SERVER_CHECKS} checks with the same test server and {MIN_EARLIER_DAYS} days \
+                 with similar hours, on the same connection (type, network and provider). Or enter \
+                 a contracted speed in the settings."
+            )
+        };
         return (Mood::Unknown, text, basis);
     };
     let usual = |d: &&LastDay| d.trend == Trend::Same && d.base.kind == ReferenceKind::Median;
@@ -224,11 +245,17 @@ fn each(title: &str, list: &[Usual], second: Option<&[Usual]>) -> Option<String>
 }
 
 /// Why there is no share of slow checks.
-pub fn no_share(s: &PhaseSummary) -> &'static str {
+pub fn no_share(s: &PhaseSummary) -> String {
     match s.usual.period {
-        _ if s.measured < MIN_CHECKS => "not enough data in the chosen time",
-        Period::Before => "no earlier data to compare with on the same connection",
-        Period::WholeTime => "not enough data on the same connection",
+        _ if s.measured < MIN_CHECKS => "not enough data in the chosen time".into(),
+        _ if s.unnamed => UNNAMED.into(),
+        Period::Before => format!(
+            "too little earlier data to compare with, a test server needs {MIN_SERVER_CHECKS} \
+             checks on the same connection"
+        ),
+        Period::WholeTime => format!(
+            "not enough data, a test server needs {MIN_SERVER_CHECKS} checks on the same connection"
+        ),
     }
 }
 
@@ -249,7 +276,14 @@ pub fn insights(down: &PhaseSummary, up: &PhaseSummary, off: Offset) -> Vec<Stri
         let open = s.measured - s.share.judged;
         if open > 0 && s.share.percent().is_some() {
             line.push_str(&format!(
-                " {open} more have too little to compare with on their connection."
+                " {open} more have too little to compare with on their connection and server."
+            ));
+        }
+        if s.share.hides_slow() {
+            line.push_str(&format!(
+                " {} more were below the limit too, but this line usually scatters that much, so \
+                 they are not counted.",
+                s.share.scattered
             ));
         }
         if let Some(h) = s.slowest_hours {
@@ -359,17 +393,37 @@ fn about_equally(a: Place, b: Place) -> String {
     )
 }
 
-pub fn loss(origin: MainOrigin) -> String {
-    match origin {
-        MainOrigin::NotEnoughData => "Not enough checks with loss to name a place.".into(),
-        MainOrigin::MostlyCalm => "Hardly any check lost pings.".into(),
-        MainOrigin::Mixed => "Loss starts in different places, none stands out.".into(),
-        MainOrigin::MostlyUnknown => {
-            "Pings get lost, but most checks do not show where it starts.".into()
+pub fn loss(place_of: LossPlace) -> String {
+    match place_of {
+        LossPlace::NotEnoughData => "Not enough checks with loss to name a place.".into(),
+        LossPlace::HardlyAny(pct) => format!("Hardly any pings get lost ({} %).", number(pct)),
+        LossPlace::Unclear => {
+            "Pings get lost, but the checks do not show clearly where most of them do.".into()
         }
-        MainOrigin::Between(a, b) => format!("Loss starts {}.", about_equally(a, b)),
-        MainOrigin::From(o) => format!("Most loss starts in {}.", place(o)),
+        LossPlace::From(o) => format!("Most lost pings get lost in {}.", place(o)),
     }
+}
+
+/// Where a single check lost its pings.
+pub fn loss_of_check(loss: &Path) -> &'static str {
+    match loss.server {
+        Some(pct) if pct > 0.0 && pct <= HIGH_LOSS_PCT => "Too few lost pings to say",
+        _ => origin(loss.origin(HIGH_LOSS_PCT)),
+    }
+}
+
+/// Below the heat map: the field that was pointed at, and a warning when its hours belong to
+/// different lines.
+pub fn heat_readout(cell: Option<String>, connections: usize) -> String {
+    let mut text = cell.unwrap_or_else(|| {
+        "Point at a field, or use the arrow keys. Local time, without checks under load.".into()
+    });
+    if connections > 1 {
+        text.push_str(&format!(
+            " {connections} connections are mixed here: choose one in the filters to compare hours."
+        ));
+    }
+    text
 }
 
 /// What the hint needs to know about the checks with its origin.

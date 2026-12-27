@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Texts for tooltips and for the details of one check.
 
-use scsc_core::analysis::{
-    Band, HIGH_LOSS_PCT, Metric, Origin, Path, Settings, Spread, outage_length_ms,
-};
+use scsc_core::analysis::{Band, Metric, Path, Settings, Spread, outage_length_ms};
 use scsc_core::{Measurement, Outage, PulseBucket, PulseStats};
 
 use crate::format::{duration, number, value};
@@ -202,7 +200,7 @@ fn amount(bytes: Option<i64>, ms: Option<i64>) -> String {
 }
 
 pub fn groups(m: &Measurement, set: &Settings, off: Offset) -> Vec<Group> {
-    let place = |o: Origin| text::origin(o).to_string();
+    let jitter = Path::jitter(m).origin(set.jitter_limit());
     vec![
         Group {
             title: "Result",
@@ -228,8 +226,8 @@ pub fn groups(m: &Measurement, set: &Settings, off: Offset) -> Vec<Group> {
         Group {
             title: "Where it starts",
             rows: vec![
-                ("Jitter", place(Path::jitter(m).origin(set.jitter_limit()))),
-                ("Loss", place(Path::loss(m).origin(HIGH_LOSS_PCT))),
+                ("Jitter", text::origin(jitter).to_string()),
+                ("Loss", text::loss_of_check(&Path::loss(m)).to_string()),
                 ("Lost TCP segments", value(m.tcp_retrans_pct, "%")),
                 ("Interface errors", known(m.interface_errors)),
                 ("Name lookup", value(m.dns_ms, "ms")),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Does the test server matter?
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::connection::by_connection;
 use super::{Metric, Spread, kruskal_wallis, median};
@@ -20,8 +20,8 @@ pub struct ServerStat {
     pub spread: Spread,
     /// Median idle ping; only for downloads, because the ping goes to that server.
     pub ping_ms: Option<f64>,
-    /// Against the usual speed of the servers on the same connections. `None` when there is
-    /// no connection with enough checks of this and of another server.
+    /// Against the usual speed of the servers on the same connections, while this one was in
+    /// use. `None` when there is no connection with enough checks of this and another server.
     pub diff_pct: Option<f64>,
 }
 
@@ -53,32 +53,87 @@ struct Group {
     pings: Vec<f64>,
 }
 
-type Speeds<'a> = BTreeMap<&'a str, Vec<f64>>;
-
-/// Speeds as shares of what the servers usually reach on the same connection. Only
-/// connections with at least two servers to compare count: a server that was only used at
+/// Time and speed of the checks of one server on one connection.
+type Uses = Vec<(i64, f64)>;
+/// Only connections are compared that used at least two servers: a server that was only used at
 /// home and one that was only used at work differ by the line.
-fn relative<'a>(checks: &[&'a Measurement], phase: Phase) -> Speeds<'a> {
-    let mut shares = Speeds::new();
+type Lines<'a> = Vec<BTreeMap<&'a str, Uses>>;
+
+fn lines<'a>(checks: &[&'a Measurement], phase: Phase) -> Lines<'a> {
+    let mut lines = Lines::new();
     for connection in by_connection(checks, Metric::speed(phase)) {
-        let mut servers = Speeds::new();
+        let mut servers: BTreeMap<&str, Uses> = BTreeMap::new();
         for (m, mbps) in connection {
             if let Some(server) = server(m, phase) {
-                servers.entry(server).or_default().push(mbps);
+                let own = servers.entry(server).or_default();
+                own.push((m.started_at_ms, mbps));
             }
         }
-        servers.retain(|_, speeds| speeds.len() >= MIN_SERVER_CHECKS);
-        // Each server has the same weight, however often it was used.
-        let usual = median(servers.values().filter_map(|s| median(s.iter().copied())));
-        let Some(usual) = usual.filter(|v| *v > 0.0 && servers.len() >= 2) else {
+        servers.retain(|_, uses| uses.len() >= MIN_SERVER_CHECKS);
+        lines.push(servers);
+    }
+    lines
+}
+
+/// First and last check.
+fn in_use(uses: &Uses) -> (i64, i64) {
+    let times = || uses.iter().map(|u| u.0);
+    (times().min().unwrap_or(0), times().max().unwrap_or(0))
+}
+
+/// The speeds within a time; `None` when they are too few.
+fn during(uses: &Uses, (from, to): (i64, i64)) -> Option<Vec<f64>> {
+    let inside = uses.iter().filter(|u| (from..=to).contains(&u.0));
+    let speeds: Vec<f64> = inside.map(|u| u.1).collect();
+    (speeds.len() >= MIN_SERVER_CHECKS).then_some(speeds)
+}
+
+/// Median share of what all servers usually reached while this one was in use.
+fn share(lines: &Lines, name: &str) -> Option<f64> {
+    let mut shares = Vec::new();
+    for servers in lines {
+        let Some(own) = servers.get(name) else {
             continue;
         };
-        for (server, speeds) in servers {
-            let own = shares.entry(server).or_default();
-            own.extend(speeds.iter().map(|v| v / usual));
+        let time = in_use(own);
+        let medians: Vec<f64> = servers
+            .values()
+            .filter_map(|uses| median(during(uses, time)?))
+            .collect();
+        // Each server has the same weight, however often it was used.
+        let usual = median(medians.iter().copied()).filter(|v| *v > 0.0 && medians.len() >= 2);
+        if let Some(usual) = usual {
+            shares.extend(own.iter().map(|(_, v)| v / usual));
         }
     }
-    shares
+    median(shares)
+}
+
+/// The speeds of two servers as shares of what both reached together, from the time when both
+/// were in use: the line may have been another one before or after it.
+fn pair(lines: &Lines, a: &str, b: &str) -> Option<[Vec<f64>; 2]> {
+    let mut shares = [Vec::new(), Vec::new()];
+    for servers in lines {
+        let (Some(a), Some(b)) = (servers.get(a), servers.get(b)) else {
+            continue;
+        };
+        let ((from_a, to_a), (from_b, to_b)) = (in_use(a), in_use(b));
+        let both = (from_a.max(from_b), to_a.min(to_b));
+        let (Some(a), Some(b)) = (during(a, both), during(b, both)) else {
+            continue;
+        };
+        let usual = median(
+            [&a, &b]
+                .into_iter()
+                .filter_map(|v| median(v.iter().copied())),
+        );
+        if let Some(usual) = usual.filter(|v| *v > 0.0) {
+            for (all, own) in shares.iter_mut().zip([a, b]) {
+                all.extend(own.iter().map(|v| v / usual));
+            }
+        }
+    }
+    (!shares[0].is_empty()).then_some(shares)
 }
 
 fn server(m: &Measurement, phase: Phase) -> Option<&str> {
@@ -101,7 +156,7 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
             group.pings.extend(Metric::Ping.of(m));
         }
     }
-    let shares = relative(checks, phase);
+    let lines = lines(checks, phase);
     let single = by_connection(checks, metric).len() == 1;
     let speeds = groups.values().flat_map(|g| g.speeds.iter().copied());
     let overall_mbps = median(speeds).filter(|_| single);
@@ -109,12 +164,11 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
         .into_iter()
         .filter_map(|(name, group)| {
             let spread = Spread::of(group.speeds)?;
-            let share = shares.get(name).and_then(|s| median(s.iter().copied()));
             Some(ServerStat {
                 name: name.to_string(),
                 spread,
                 ping_ms: median(group.pings),
-                diff_pct: share.map(|s| (s - 1.0) * 100.0),
+                diff_pct: share(&lines, name).map(|s| (s - 1.0) * 100.0),
             })
         })
         .collect();
@@ -127,44 +181,41 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
     ServerReport {
         rows,
         overall_mbps,
-        verdict: compare(&shares),
+        verdict: compare(&lines),
     }
 }
 
-/// First asks whether the servers differ at all, then looks for the pair with the largest
-/// gap that is clear by itself. The limit for a pair is divided by the number of pairs,
-/// because among many pairs some differ by chance.
-fn compare(shares: &Speeds) -> ServerVerdict {
-    let mut known: Vec<(&str, f64, &Vec<f64>)> = shares
-        .iter()
-        .filter_map(|(name, s)| Some((*name, median(s.iter().copied())?, s)))
-        .collect();
-    if known.len() < 2 {
+/// Looks for the two servers with the largest gap that is clear by itself. The limit for a pair
+/// is divided by the number of pairs, because among many pairs some differ by chance.
+fn compare(lines: &Lines) -> ServerVerdict {
+    let names: BTreeSet<&str> = lines.iter().flat_map(|l| l.keys().copied()).collect();
+    let names: Vec<&str> = names.into_iter().collect();
+    let mut pairs = Vec::new();
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            pairs.extend(pair(lines, a, b).map(|shares| ([*a, *b], shares)));
+        }
+    }
+    if pairs.is_empty() {
         return ServerVerdict::NotEnoughData;
     }
-    let all: Vec<Vec<f64>> = known.iter().map(|k| k.2.clone()).collect();
-    if kruskal_wallis(&all).is_none_or(|(_, p)| p >= CHANCE) {
-        return ServerVerdict::No;
-    }
-    known.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let pairs = known.len() * (known.len() - 1) / 2;
     let mut verdict = ServerVerdict::No;
     let mut largest = SIZEABLE;
-    for (i, best) in known.iter().enumerate() {
-        for worst in &known[i + 1..] {
-            let gap = 1.0 - worst.1 / best.1;
-            let clear = || {
-                kruskal_wallis(&[best.2.clone(), worst.2.clone()])
-                    .is_some_and(|(_, p)| p * (pairs as f64) < CHANCE)
+    for ([a, b], shares) in &pairs {
+        let [of_a, of_b] = shares
+            .each_ref()
+            .map(|s| median(s.iter().copied()).unwrap_or_default());
+        let (best, worst) = if of_a >= of_b { (a, b) } else { (b, a) };
+        let gap = 1.0 - of_a.min(of_b) / of_a.max(of_b);
+        let clear =
+            || kruskal_wallis(shares).is_some_and(|(_, p)| p * (pairs.len() as f64) < CHANCE);
+        if gap > largest && clear() {
+            largest = gap;
+            verdict = ServerVerdict::Yes {
+                best: best.to_string(),
+                worst: worst.to_string(),
+                gap_pct: gap * 100.0,
             };
-            if gap > largest && clear() {
-                largest = gap;
-                verdict = ServerVerdict::Yes {
-                    best: best.0.to_string(),
-                    worst: worst.0.to_string(),
-                    gap_pct: gap * 100.0,
-                };
-            }
         }
     }
     verdict

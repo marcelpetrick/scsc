@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Where on the way does the jitter start?
 
-use super::{MIN_CHECKS, Settings, median};
+use super::{MIN_CHECKS, Settings, chi_square_tail, mean, median};
 use crate::{Measurement, Outage, Phase, PulseJitter};
 
-/// Loss above this counts as high, in percent.
-pub const HIGH_LOSS_PCT: f64 = 2.0;
+/// Loss of a single check above this counts as high, in percent. A check sends 30 to 40 pings,
+/// so this takes at least four lost ones: one or two say nothing about the place.
+pub const HIGH_LOSS_PCT: f64 = 10.0;
 /// A farther point must be this many times worse than the nearer one to be a new cause.
 const CLEARLY: f64 = 1.5;
 /// A nearer point this many times worse than the server only answers pings late: the traffic
@@ -113,14 +114,37 @@ pub struct OriginShares {
 }
 
 impl OriginShares {
-    fn collect(origins: impl Iterator<Item = Origin>) -> Self {
+    /// Checks without a value for the whole way say nothing and are left out.
+    ///
+    /// One slow ping makes the jitter of a whole check high. If that hits single pings by
+    /// chance, a nearer point is as often high alone as the server is, and then the checks do
+    /// not show the place.
+    fn collect(paths: impl Iterator<Item = Path>, limit: f64) -> Self {
         let mut shares = Self::default();
-        for origin in origins {
-            for (count, o) in shares.counts.iter_mut().zip(Origin::ALL) {
-                *count += usize::from(o == origin);
+        let (mut only_gateway, mut only_isp) = (0, 0);
+        for path in paths {
+            let origin = path.origin(limit);
+            *shares.slot(origin) += 1;
+            let alone = |near: Option<f64>| origin == Origin::Calm && near > Some(limit);
+            only_gateway += usize::from(alone(path.gateway));
+            only_isp += usize::from(alone(path.isp_hop));
+        }
+        for (origin, alone) in [
+            (Origin::ProviderLine, only_gateway),
+            (Origin::ProviderOrBeyond, only_gateway),
+            (Origin::Beyond, only_isp),
+        ] {
+            if alone > 0 && !clear_lead(shares.count(origin), alone) {
+                let count = std::mem::take(shares.slot(origin));
+                *shares.slot(Origin::Unknown) += count;
             }
         }
         shares
+    }
+
+    fn slot(&mut self, origin: Origin) -> &mut usize {
+        let at = Origin::ALL.iter().position(|o| *o == origin);
+        &mut self.counts[at.unwrap_or_default()]
     }
 
     pub fn count(&self, origin: Origin) -> usize {
@@ -180,18 +204,85 @@ fn clear_lead(first: usize, second: usize) -> bool {
     lead * lead > 4 * (first + second)
 }
 
-/// Checks without a value for the whole way say nothing and are left out.
 pub fn jitter_origins(checks: &[&Measurement], set: &Settings) -> OriginShares {
     let limit = set.jitter_limit();
     let paths = checks.iter().map(|m| Path::jitter(m));
     let measured = paths.filter(|p| p.server.is_some());
-    OriginShares::collect(measured.map(|p| p.origin(limit)))
+    OriginShares::collect(measured, limit)
 }
 
-pub fn loss_origins(checks: &[&Measurement]) -> OriginShares {
-    let paths = checks.iter().map(|m| Path::loss(m));
-    let measured = paths.filter(|p| p.server.is_some());
-    OriginShares::collect(measured.map(|p| p.origin(HIGH_LOSS_PCT)))
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LossPlace {
+    NotEnoughData,
+    /// Percent of all pings.
+    HardlyAny(f64),
+    /// Clearly more than half of the lost pings.
+    From(Origin),
+    Unclear,
+}
+
+/// Where most pings get lost, from the pings of all checks together. The checks do not store
+/// how many pings they sent, but it is always 30 to 40, so each check has the same weight.
+pub fn loss_place(checks: &[&Measurement]) -> LossPlace {
+    /// Less does not disturb anybody, in percent.
+    const HARDLY: f64 = 1.0;
+    let paths: Vec<(Path, f64)> = checks
+        .iter()
+        .map(|m| Path::loss(m))
+        .filter_map(|p| Some((p, p.server?)))
+        .collect();
+    let all = mean(paths.iter().map(|(_, server)| *server));
+    let Some(all) = all.filter(|_| paths.len() >= MIN_CHECKS) else {
+        return LossPlace::NotEnoughData;
+    };
+    if all < HARDLY {
+        return LossPlace::HardlyAny(all);
+    }
+    // One outage loses many pings, but it is one case.
+    if paths.iter().filter(|(_, server)| *server > 0.0).count() < MIN_CHECKS {
+        return LossPlace::NotEnoughData;
+    }
+    // A nearer router that loses more pings than the server only answers seldom.
+    let usable = |near: fn(&Path) -> Option<f64>| {
+        !clearly_positive(
+            paths
+                .iter()
+                .filter_map(|(p, server)| Some(near(p)? - server * ANSWERS_LATE)),
+        )
+    };
+    let (gateway_answers, isp_answers) = (usable(|p| p.gateway), usable(|p| p.isp_hop));
+    // More than half: twice the pings lost there are more than all lost ones. A check that
+    // does not know the place counts as lost elsewhere.
+    let most = |there: &dyn Fn(&Path, f64) -> Option<f64>| {
+        clearly_positive(
+            paths
+                .iter()
+                .map(|(p, server)| 2.0 * there(p, *server).unwrap_or(0.0) - server),
+        )
+    };
+    let place = if gateway_answers && most(&|p, _| p.gateway) {
+        Origin::HomeNetwork
+    } else if gateway_answers && isp_answers && most(&|p, _| Some(p.isp_hop? - p.gateway?)) {
+        Origin::ProviderLine
+    } else if isp_answers && most(&|p, server| Some(server - p.isp_hop?)) {
+        Origin::Beyond
+    } else if gateway_answers
+        && (!isp_answers || paths.iter().all(|(p, _)| p.isp_hop.is_none()))
+        && most(&|p, server| Some(server - p.gateway?))
+    {
+        Origin::ProviderOrBeyond
+    } else {
+        return LossPlace::Unclear;
+    };
+    LossPlace::From(place)
+}
+
+/// Whether the values are above zero by more than chance. Each check is one value, so that a
+/// single check with many lost pings proves nothing.
+fn clearly_positive(values: impl Iterator<Item = f64>) -> bool {
+    const CHANCE: f64 = 0.01;
+    let (sum, squares) = values.fold((0.0, 0.0), |(sum, squares), v| (sum + v, squares + v * v));
+    sum > 0.0 && chi_square_tail(sum * sum / squares, 1) < CHANCE
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,7 +370,7 @@ pub fn pulse_origins(hours: &[PulseJitter], set: &Settings) -> OriginShares {
         isp_hop: *isp_hop,
         server: *server,
     };
-    OriginShares::collect(hours.iter().map(|h| path(h).origin(set.jitter_limit())))
+    OriginShares::collect(hours.iter().map(path), set.jitter_limit())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

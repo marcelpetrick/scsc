@@ -262,7 +262,8 @@ fn headline(app: &App) {
     let day = |phase| last_day(&checks, phase, set, end);
     let until_now = now - end < time::HOUR;
     let (down, up) = (day(Phase::Download), day(Phase::Upload));
-    let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), until_now);
+    let unnamed = last_day_unnamed(&checks, end);
+    let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), until_now, unnamed);
     set_text("headline", &line);
     set_text("basis", &basis);
     let (class, icon) = match mood {
@@ -428,13 +429,11 @@ pub fn heat_map(app: &App) {
             add(table, &row);
         }
     });
-    let text = match app.heat_cell {
-        Some((day, hour)) => cell_text(day, hour, grid[day % 7][hour % 24].as_ref()),
-        None => {
-            "Point at a field, or use the arrow keys. Local time, without checks under load.".into()
-        }
-    };
-    set_text("heat-readout", &text);
+    let cell = app
+        .heat_cell
+        .map(|(day, hour)| cell_text(day, hour, grid[day % 7][hour % 24].as_ref()));
+    let mixed = connections(&app.checks()).len();
+    set_text("heat-readout", &text::heat_readout(cell, mixed));
 }
 
 /// This panel leaves out its own server filter: with only one server left there would be
@@ -602,7 +601,7 @@ fn jitter(app: &App) {
             add(list, &make("li", "", &text::bufferbloat(phase, b)));
         }
     });
-    set_text("loss-origin", &text::loss(loss_origins(&checks).main()));
+    set_text("loss-origin", &text::loss(loss_place(&checks)));
 }
 
 /// Apart from the pulses, because it takes the longest and does not depend on them.

@@ -71,11 +71,6 @@ impl Spread {
     }
 }
 
-/// Change in percent. `None` when there is nothing to compare with.
-pub fn change_pct(now: f64, before: f64) -> Option<f64> {
-    (before > 0.0).then_some((now / before - 1.0) * 100.0)
-}
-
 /// Ranks from 1 on; equal values share the mean of their ranks. Also gives the sum of
 /// t^3 - t over all groups of t equal values, which the tests need as a correction.
 pub(super) fn ranks(values: &[f64]) -> (Vec<f64>, f64) {
@@ -143,6 +138,79 @@ pub fn chi_square_tail(x: f64, df: usize) -> f64 {
         term *= half / a;
     }
     tail.clamp(0.0, 1.0)
+}
+
+/// Chance that Student's t with `df` degrees of freedom is farther from zero than `t`.
+pub(super) fn student_tail(t: f64, df: usize) -> f64 {
+    let angle = (t.abs() / (df as f64).sqrt()).atan();
+    let (sin, cos) = angle.sin_cos();
+    let odd = df % 2 == 1;
+    let (mut term, mut k) = if odd { (cos, 2.0) } else { (1.0, 1.0) };
+    let mut sum = 0.0;
+    for _ in 0..df / 2 {
+        sum += term;
+        term *= cos * cos * k / (k + 1.0);
+        k += 2.0;
+    }
+    let inside = if odd {
+        std::f64::consts::FRAC_2_PI * (angle + sin * sum)
+    } else {
+        sin * sum
+    };
+    (1.0 - inside).clamp(0.0, 1.0)
+}
+
+/// Chance that two groups of days that are alike have means this far apart: Student's test.
+/// A single day in one group is enough, because the other one tells how much days differ.
+/// When a day resembles the day before, a week holds less news than seven separate days, but
+/// never less than one. `None` when there are too few days for that.
+pub(super) fn days_differ(a: &[f64], b: &[f64]) -> Option<f64> {
+    let (mean_a, mean_b) = (mean(a.iter().copied())?, mean(b.iter().copied())?);
+    let df = (a.len() + b.len()).checked_sub(2).filter(|df| *df > 0)?;
+    let squares = |v: &[f64], mean: f64| v.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+    let variance = (squares(a, mean_a) + squares(b, mean_b)) / df as f64;
+    let memory = memory(a, mean_a, b, mean_b).clamp(0.0, 0.9);
+    let less = (1.0 + memory) / (1.0 - memory);
+    let error = variance
+        * [a, b]
+            .map(|v| (less / v.len() as f64).min(1.0))
+            .iter()
+            .sum::<f64>();
+    Some(tail(mean_a - mean_b, error, df))
+}
+
+/// How much of its deviation a day takes over from the day before, 0 to 1. A short list makes
+/// this look smaller than it is, by about one part in its length.
+fn memory(a: &[f64], mean_a: f64, b: &[f64], mean_b: f64) -> f64 {
+    let (mut shared, mut all) = (0.0, 0.0);
+    for (days, mean) in [(a, mean_a), (b, mean_b)] {
+        shared += days
+            .windows(2)
+            .map(|d| (d[0] - mean) * (d[1] - mean))
+            .sum::<f64>();
+        all += days.iter().map(|d| (d - mean).powi(2)).sum::<f64>();
+    }
+    if all > 0.0 {
+        shared / all + 1.0 / (a.len() + b.len()) as f64
+    } else {
+        0.0
+    }
+}
+
+/// The same for the mean of differences within each day, against zero.
+pub(super) fn days_shift(gaps: &[f64]) -> Option<f64> {
+    let middle = mean(gaps.iter().copied())?;
+    let df = gaps.len().checked_sub(1).filter(|df| *df > 0)?;
+    let squares: f64 = gaps.iter().map(|x| (x - middle).powi(2)).sum();
+    Some(tail(middle, squares / (df * gaps.len()) as f64, df))
+}
+
+fn tail(gap: f64, error: f64, df: usize) -> f64 {
+    if gap == 0.0 {
+        1.0
+    } else {
+        student_tail(gap / error.sqrt(), df)
+    }
 }
 
 /// Complementary error function for x >= 0, Chebyshev fit from Numerical Recipes (`erfcc`),

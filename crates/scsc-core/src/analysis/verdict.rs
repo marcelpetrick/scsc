@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Was the speed slower or not?
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::buckets::{hour_of_day, local_day};
-use super::connection::by_connection;
+use super::connection::{Group, Verdict, by_connection, first_unnamed, has_name, unnamed};
 use super::hours::{AtHour, usual_mean};
-use super::stats::ranks;
-use super::{Connection, Metric, References, Spread, chi_square_tail, like_with_like, median};
+use super::stats::{days_shift, ranks};
+use super::{
+    Connection, Metric, Pair, References, Spread, chi_square_tail, like_with_like, mean, median,
+};
 use crate::{Measurement, Phase};
 
 /// Below this many checks there is no verdict.
@@ -20,8 +22,6 @@ const DAY: i64 = 24 * HOUR;
 const USUAL_DAYS: i64 = 30;
 /// Below this share of the usual speed the text says "a little slower".
 const NEARLY_USUAL: f64 = 0.9;
-/// Highest accepted chance that two times that are alike look this different.
-const CHANCE: f64 = 0.01;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -98,14 +98,15 @@ pub struct Reference {
 /// `None` if the speed was not measured, the computer was busy, or there is nothing to compare
 /// with.
 pub fn is_slow(m: &Measurement, phase: Phase, usual: &References, set: &Settings) -> Option<bool> {
-    let mbps = Metric::speed(phase).of_idle(m)?;
-    Some(usual.base(m)?.is_slow(mbps, set))
+    Some(usual.base(m)?.judge(m, phase, set)? == Verdict::Slow)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Share {
     pub judged: usize,
     pub slow: usize,
+    /// Below the limit too, but not called slow, because the usual scatter explains them.
+    pub scattered: usize,
 }
 
 impl Share {
@@ -113,20 +114,60 @@ impl Share {
     pub fn percent(&self) -> Option<f64> {
         (self.judged >= MIN_CHECKS).then_some(self.slow as f64 * 100.0 / self.judged as f64)
     }
+
+    /// So many checks lie within the scatter that the slow ones alone tell too little. On a
+    /// line that scatters a lot, up to a fifth is there on every day.
+    pub fn hides_slow(&self) -> bool {
+        self.judged >= MIN_CHECKS && self.scattered * 4 >= self.judged
+    }
 }
 
-/// Local hour of each judged check, and 1 for a slow one.
-fn judged(
-    checks: &[&Measurement],
+/// A check with its verdict and the place of its connection in the list of references.
+struct Judged<'a> {
+    check: &'a Measurement,
+    connection: usize,
+    verdict: Verdict,
+}
+
+fn judged<'a>(
+    groups: &[Group<'a>],
     phase: Phase,
     usual: &References,
     set: &Settings,
-) -> Vec<AtHour> {
-    let judge = |m: &&Measurement| {
-        let slow = is_slow(m, phase, usual, set)?;
-        Some((hour_of_day(m), f64::from(u8::from(slow))))
-    };
-    checks.iter().filter_map(judge).collect()
+) -> Vec<Judged<'a>> {
+    let mut all = Vec::new();
+    for group in groups {
+        let mut known = usual.list().iter().enumerate();
+        if let Some((connection, usual)) = known.find(|(_, u)| u.connection.has(group[0].0)) {
+            all.extend(group.iter().filter_map(|(check, _)| {
+                Some(Judged {
+                    check,
+                    connection,
+                    verdict: usual.judge(check, phase, set)?,
+                })
+            }));
+        }
+    }
+    all
+}
+
+/// Percent of the earlier checks that were slow, at the hours and on the connections of the
+/// checks in `now`. `None` when that says nothing about more than a fifth of them.
+fn usually_slow(now: &[Judged], before: &[Judged], connections: usize) -> Option<f64> {
+    let (mut known, mut slow) = (0, 0.0);
+    for connection in 0..connections {
+        let on = |checks: &[Judged]| -> Vec<AtHour> {
+            let same = checks.iter().filter(|j| j.connection == connection);
+            let slow = |j: &Judged| f64::from(j.verdict == Verdict::Slow);
+            same.map(|j| (hour_of_day(j.check), slow(j))).collect()
+        };
+        let now = on(now);
+        if let Some(share) = usual_mean(&now, &on(before)) {
+            known += now.len();
+            slow += share * now.len() as f64;
+        }
+    }
+    (known > 0 && known * 5 >= now.len() * 4).then_some(slow * 100.0 / known as f64)
 }
 
 /// A part of the day that is slower than the rest.
@@ -142,51 +183,66 @@ pub struct SlowHours {
 /// The three hours in a row that are the slowest, if they are clearly slower than the rest of
 /// the day. A single hour has too few checks in a week to tell it from chance. Each check is
 /// compared with the same day on the same connection: a slow week with checks only in the
-/// morning would else make the morning slow.
-fn slowest_hours(checks: &[&Measurement], phase: Phase) -> Option<SlowHours> {
+/// morning would else make the morning slow. Each day counts once, because neighbouring hours
+/// resemble each other: one slow evening is one case and not three.
+fn slowest_hours(groups: Vec<Group>) -> Option<SlowHours> {
     const LENGTH: usize = 3;
-    /// Two slow evenings are no habit.
+    /// Two slow evenings are no habit. Also the days that each of the hours needs.
     const DAYS: usize = 3;
-    let (mut hours, mut days, mut shares) = (Vec::new(), Vec::new(), Vec::new());
-    for mut group in by_connection(checks, Metric::speed(phase)) {
+    /// All 24 starts are tested, and neighbours share two of their three hours. With this limit
+    /// random data gives slowest hours in less than 5 % of the cases, measured.
+    const CHANCE: f64 = 0.003;
+    let mut days: BTreeMap<i64, Vec<AtHour>> = BTreeMap::new();
+    for mut group in groups {
+        group.retain(|(m, _)| has_name(m));
         group.sort_by_key(|(m, _)| local_day(m));
         for day in group.chunk_by(|a, b| local_day(a.0) == local_day(b.0)) {
             let usual = median(day.iter().map(|(_, v)| *v)).filter(|v| *v > 0.0);
-            let Some(usual) = usual.filter(|_| day.len() >= MIN_CHECKS) else {
-                continue;
-            };
-            for (m, v) in day {
-                hours.push(hour_of_day(m));
-                days.push(local_day(m));
-                shares.push(v / usual);
+            if let Some(usual) = usual.filter(|_| day.len() >= MIN_CHECKS) {
+                let shares = day.iter().map(|(m, v)| (hour_of_day(m), v / usual));
+                days.entry(local_day(day[0].0)).or_default().extend(shares);
             }
         }
     }
-    let (ranks, ties) = ranks(&shares);
-    let n = shares.len() as f64;
+    let mut seen = [0; 24];
+    for day in days.values() {
+        for (hour, seen) in seen.iter_mut().enumerate() {
+            *seen += usize::from(day.iter().any(|(h, _)| *h == hour));
+        }
+    }
+    let all: Vec<AtHour> = days.values().flatten().copied().collect();
+    // Ranks, because a single very slow check must not decide about its day.
+    let (ranks, _) = ranks(&all.iter().map(|(_, v)| *v).collect::<Vec<_>>());
     let clearly_slower = |from: usize| {
-        let own: Vec<usize> = (0..shares.len())
-            .filter(|i| (hours[*i] + 24 - from) % 24 < LENGTH)
-            .collect();
-        let seen: BTreeSet<i64> = own.iter().map(|i| days[*i]).collect();
-        let share = median(own.iter().map(|i| shares[*i]))?;
-        // The rank test of Mann and Whitney against the rest of the day.
-        let size = own.len() as f64;
-        let gap = own.iter().map(|i| ranks[*i]).sum::<f64>() - size * (n + 1.0) / 2.0;
-        let variance = size * (n - size) / 12.0 * (n + 1.0 - ties / (n * (n - 1.0)));
-        // Every start is tested, so the limit for one is divided by their number.
-        let chance = chi_square_tail(gap * gap / variance, 1) * 24.0;
-        let clear = variance > 0.0 && gap < 0.0 && chance < CHANCE;
+        let inside = |hour: usize| (hour + 24 - from) % 24 < LENGTH;
+        // Hours without a check must not be named.
+        if (0..24).any(|hour| inside(hour) && seen[hour] < DAYS) {
+            return None;
+        }
+        let own = all.iter().filter(|(hour, _)| inside(*hour));
+        let share = median(own.map(|(_, v)| *v)).filter(|share| *share < NEARLY_USUAL)?;
+        let mut rest = ranks.as_slice();
+        let mut gaps = Vec::new();
+        for day in days.values() {
+            let (own, after) = rest.split_at(day.len());
+            rest = after;
+            let of = |part: bool| {
+                let part = day.iter().zip(own).filter(|((h, _), _)| inside(*h) == part);
+                mean(part.map(|(_, rank)| *rank))
+            };
+            gaps.extend(of(true).zip(of(false)).map(|(own, rest)| own - rest));
+        }
+        let gap = mean(gaps.iter().copied()).filter(|gap| *gap < 0.0 && gaps.len() >= DAYS)?;
         let hours = SlowHours {
             from,
             to: (from + LENGTH) % 24,
             share,
         };
-        (share < NEARLY_USUAL && clear && seen.len() >= DAYS).then_some((hours, gap / size))
+        (days_shift(&gaps)? < CHANCE).then_some((hours, gap))
     };
     let slow = (0..24).filter_map(clearly_slower);
-    // Between equal medians the lower ranks decide.
-    slow.min_by(|(a, low_a), (b, low_b)| (a.share.total_cmp(&b.share)).then(low_a.total_cmp(low_b)))
+    // Between equal medians the larger gap decides.
+    slow.min_by(|(a, gap_a), (b, gap_b)| (a.share.total_cmp(&b.share)).then(gap_a.total_cmp(gap_b)))
         .map(|(hours, _)| hours)
 }
 
@@ -197,33 +253,34 @@ pub struct SlowPeriod {
     pub checks: usize,
 }
 
-/// Slow checks in a row that are more than chance. Even when nothing is wrong, up to one check
-/// in ten may be slow, and among many checks some of them are neighbours.
-fn long_run(judged: usize) -> usize {
+/// Slow checks in a row that are more than chance and more than usual. Even when nothing is
+/// wrong, up to one check in ten may be slow, and among many checks some of them are
+/// neighbours. On some lines one slow check often follows another.
+fn long_run(judged: usize, earlier: &[Judged]) -> usize {
     const SLOW_BY_CHANCE: f64 = 0.1;
     const RARE: f64 = 0.05;
-    let run = (RARE / judged.max(1) as f64).ln() / SLOW_BY_CHANCE.ln();
-    run.ceil().max(2.0) as usize
+    /// So many slow checks tell as much as the chance above.
+    const WEIGHT: f64 = 5.0;
+    let slow = |j: &Judged| j.verdict == Verdict::Slow;
+    let all = earlier.iter().filter(|j| slow(j)).count() as f64;
+    let again = earlier.windows(2).filter(|p| slow(&p[0]) && slow(&p[1]));
+    let again = (again.count() as f64 + WEIGHT * SLOW_BY_CHANCE) / (all + WEIGHT);
+    let first = (all / earlier.len().max(1) as f64).max(SLOW_BY_CHANCE);
+    let more = (RARE / judged.max(1) as f64 / first).ln() / again.max(SLOW_BY_CHANCE).ln();
+    1 + more.ceil().max(1.0) as usize
 }
 
 /// Longest run of slow checks. A normal check ends a run, and so does a long time without
 /// any result, because nobody knows what the speed was then.
-fn longest_slow(
-    checks: &[&Measurement],
-    phase: Phase,
-    usual: &References,
-    set: &Settings,
-) -> Option<SlowPeriod> {
+fn longest_slow(checks: &[Judged], earlier: &[Judged]) -> Option<SlowPeriod> {
     const LONG_GAP: i64 = 3 * HOUR;
     let mut runs: Vec<SlowPeriod> = Vec::new();
     let mut open = false;
-    let mut judged = 0;
-    for m in checks {
-        let Some(slow) = is_slow(m, phase, usual, set) else {
-            continue;
-        };
-        judged += 1;
-        if !slow {
+    let mut in_time: Vec<&Judged> = checks.iter().collect();
+    in_time.sort_by_key(|j| j.check.started_at_ms);
+    for j in in_time {
+        let m = j.check;
+        if j.verdict != Verdict::Slow {
             open = false;
             continue;
         }
@@ -240,7 +297,7 @@ fn longest_slow(
         }
         open = true;
     }
-    let long = long_run(judged);
+    let long = long_run(checks.len(), earlier);
     runs.into_iter()
         .filter(|r| r.checks >= long)
         .max_by_key(|r| r.to_ms - r.from_ms)
@@ -256,6 +313,8 @@ pub struct PhaseSummary {
     pub usually_slow_pct: Option<f64>,
     pub slowest_hours: Option<SlowHours>,
     pub longest_slow: Option<SlowPeriod>,
+    /// The provider is not known, so earlier checks may be from another line.
+    pub unnamed: bool,
 }
 
 /// `earlier`: the checks before the chosen time, or `None` when `checks` are all there are.
@@ -265,19 +324,24 @@ pub fn summarize(
     phase: Phase,
     set: &Settings,
 ) -> PhaseSummary {
-    let usual = References::of(checks, earlier, phase, set);
-    let now = judged(checks, phase, &usual, set);
-    let before = judged(earlier.unwrap_or_default(), phase, &usual, set);
     let metric = Metric::speed(phase);
+    let groups = by_connection(checks, metric);
+    let before = earlier.map(|earlier| by_connection(earlier, metric));
+    let usual = References::of_groups(&groups, before.as_deref(), phase, set);
+    let now = judged(&groups, phase, &usual, set);
+    let before = judged(&before.unwrap_or_default(), phase, &usual, set);
+    let count = |verdict| now.iter().filter(|j| j.verdict == verdict).count();
     PhaseSummary {
-        measured: checks.iter().filter_map(|m| metric.of_idle(m)).count(),
+        measured: groups.iter().map(Vec::len).sum(),
         share: Share {
             judged: now.len(),
-            slow: now.iter().filter(|(_, slow)| *slow > 0.0).count(),
+            slow: count(Verdict::Slow),
+            scattered: count(Verdict::Scatter),
         },
-        usually_slow_pct: usual_mean(&now, &before).map(|share| share * 100.0),
-        slowest_hours: slowest_hours(checks, phase),
-        longest_slow: longest_slow(checks, phase, &usual, set),
+        usually_slow_pct: usually_slow(&now, &before, usual.list().len()),
+        longest_slow: longest_slow(&now, &before),
+        unnamed: first_unnamed(&groups),
+        slowest_hours: slowest_hours(groups),
         usual,
     }
 }
@@ -321,6 +385,27 @@ pub struct LastDay {
     pub base: Reference,
     pub trend: Trend,
     pub connection: Connection,
+    /// The share of the usual speed of the same servers. Only set when other servers than
+    /// before were used and the two medians would tell something else.
+    pub same_servers: Option<f64>,
+}
+
+impl LastDay {
+    fn against_usual(pair: Pair, set: &Settings) -> Self {
+        /// Servers that move the median by less need no explanation.
+        const MOVED: f64 = 0.1;
+        let moved = pair.now.median / pair.usual / pair.share - 1.0;
+        Self {
+            recent: pair.now,
+            base: Reference {
+                mbps: pair.usual,
+                kind: ReferenceKind::Median,
+            },
+            trend: Trend::of(pair.share, 1.0, pair.clear, set),
+            connection: pair.connection,
+            same_servers: (moved.abs() > MOVED).then_some(pair.share),
+        }
+    }
 }
 
 /// Do most checks lie on one side of a fixed speed? The sign test: like throwing a coin.
@@ -349,24 +434,32 @@ pub fn last_day(
     let last = between(start, end_ms);
     let main = by_connection(&last, metric).into_iter().next()?;
     let connection = Connection::of(main.first()?.0);
-    let (recent, base, clear) = if let Some(mbps) = set.contract(phase, &connection) {
-        let speeds: Vec<f64> = main.iter().map(|(_, v)| *v).collect();
-        let clear = on_one_side(&speeds, mbps);
-        let recent = Spread::of(speeds).filter(|s| s.count >= MIN_CHECKS)?;
-        let kind = ReferenceKind::Contract;
-        (recent, Reference { mbps, kind }, clear)
-    } else {
+    let Some(mbps) = set.contract(phase, &connection) else {
         let earlier = between(start - USUAL_DAYS * DAY, start);
-        let pair = like_with_like(&last, &earlier, metric)?.matched;
-        let (mbps, kind) = (pair.usual, ReferenceKind::Median);
-        (pair.now, Reference { mbps, kind }, pair.chance < CHANCE)
+        let pair = like_with_like(&last, &earlier, metric)?;
+        return Some(LastDay::against_usual(pair, set));
     };
+    let speeds: Vec<f64> = main.iter().map(|(_, v)| *v).collect();
+    let clear = on_one_side(&speeds, mbps);
+    let recent = Spread::of(speeds).filter(|s| s.count >= MIN_CHECKS)?;
     Some(LastDay {
         recent,
-        trend: Trend::of(recent.median, base.mbps, clear, set),
-        base,
+        trend: Trend::of(recent.median, mbps, clear, set),
+        base: Reference {
+            mbps,
+            kind: ReferenceKind::Contract,
+        },
         connection,
+        same_servers: None,
     })
+}
+
+/// Whether the 24 hours up to a point in time cannot be compared because the provider is not
+/// known.
+pub fn last_day_unnamed(checks: &[&Measurement], end_ms: i64) -> bool {
+    let inside = |m: &&&Measurement| (1..=DAY).contains(&(m.started_at_ms - end_ms + DAY));
+    let last: Vec<&Measurement> = checks.iter().filter(inside).copied().collect();
+    unnamed(&last, Metric::Download)
 }
 
 /// Start of the time that says what is usual before a chosen time: at least 30 days, because
@@ -385,8 +478,8 @@ pub enum Change {
     Unclear,
 }
 
-/// Against similar hours of the earlier checks on the same connection. `least`: smaller steps
-/// do not matter, whatever they are in percent.
+/// Against similar hours of the earlier checks with the same servers on the same connection.
+/// `least`: smaller steps do not matter, whatever they are in percent.
 pub fn change(
     now: &[&Measurement],
     earlier: &[&Measurement],
@@ -394,12 +487,12 @@ pub fn change(
     least: f64,
 ) -> Option<Change> {
     const SIZEABLE_PCT: f64 = 10.0;
-    let pair = like_with_like(now, earlier, metric)?.matched;
-    let pct = super::change_pct(pair.now.median, pair.usual)?;
-    let step = (pair.now.median - pair.usual).abs();
+    let pair = like_with_like(now, earlier, metric)?;
+    let pct = (pair.share - 1.0) * 100.0;
+    let step = (pair.now.median - pair.now.median / pair.share).abs();
     Some(if pct.abs() < SIZEABLE_PCT || step < least {
         Change::Same
-    } else if pair.chance < CHANCE {
+    } else if pair.clear {
         Change::Clear(pct)
     } else {
         Change::Unclear

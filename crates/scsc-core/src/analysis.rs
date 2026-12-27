@@ -12,6 +12,8 @@ mod factors;
 mod filter;
 mod hours;
 mod jitter;
+#[cfg(test)]
+mod real_life_tests;
 mod servers;
 mod stats;
 #[cfg(test)]
@@ -22,17 +24,18 @@ pub use buckets::{Bucket, bucket_width_ms, by_hour, by_weekday_hour, time_bucket
 pub use connection::{Connection, Pair, Period, References, Usual, connections, like_with_like};
 pub use factors::{Factor, FactorReport, FactorResult, Side, holm, jitter_factors, spearman};
 pub use filter::{Band, Filter, Metric};
-pub use hours::{MIN_EARLIER, Matched};
+pub use hours::{MIN_EARLIER, MIN_EARLIER_DAYS};
 pub use jitter::{
-    BloatGrade, BloatPlace, Bufferbloat, HIGH_LOSS_PCT, MainOrigin, Origin, OriginShares,
-    OutageSummary, Path, Place, bufferbloat, jitter_origins, loss_origins, outage_length_ms,
-    outage_summary, pulse_origins,
+    BloatGrade, BloatPlace, Bufferbloat, HIGH_LOSS_PCT, LossPlace, MainOrigin, Origin,
+    OriginShares, OutageSummary, Path, Place, bufferbloat, jitter_origins, loss_place,
+    outage_length_ms, outage_summary, pulse_origins,
 };
 pub use servers::{MIN_SERVER_CHECKS, ServerReport, ServerStat, ServerVerdict, by_server};
 pub use stats::{
-    Spread, change_pct, chi_square_tail, kruskal_wallis, mean, median, percentile, weighted_median,
+    Spread, chi_square_tail, kruskal_wallis, mean, median, percentile, weighted_median,
 };
 pub use verdict::{
     Change, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind, Settings, Share,
-    SlowHours, SlowPeriod, Trend, change, earlier_from, is_slow, last_day, summarize,
+    SlowHours, SlowPeriod, Trend, change, earlier_from, is_slow, last_day, last_day_unnamed,
+    summarize,
 };

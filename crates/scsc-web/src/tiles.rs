@@ -85,8 +85,9 @@ pub struct Shown<'a> {
 }
 
 /// Median of the chosen time, with the change against the time before. The change is that of
-/// the most used connection at similar hours, or else moving to another place would look like
-/// one. It has a colour only when it is sizeable and more than chance.
+/// the most used connection at similar hours with the same servers, or else moving to another
+/// place or a new list of servers would look like one. It has a colour only when it is sizeable
+/// and more than chance.
 fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
     let values = shown.now.iter().filter_map(|m| kind.metric.of_idle(m));
     let current = Spread::of(values);
@@ -96,12 +97,16 @@ fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
     let (note, tone) = match (change, shown.earlier) {
         _ if current.is_none() => ("not measured".into(), Tone::Neutral),
         (None, None) => ("median of the whole time".into(), Tone::Neutral),
+        (None, Some(_)) if shown.speeds.iter().any(|s| s.unnamed) => (
+            "median; not compared, because the provider is not known".into(),
+            Tone::Neutral,
+        ),
         (None, Some(_)) => (
-            "median; too little earlier data on the same connection".into(),
+            "median; too little earlier data on the same connection and server".into(),
             Tone::Neutral,
         ),
         (Some(Change::Same), _) => (
-            "median; about as in the time before on the same connection".into(),
+            "median; about as in the time before on the same connection and server".into(),
             Tone::Neutral,
         ),
         (Some(Change::Unclear), _) => (
@@ -113,7 +118,7 @@ fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
             let tone = if good { Tone::Good } else { Tone::Bad };
             (
                 format!(
-                    "median; {} against the time before on the same connection",
+                    "median; {} against the time before on the same connection and server",
                     signed_pct(pct)
                 ),
                 tone,
@@ -137,7 +142,7 @@ fn slow_tile(speeds: [&PhaseSummary; 2]) -> Tile {
         known.then(|| format!("{} / {}", text(values[0]), text(values[1])))
     };
     let value = pair(speeds.map(|s| s.share.percent()));
-    let note = match (&value, pair(speeds.map(|s| s.usually_slow_pct))) {
+    let mut note = match (&value, pair(speeds.map(|s| s.usually_slow_pct))) {
         (None, _) => {
             // The direction with more checks knows the better reason.
             let [down, up] = speeds;
@@ -146,13 +151,16 @@ fn slow_tile(speeds: [&PhaseSummary; 2]) -> Tile {
             } else {
                 up
             };
-            text::no_share(most).into()
+            text::no_share(most)
         }
         (Some(_), None) => "download / upload".into(),
         (Some(_), Some(usual)) => {
             format!("download / upload; at these hours usually {usual} %")
         }
     };
+    if speeds.iter().any(|s| s.share.hides_slow()) {
+        note.push_str("; the usual scatter may hide more");
+    }
     Tile {
         id: "slow",
         label: "Slow checks",

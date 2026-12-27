@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::buckets::hour_of_day;
-use super::hours::{self, MIN_EARLIER, Matched};
-use super::{Metric, Reference, ReferenceKind, Settings, median};
+use super::hours::{AtHour, Hours};
+use super::{MIN_SERVER_CHECKS, Metric, Reference, ReferenceKind, Settings, Spread, median};
 use crate::{ConnType, Measurement, Phase};
 
 /// Checks with the same connection may be compared with each other.
@@ -39,8 +39,23 @@ impl Connection {
     }
 }
 
+/// Whether two checks with this connection surely used the same line. Without a provider,
+/// the cable at home and the one in the office look alike; a wifi still has its name.
+pub(super) fn has_name(m: &Measurement) -> bool {
+    m.isp.is_some() || (m.conn_type == ConnType::Wifi && m.ssid.is_some())
+}
+
+/// The most used connection has no name, so its checks are not compared with earlier ones.
+pub(super) fn unnamed(checks: &[&Measurement], metric: Metric) -> bool {
+    first_unnamed(&by_connection(checks, metric))
+}
+
+pub(super) fn first_unnamed(groups: &[Group]) -> bool {
+    groups.first().is_some_and(|g| !has_name(g[0].0))
+}
+
 /// Checks and values of one connection.
-type Group<'a> = Vec<(&'a Measurement, f64)>;
+pub(super) type Group<'a> = Vec<(&'a Measurement, f64)>;
 
 /// The idle values of each connection, the most used one first; the later one wins a draw.
 pub(super) fn by_connection<'a>(checks: &[&'a Measurement], metric: Metric) -> Vec<Group<'a>> {
@@ -62,15 +77,42 @@ pub fn connections(checks: &[&Measurement]) -> Vec<Connection> {
     groups.iter().map(|g| Connection::of(g[0].0)).collect()
 }
 
+/// The server that a value was measured with.
+fn server(m: &Measurement, metric: Metric) -> Option<&str> {
+    match metric {
+        Metric::Download => m.download_server.as_deref(),
+        Metric::Upload => m.upload_server.as_deref(),
+        _ => m.ping_target.as_deref(),
+    }
+}
+
+/// The values of each server with enough checks. Values without a server are a group too.
+fn by_server<'a>(group: &Group<'a>, metric: Metric) -> HashMap<Option<&'a str>, Vec<f64>> {
+    let mut servers: HashMap<Option<&str>, Vec<f64>> = HashMap::new();
+    for (m, v) in group {
+        servers.entry(server(m, metric)).or_default().push(*v);
+    }
+    servers.retain(|_, values| values.len() >= MIN_SERVER_CHECKS);
+    servers
+}
+
 /// Two times on the same connection at similar hours of the day.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
     pub connection: Connection,
-    pub matched: Matched,
+    pub now: Spread,
+    /// Median of the earlier checks, whatever their servers were.
+    pub usual: f64,
+    /// Median share of the usual value of the same server. Unlike the two medians it does not
+    /// change when other servers are used.
+    pub share: f64,
+    /// More than chance.
+    pub clear: bool,
 }
 
-/// Takes the most used connection of `now` and its checks in `before`. `None` when one side
-/// has too few of them: another connection is no replacement, and neither are other hours.
+/// Takes the most used connection of `now` and its checks in `before`. Servers with too few
+/// earlier checks do not count. `None` when too few checks are left on one side: another
+/// connection is no replacement, and neither are other hours or servers.
 pub fn like_with_like(
     now: &[&Measurement],
     before: &[&Measurement],
@@ -78,16 +120,55 @@ pub fn like_with_like(
 ) -> Option<Pair> {
     let main = by_connection(now, metric).into_iter().next()?;
     let example = main.first()?.0;
-    let at_hour = |(m, v): (&Measurement, f64)| (hour_of_day(m), v);
-    let now: Vec<_> = main.into_iter().map(at_hour).collect();
+    if !has_name(example) {
+        return None;
+    }
     let same = before.iter().filter(|m| key(m) == key(example));
-    let before: Vec<_> = same
-        .filter_map(|m| Some(at_hour((m, metric.of_idle(m)?))))
+    let before: Group = same
+        .filter_map(|m| Some((*m, metric.of_idle(m)?)))
         .collect();
+    let usual: HashMap<Option<&str>, f64> = by_server(&before, metric)
+        .into_iter()
+        .filter_map(|(name, values)| Some((name, median(values).filter(|v| *v > 0.0)?)))
+        .collect();
+    let now = Side::of(&main, &usual, metric);
+    let before = Side::of(&before, &usual, metric);
+    if now.times.len() * 2 < main.len() {
+        return None;
+    }
+    let hours = Hours::of(&now.values, &before.values)?;
+    let plain = hours.medians(&now.values, &before.values)?;
+    let shares = hours.medians(&now.shares, &before.shares)?;
     Some(Pair {
         connection: Connection::of(example),
-        matched: hours::compare(&now, &before)?,
+        now: plain.now,
+        usual: plain.usual,
+        share: shares.now.median / shares.usual,
+        clear: hours.differ((&now.times, &now.shares), (&before.times, &before.shares))?,
     })
+}
+
+/// The checks of one time whose server is known from before.
+#[derive(Default)]
+struct Side {
+    times: Vec<i64>,
+    values: Vec<AtHour>,
+    /// The values as shares of the usual value of their server.
+    shares: Vec<AtHour>,
+}
+
+impl Side {
+    fn of(group: &Group, usual: &HashMap<Option<&str>, f64>, metric: Metric) -> Self {
+        let mut side = Self::default();
+        for (m, v) in group {
+            if let Some(usual) = usual.get(&server(m, metric)) {
+                side.times.push(m.started_at_ms);
+                side.values.push((hour_of_day(m), *v));
+                side.shares.push((hour_of_day(m), v / usual));
+            }
+        }
+        side
+    }
 }
 
 /// Which checks say what is usual.
@@ -101,7 +182,7 @@ pub enum Period {
 }
 
 /// What each check is compared with: the contracted speed of its connection, or else the
-/// median of that connection in another time. The median of the same time would hide a long
+/// median of its server on that connection in another time. The median of the same time would hide a long
 /// slowdown, because it falls with it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct References {
@@ -113,34 +194,81 @@ pub struct References {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Usual {
     pub connection: Connection,
+    /// Over all servers.
     pub base: Reference,
-    /// Slower checks are rare on this connection; for a contract there is no such limit.
+    /// Empty for a contract, which counts for all servers.
+    servers: Vec<ServerUsual>,
+}
+
+/// The usual speed of one server on a connection. Servers differ, and the list changes.
+#[derive(Debug, Clone, PartialEq)]
+struct ServerUsual {
+    server: Option<String>,
+    mbps: f64,
+    /// Slower checks are rare with this server.
     rare_below: f64,
 }
 
-impl Usual {
-    fn of(connection: Connection, group: &Group) -> Option<Self> {
+impl ServerUsual {
+    fn of(server: Option<&str>, speeds: &[f64]) -> Option<Self> {
         /// Below this many mean deviations from the median are 5 % of evenly scattered values.
         const RARE: f64 = 1.645 * 1.4826;
-        if group.len() < MIN_EARLIER {
-            return None;
-        }
-        let mbps = median(group.iter().map(|(_, v)| *v))?;
-        let scatter = median(group.iter().map(|(_, v)| (v - mbps).abs()))?;
+        let mbps = median(speeds.iter().copied())?;
+        let scatter = median(speeds.iter().map(|v| (v - mbps).abs()))?;
         Some(Self {
-            connection,
-            base: Reference {
-                mbps,
-                kind: ReferenceKind::Median,
-            },
+            server: server.map(Into::into),
+            mbps,
             rare_below: mbps - RARE * scatter,
         })
     }
+}
 
-    /// Below the chosen share, and less than the usual scatter explains.
-    pub fn is_slow(&self, mbps: f64, set: &Settings) -> bool {
-        let clearly = self.base.kind == ReferenceKind::Contract || mbps < self.rare_below;
-        clearly && mbps < self.base.mbps * set.slow_share()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Normal,
+    /// Below the chosen share, but the usual scatter explains it.
+    Scatter,
+    Slow,
+}
+
+impl Usual {
+    fn of(connection: Connection, group: &Group, metric: Metric) -> Option<Self> {
+        let servers: Vec<ServerUsual> = by_server(group, metric)
+            .into_iter()
+            .filter_map(|(server, speeds)| ServerUsual::of(server, &speeds))
+            .collect();
+        if servers.is_empty() {
+            return None;
+        }
+        Some(Self {
+            connection,
+            base: Reference {
+                mbps: median(group.iter().map(|(_, v)| *v))?,
+                kind: ReferenceKind::Median,
+            },
+            servers,
+        })
+    }
+
+    /// `None` when too little is known about the server.
+    pub(super) fn judge(&self, m: &Measurement, phase: Phase, set: &Settings) -> Option<Verdict> {
+        let metric = Metric::speed(phase);
+        let mbps = metric.of_idle(m)?;
+        let (usual, rare_below) = match self.base.kind {
+            ReferenceKind::Contract => (self.base.mbps, f64::INFINITY),
+            ReferenceKind::Median => {
+                let name = server(m, metric);
+                let own = self.servers.iter().find(|s| s.server.as_deref() == name)?;
+                (own.mbps, own.rare_below)
+            }
+        };
+        Some(if mbps >= usual * set.slow_share() {
+            Verdict::Normal
+        } else if mbps >= rare_below {
+            Verdict::Scatter
+        } else {
+            Verdict::Slow
+        })
     }
 }
 
@@ -154,7 +282,17 @@ impl References {
         set: &Settings,
     ) -> Self {
         let metric = Metric::speed(phase);
-        let known = by_connection(earlier.unwrap_or(now), metric);
+        let earlier = earlier.map(|earlier| by_connection(earlier, metric));
+        Self::of_groups(&by_connection(now, metric), earlier.as_deref(), phase, set)
+    }
+
+    pub(super) fn of_groups(
+        now: &[Group],
+        earlier: Option<&[Group]>,
+        phase: Phase,
+        set: &Settings,
+    ) -> Self {
+        let known = earlier.unwrap_or(now);
         let usual = |own: &Group| {
             let connection = Connection::of(own.first()?.0);
             if let Some(mbps) = set.contract(phase, &connection) {
@@ -164,17 +302,14 @@ impl References {
                         mbps,
                         kind: ReferenceKind::Contract,
                     },
-                    rare_below: mbps,
+                    servers: Vec::new(),
                 });
             }
             let same = known.iter().find(|g| connection.has(g[0].0))?;
-            Usual::of(connection, same)
+            Usual::of(connection, same, Metric::speed(phase)).filter(|_| has_name(same[0].0))
         };
         Self {
-            list: by_connection(now, metric)
-                .iter()
-                .filter_map(usual)
-                .collect(),
+            list: now.iter().filter_map(usual).collect(),
             period: match earlier {
                 Some(_) => Period::Before,
                 None => Period::WholeTime,
