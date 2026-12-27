@@ -6,7 +6,7 @@
 
 SCSC checks your internet connection about once an hour while it runs in a terminal. It keeps the results in one local file and shows them in a dashboard in your browser. It answers two questions: is the line slower than usual, and where does the jitter start?
 
-The collector in the terminal, with real checks:
+The collector in the terminal, with real checks (some lines left out):
 
 ![Terminal with the running collector: settings, next check and one line per finished check](docs/img/collector.png)
 
