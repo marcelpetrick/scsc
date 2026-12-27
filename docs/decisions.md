@@ -4,7 +4,7 @@
 |---|---|---|---|---|
 | D-001 | 2026-12-26 | owner | Everything in Rust. The dashboard is Rust compiled to WebAssembly. | The owner asked for Rust only. HTML and CSS stay for the page itself. |
 | D-002 | 2026-12-26 | coordinator, told to the owner | SQLite in place of MySQL. | The owner wants one file with a size limit; MySQL needs a running server. |
-| D-003 | 2026-12-27 | coordinator | Test servers: Cloudflare, wtnet, Vultr, Core-Backbone and Scaleway for download; Cloudflare, wtnet and Clouvider for upload. If one refuses, one spare server is tried. | Real runs: OVH refused parallel requests (HTTP 429) and was removed; Clouvider takes at most about 4 MiB per request. |
+| D-003 | 2026-12-27 | coordinator | Test servers: Cloudflare, wtnet, Vultr and Scaleway for download; Cloudflare, wtnet and Clouvider for upload. If one refuses, one spare server is tried. | Real runs: OVH (HTTP 429) and Core-Backbone (HTTP 503) refused requests and were removed; Clouvider takes at most about 4 MiB per request. |
 | D-004 | 2026-12-26 | owner | At most 10 MiB down and 20 MiB up per check. | Low data use, about 23 GB a month at most. Single results scatter more; medians count. |
 | D-005 | 2026-12-26 | owner | Store the test server and compare by server. | To see whether the server matters. |
 | D-006 | 2026-12-26 | owner | One ping a minute to the router, the first router of the provider and 1.1.1.1. | Finds short outages and jitter between the checks. |

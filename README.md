@@ -55,7 +55,7 @@ SCSC installs no background service: it collects only while it runs. `scsc help 
 
 - A check transfers at most 10 MiB down and 20 MiB up, about 23 GB a month if it runs all the time. Change this with `--max-down-mib` and `--max-up-mib`. With 10 MiB, single download results scatter on a fast line; look at the medians, or raise the limit.
 - Results stay on your computer. The dashboard can be opened only from this computer.
-- The checks contact public test servers (Cloudflare, wtnet, Vultr, Core-Backbone, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off). Like every server you contact, they see your public IP address.
+- The checks contact public test servers (Cloudflare, wtnet, Vultr, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off). Like every server you contact, they see your public IP address.
 - The name of the provider comes from ipinfo.io. `--no-isp-lookup` turns that off.
 - SCSC does not store your public IP address or your location. The database does hold the name of your wifi and of your computer, so look at it before you share it or a CSV export.
 
