@@ -84,6 +84,8 @@ pub struct App {
 
     /// Positions in `all` of the checks that fit the filters.
     pub shown: Vec<usize>,
+    /// The same for the time before, which says what is usual. `None` for all checks.
+    before: Option<Vec<usize>>,
     pub summaries: [Option<PhaseSummary>; 2],
     series: Vec<(Metric, Vec<Point>)>,
     pub gap: f64,
@@ -124,6 +126,7 @@ impl App {
             last_answer: None,
             failed: None,
             shown: Vec::new(),
+            before: None,
             summaries: [None, None],
             series: Vec::new(),
             gap: 0.0,
@@ -157,6 +160,12 @@ impl App {
         self.shown.iter().filter_map(|i| self.all.get(*i)).collect()
     }
 
+    /// The checks before the chosen time; `None` when nothing can be before it.
+    pub fn earlier(&self) -> Option<Vec<&Measurement>> {
+        let before = self.before.as_ref()?;
+        Some(before.iter().filter_map(|i| self.all.get(*i)).collect())
+    }
+
     pub fn check(&self, id: i64) -> Option<&Measurement> {
         self.all.iter().find(|m| m.id == id)
     }
@@ -179,7 +188,7 @@ impl App {
 
     pub fn is_slow(&self, m: &Measurement, phase: Phase) -> bool {
         self.summary(phase)
-            .is_some_and(|s| judge(m, phase, &s.usual, &self.prefs.settings) == Some(Speed::Slow))
+            .is_some_and(|s| is_slow(m, phase, &s.usual, &self.prefs.settings) == Some(true))
     }
 
     /// The chosen time as limits for checks.
@@ -214,6 +223,18 @@ impl App {
             .filter(|i| filter.matches(&self.all[*i]))
             .collect();
 
+        self.before = from_ms.map(|from| {
+            let end = to_ms.unwrap_or(now as i64);
+            let before = Filter {
+                from_ms: Some(earlier_from(from, end)),
+                to_ms: Some(from - 1),
+                ..self.prefs.filter.clone()
+            };
+            (0..self.all.len())
+                .filter(|i| before.matches(&self.all[*i]))
+                .collect()
+        });
+
         let first = self.all.first().map_or(now, |m| m.started_at_ms as f64);
         let from = from_ms.map_or(first, |t| t as f64);
         let bounds = Window::new(from, to_ms.map_or(now, |t| t as f64).min(now).max(from));
@@ -227,15 +248,17 @@ impl App {
     }
 
     fn derive(&mut self) {
-        let set = self.prefs.settings;
+        let set = &self.prefs.settings;
         let checks = self.checks();
-        let [down, up] = [Phase::Download, Phase::Upload].map(|p| summarize(&checks, p, &set));
+        let earlier = self.earlier();
+        let [down, up] = [Phase::Download, Phase::Upload]
+            .map(|p| summarize(&checks, earlier.as_deref(), p, set));
         let series = METRICS
             .into_iter()
             .map(|metric| {
                 let judged = |m: &Measurement| match metric {
-                    Metric::Download => judge(m, Phase::Download, &down.usual, &set),
-                    Metric::Upload => judge(m, Phase::Upload, &up.usual, &set),
+                    Metric::Download => is_slow(m, Phase::Download, &down.usual, set),
+                    Metric::Upload => is_slow(m, Phase::Upload, &up.usual, set),
                     _ => None,
                 };
                 (metric, points(&checks, metric, judged))

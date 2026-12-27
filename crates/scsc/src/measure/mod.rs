@@ -330,7 +330,6 @@ fn transfers(
         order.reverse();
     }
     let mut samples = Vec::new();
-    let mut gateway_times = Vec::new();
     for (step, (phase, transfer)) in order.into_iter().enumerate() {
         if step > 0 {
             system.sleep(plan.pause);
@@ -347,12 +346,10 @@ fn transfers(
         let (result, problem) = with_spare(transfer, attempt);
         errors.extend(problem.map(|p| format!("{name}: {p}")));
         if let Some((server, loaded)) = result {
-            gateway_times.extend(&loaded.gateway_times);
             fill_transfer(m, phase, server, &loaded);
             samples.extend(loaded.report.samples);
         }
     }
-    m.gateway_loaded_ping_ms = maths::median(&gateway_times);
     samples
 }
 
@@ -431,15 +428,18 @@ fn fill_transfer(m: &mut Measurement, phase: Phase, server: &Server, loaded: &Lo
     let (mbps, jitter) = (Some(report.mbps), report.jitter_mbps);
     let (bytes, ms) = (Some(report.bytes), Some(report.ms));
     let ping = maths::median(&loaded.server_times);
+    let router = maths::median(&loaded.gateway_times);
     let server = Some(server.name.clone());
     match phase {
         Phase::Download => {
             (m.download_mbps, m.download_jitter_mbps, m.download_server) = (mbps, jitter, server);
             (m.download_bytes, m.download_ms, m.loaded_ping_ms) = (bytes, ms, ping);
+            m.gateway_loaded_ping_ms = router;
         }
         Phase::Upload => {
             (m.upload_mbps, m.upload_jitter_mbps, m.upload_server) = (mbps, jitter, server);
             (m.upload_bytes, m.upload_ms, m.loaded_ping_up_ms) = (bytes, ms, ping);
+            m.gateway_loaded_ping_up_ms = router;
         }
     }
 }
@@ -529,6 +529,7 @@ fn blank(system: &System) -> Measurement {
         gateway_jitter_ms: None,
         gateway_loss_pct: None,
         gateway_loaded_ping_ms: None,
+        gateway_loaded_ping_up_ms: None,
         isp_hop_ping_ms: None,
         isp_hop_jitter_ms: None,
         isp_hop_loss_pct: None,

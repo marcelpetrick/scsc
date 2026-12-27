@@ -127,7 +127,7 @@ pub fn stats(replies: &[Reply]) -> Stats {
         min: times.iter().copied().min_by(f64::total_cmp),
         max: times.iter().copied().max_by(f64::total_cmp),
         jitter: maths::mean_step(settled),
-        loss_pct: (!replies.is_empty()).then(|| lost as f64 / replies.len() as f64 * 100.0),
+        loss_pct: (!replies.is_empty()).then_some(lost as f64 / replies.len() as f64 * 100.0),
     }
 }
 

@@ -250,8 +250,10 @@ impl Page {
         ));
     }
 
+    /// The visible time. The page writes it when it draws, so the frame comes first.
     #[track_caller]
     pub fn span(&mut self) -> Span {
+        self.frame();
         let id = element("readout");
         let script = format!("[Number({id}.dataset.from), Number({id}.dataset.to)]");
         let [from, to] = serde_json::from_value(self.eval(&script)).expect("two times");
@@ -272,9 +274,11 @@ impl Page {
         }
     }
 
-    /// Number of pixels in a canvas with this colour variable, about.
+    /// Number of pixels in a canvas with this colour variable, about. Texts change at once but
+    /// a canvas only with the next frame, so without the wait this could be the old drawing.
     #[track_caller]
     pub fn pixels(&mut self, canvas: &str, color: &str) -> u64 {
+        self.frame();
         let script = format!(
             "(() => {{ const c = document.getElementById({}); \
              const hex = getComputedStyle(document.documentElement).getPropertyValue({}).trim(); \

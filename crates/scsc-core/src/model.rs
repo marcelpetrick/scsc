@@ -95,8 +95,10 @@ pub struct Measurement {
     pub gateway_ping_ms: Option<f64>,
     pub gateway_jitter_ms: Option<f64>,
     pub gateway_loss_pct: Option<f64>,
-    /// Own router while a transfer runs.
+    /// Own router while a download runs.
     pub gateway_loaded_ping_ms: Option<f64>,
+    /// Own router while an upload runs.
+    pub gateway_loaded_ping_up_ms: Option<f64>,
     /// First public router after the own one: adds the line of the provider.
     pub isp_hop_ping_ms: Option<f64>,
     pub isp_hop_jitter_ms: Option<f64>,
@@ -247,6 +249,10 @@ pub struct Outage {
     pub gateway_lost: Option<bool>,
 }
 
+/// Mean difference of neighbouring pings in ms: own router, provider, internet. A list and no
+/// names, because a year has 8760 of them.
+pub type PulseJitter = [Option<f64>; 3];
+
 /// `GET /api/pulses?from=<ms>&to=<ms>` (both optional, inclusive).
 /// The server picks the bucket size so that there are at most 2000 buckets.
 /// Empty buckets are left out.
@@ -255,4 +261,9 @@ pub struct ApiPulses {
     pub bucket_ms: i64,
     pub buckets: Vec<PulseBucket>,
     pub outages: Vec<Outage>,
+    /// One entry per clock hour with enough pings. Does not depend on `bucket_ms`, so that
+    /// the same pings always give the same answer.
+    pub jitter: Vec<PulseJitter>,
+    /// How long the internet was really watched. Without it "no outage" could mean "not looked".
+    pub watched_ms: i64,
 }

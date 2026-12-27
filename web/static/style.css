@@ -192,6 +192,8 @@ button[aria-pressed="true"], button[aria-selected="true"] {
 .presets, .switch { display: flex; gap: 4px; }
 .field { display: grid; gap: 2px; min-width: 0; }
 .field > span { font-size: 0.78rem; color: var(--ink-2); }
+.choices { border: 1px solid var(--axis); border-radius: 8px; margin: 0; padding: 4px 10px; min-width: 0; }
+.choices legend { font-size: 0.78rem; color: var(--ink-2); padding: 0 4px; }
 .check { display: flex; align-items: center; gap: 6px; min-height: 34px; }
 .filters input[type="date"] { width: 8.9rem; padding: 4px 8px; }
 

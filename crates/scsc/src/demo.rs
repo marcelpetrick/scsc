@@ -341,6 +341,7 @@ impl Line {
     fn loaded_pings(&self, rng: &mut fastrand::Rng, m: &mut Measurement) {
         let plus = |ms: Option<f64>, more: f64| ms.map(|ms| ms + more);
         m.gateway_loaded_ping_ms = plus(m.gateway_ping_ms, between(rng, 0.2..3.0));
+        m.gateway_loaded_ping_up_ms = plus(m.gateway_ping_ms, between(rng, 0.2..3.0));
         m.loaded_ping_ms = plus(m.ping_ms, between(rng, 4.0..18.0));
         let queue = match self.slow_upload_queue {
             true => 180.0..350.0,

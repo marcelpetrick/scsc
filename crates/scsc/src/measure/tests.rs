@@ -207,7 +207,10 @@ fn whole_check_of_a_laptop() {
         (m.loaded_ping_ms, m.loaded_ping_up_ms),
         (Some(20.0), Some(20.0))
     );
-    assert_eq!(m.gateway_loaded_ping_ms, Some(2.0));
+    assert_eq!(
+        (m.gateway_loaded_ping_ms, m.gateway_loaded_ping_up_ms),
+        (Some(2.0), Some(2.0))
+    );
     assert_eq!((m.dns_ms, m.ip_version), (None, Some(4)));
 
     assert_eq!(

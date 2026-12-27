@@ -5,7 +5,7 @@
 //! Everything takes the pulses one by one in order of time, so that a year of them
 //! never has to be in memory at once.
 
-use crate::model::{ApiPulses, Outage, Pulse, PulseBucket, PulseReply, PulseStats};
+use crate::model::{ApiPulses, Outage, Pulse, PulseBucket, PulseJitter, PulseReply, PulseStats};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -55,6 +55,10 @@ pub struct PulseSummary {
     outages: Vec<Outage>,
     finder: OutageFinder,
     open: Option<OpenBucket>,
+    hour: Hour,
+    jitter: Vec<PulseJitter>,
+    watched_ms: i64,
+    last_watched_ms: Option<i64>,
     first_ms: i64,
     last_ms: i64,
 }
@@ -69,6 +73,10 @@ impl PulseSummary {
             outages: Vec::new(),
             finder: OutageFinder::new(gateway_answers),
             open: None,
+            hour: Hour::default(),
+            jitter: Vec::new(),
+            watched_ms: 0,
+            last_watched_ms: None,
             first_ms,
             last_ms,
         }
@@ -101,10 +109,43 @@ impl PulseSummary {
         bucket.gateway.push(pulse.gateway);
         bucket.isp_hop.push(pulse.isp_hop);
         bucket.internet.push(pulse.internet);
+        self.push_hour(pulse);
+        self.push_watched(pulse);
+    }
+
+    fn push_hour(&mut self, pulse: &Pulse) {
+        let number = pulse.at_ms.div_euclid(HOUR);
+        if self.hour.number != number {
+            let done = std::mem::take(&mut self.hour);
+            self.jitter.extend(done.jitter());
+            self.hour.number = number;
+        }
+        for (steps, reply) in
+            self.hour
+                .points
+                .iter_mut()
+                .zip([pulse.gateway, pulse.isp_hop, pulse.internet])
+        {
+            steps.push(reply);
+        }
+    }
+
+    /// The time since the ping before, as long as the watch did not rest. The first one
+    /// after a rest stands for its own minute.
+    fn push_watched(&mut self, pulse: &Pulse) {
+        if pulse.internet == PulseReply::NotTried {
+            return;
+        }
+        let before = self.last_watched_ms.replace(pulse.at_ms);
+        let step = before.map(|last| pulse.at_ms - last);
+        self.watched_ms += step
+            .filter(|ms| (0..=MAX_GAP_MS).contains(ms))
+            .unwrap_or(MINUTE);
     }
 
     pub fn finish(mut self) -> ApiPulses {
         self.close_bucket();
+        self.jitter.extend(self.hour.jitter());
         self.outages.extend(self.finder.finish());
         self.outages
             .retain(|o| o.last_lost_ms >= self.first_ms && o.first_lost_ms <= self.last_ms);
@@ -112,6 +153,8 @@ impl PulseSummary {
             bucket_ms: self.bucket_ms,
             buckets: self.buckets,
             outages: self.outages,
+            jitter: self.jitter,
+            watched_ms: self.watched_ms,
         }
     }
 
@@ -126,6 +169,52 @@ impl PulseSummary {
         if bucket.gateway.sent + bucket.isp_hop.sent + bucket.internet.sent > 0 {
             self.buckets.push(bucket);
         }
+    }
+}
+
+/// The pings of one clock hour: router, provider, internet.
+#[derive(Default)]
+struct Hour {
+    number: i64,
+    points: [Steps; 3],
+}
+
+impl Hour {
+    /// `None` with too few pings to the internet to say how much they scatter.
+    fn jitter(&self) -> Option<PulseJitter> {
+        const ENOUGH: u32 = 20;
+        // Some routers answer only a part of the pings.
+        let [gateway, isp_hop, internet] = &self.points;
+        let internet = internet.mean(ENOUGH)?;
+        Some([
+            gateway.mean(ENOUGH / 2),
+            isp_hop.mean(ENOUGH / 2),
+            Some(internet),
+        ])
+    }
+}
+
+/// Differences of neighbouring answers. Their mean is the jitter, as in a speed check.
+#[derive(Default)]
+struct Steps {
+    last: Option<f64>,
+    sum: f64,
+    count: u32,
+}
+
+impl Steps {
+    fn push(&mut self, reply: PulseReply) {
+        let PulseReply::Ms(ms) = reply else { return };
+        if let Some(last) = self.last.replace(ms) {
+            self.sum += (ms - last).abs();
+            self.count += 1;
+        }
+    }
+
+    fn mean(&self, enough: u32) -> Option<f64> {
+        let mean = self.sum / f64::from(self.count);
+        // A hundredth of a millisecond is enough, and keeps the answer for a year small.
+        (self.count >= enough).then(|| (mean * 100.0).round() / 100.0)
     }
 }
 
@@ -445,5 +534,45 @@ mod tests {
         let first = OutageEvent::Ended(outage(100, 101, 2, Some(false)));
         assert_eq!(events, [start(100), first, start(40)]);
         assert_eq!(finder.finish(), Some(outage(40, 42, 3, Some(false))));
+    }
+
+    #[test]
+    fn the_same_pings_give_the_same_jitter_for_every_range() {
+        let spiky = |i: i64| i % 10 == 7;
+        let all: Vec<Pulse> = (0..30 * 1_440)
+            .map(|i| Pulse {
+                at_ms: i * MINUTE,
+                gateway: Ms(if spiky(i) { 60.0 } else { 2.0 }),
+                isp_hop: if i % 2 == 0 { Lost } else { Ms(8.0) },
+                internet: Ms(if spiky(i) { 70.0 } else { 12.0 }),
+            })
+            .collect();
+        for days in [1, 7, 30] {
+            let result = summary(&all[..days * 1_440], true);
+            assert_eq!(result.jitter.len(), days * 24, "one per hour");
+            // 12 steps of 58 ms among 59.
+            for hour in &result.jitter {
+                assert_eq!(*hour, [Some(11.8), Some(0.0), Some(11.8)]);
+            }
+            assert_eq!(result.watched_ms, days as i64 * DAY);
+        }
+    }
+
+    #[test]
+    fn hours_with_few_pings_and_silent_routers_have_no_jitter() {
+        let hour =
+            |tried: i64| -> Vec<Pulse> { (0..tried).map(|i| pulse(i, Lost, Ms(9.0))).collect() };
+        assert!(summary(&hour(20), true).jitter.is_empty());
+        assert_eq!(summary(&hour(21), true).jitter, [[None, None, Some(0.0)]]);
+    }
+
+    #[test]
+    fn only_watched_time_counts() {
+        let ok = |m| pulse(m, Ms(1.0), Ms(1.0));
+        let away = |m| pulse(m, Ms(1.0), NotTried);
+        assert_eq!(summary(&[away(0), away(1)], true).watched_ms, 0);
+        // Three minutes, a night without the computer, then a short rest for a check.
+        let watched = summary(&[ok(0), ok(1), ok(2), ok(600), ok(603)], true).watched_ms;
+        assert_eq!(watched, 7 * MINUTE);
     }
 }

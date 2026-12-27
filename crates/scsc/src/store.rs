@@ -30,9 +30,20 @@ pub const DEFAULT_MAX_BYTES: u64 = 100_000_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Entry N brings a file from version N to N + 1. Only ever append here.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 /// The first version with the table `settings`.
 const WITH_SETTINGS: i64 = 2;
+
+/// The ping to the router under load, apart for each direction. Before, both directions shared
+/// one median. It stays only where a single direction was measured; else nobody can tell what
+/// it stands for.
+const SCHEMA_V3: &str = "
+ALTER TABLE measurements ADD COLUMN gateway_loaded_ping_up_ms REAL;
+UPDATE measurements SET
+    gateway_loaded_ping_up_ms = CASE WHEN download_mbps IS NULL THEN gateway_loaded_ping_ms END,
+    gateway_loaded_ping_ms = CASE WHEN upload_mbps IS NULL THEN gateway_loaded_ping_ms END
+WHERE gateway_loaded_ping_ms IS NOT NULL;
+";
 
 const SCHEMA_V2: &str =
     "CREATE TABLE settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;";
@@ -221,7 +232,7 @@ impl Db {
         let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         match schema_version(&conn, path)? {
             0 => Ok(None),
-            // Older versions lack nothing that reading needs.
+            // Reading copes with what older versions lack.
             version => Ok(Some(Self {
                 conn,
                 path: path.into(),
@@ -838,6 +849,10 @@ fn columns(m: &Measurement) -> Vec<(&'static str, Value)> {
         ("gateway_jitter_ms", real(m.gateway_jitter_ms)),
         ("gateway_loss_pct", real(m.gateway_loss_pct)),
         ("gateway_loaded_ping_ms", real(m.gateway_loaded_ping_ms)),
+        (
+            "gateway_loaded_ping_up_ms",
+            real(m.gateway_loaded_ping_up_ms),
+        ),
         ("isp_hop_ping_ms", real(m.isp_hop_ping_ms)),
         ("isp_hop_jitter_ms", real(m.isp_hop_jitter_ms)),
         ("isp_hop_loss_pct", real(m.isp_hop_loss_pct)),
@@ -869,6 +884,11 @@ fn columns(m: &Measurement) -> Vec<(&'static str, Value)> {
 }
 
 fn read_measurement(r: &Row<'_>) -> rusqlite::Result<Measurement> {
+    // A file of an older version that is only read has one value for both directions.
+    let (router_down, router_up) = match r.get("gateway_loaded_ping_up_ms") {
+        Err(rusqlite::Error::InvalidColumnName(_)) => (None, None),
+        up => (r.get("gateway_loaded_ping_ms")?, up?),
+    };
     Ok(Measurement {
         id: r.get("id")?,
         started_at_ms: r.get("started_at_ms")?,
@@ -905,7 +925,8 @@ fn read_measurement(r: &Row<'_>) -> rusqlite::Result<Measurement> {
         gateway_ping_ms: r.get("gateway_ping_ms")?,
         gateway_jitter_ms: r.get("gateway_jitter_ms")?,
         gateway_loss_pct: r.get("gateway_loss_pct")?,
-        gateway_loaded_ping_ms: r.get("gateway_loaded_ping_ms")?,
+        gateway_loaded_ping_ms: router_down,
+        gateway_loaded_ping_up_ms: router_up,
         isp_hop_ping_ms: r.get("isp_hop_ping_ms")?,
         isp_hop_jitter_ms: r.get("isp_hop_jitter_ms")?,
         isp_hop_loss_pct: r.get("isp_hop_loss_pct")?,
@@ -1513,6 +1534,48 @@ mod tests {
         assert_eq!(store.pragma("freelist_count").unwrap(), 0);
     }
 
+    /// A check as version 2 and older wrote it: one router ping for both directions.
+    fn insert_old(conn: &Connection, at_ms: i64, down: Option<f64>, up: Option<f64>) {
+        conn.execute(
+            "INSERT INTO measurements (started_at_ms, finished_at_ms, utc_offset_min, status,
+             hostname, os, conn_type, vpn_active, under_load, gateway_loaded_ping_ms,
+             download_mbps, upload_mbps)
+             VALUES (?1, ?1, 0, 'ok', 'desk', 'linux', 'wifi', 0, 0, 7.5, ?2, ?3)",
+            (at_ms, down, up),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_router_ping_of_both_directions_is_not_taken_for_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..2] {
+            conn.execute_batch(step).unwrap();
+        }
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        insert_old(&conn, 1, Some(90.0), Some(20.0));
+        insert_old(&conn, 2, Some(90.0), None);
+        insert_old(&conn, 3, None, Some(20.0));
+        drop(conn);
+        let router = |checks: Vec<Measurement>| -> Vec<_> {
+            let both = |m: &Measurement| (m.gateway_loaded_ping_ms, m.gateway_loaded_ping_up_ms);
+            checks.iter().map(both).collect()
+        };
+        let old = Db::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(router(old.range(None, None).unwrap()), [(None, None); 3]);
+        assert!(old.last().unwrap().is_some());
+        drop(old);
+        let store = Store::open(&path, NO_LIMIT).unwrap();
+        assert_eq!(
+            router(store.range(None, None).unwrap()),
+            [(None, None), (Some(7.5), None), (None, Some(7.5))]
+        );
+    }
+
     #[test]
     fn database_without_settings_is_readable_and_gets_them_when_opened() {
         let dir = tempfile::tempdir().unwrap();
@@ -1522,7 +1585,7 @@ mod tests {
         conn.pragma_update(None, "application_id", APPLICATION_ID)
             .unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
-        insert_one(&conn, &full(5)).unwrap();
+        insert_old(&conn, 5, Some(1.0), Some(1.0));
         drop(conn);
         let old = Db::open_read_only(&path).unwrap().unwrap().info().unwrap();
         assert_eq!((old.count, old.max_bytes), (1, DEFAULT_MAX_BYTES));

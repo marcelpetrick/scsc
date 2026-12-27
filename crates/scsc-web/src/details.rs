@@ -84,12 +84,20 @@ pub fn check_tip(m: &Measurement, slow: (bool, bool), off: Offset) -> Tip {
 
 /// Several checks that the chart shows as one. Medians without checks under load.
 pub fn bucket_tip(checks: &[&Measurement], from: i64, to: i64, off: Offset) -> Tip {
+    let busy = checks.iter().filter(|m| m.under_load).count();
+    let calm = checks.len() - busy;
     let lines = TIP_LINES
         .iter()
         .filter_map(|(key, label, metric, unit)| {
             let s = Spread::of(checks.iter().filter_map(|m| metric.of_idle(m)))?;
+            // Some checks lack this value, and the note below names all of them.
+            let few = if s.count < calm {
+                format!(", from {}", s.count)
+            } else {
+                String::new()
+            };
             let value = format!(
-                "{} {unit} ({} to {})",
+                "{} {unit} ({} to {}{few})",
                 number(s.median),
                 number(s.p10),
                 number(s.p90)
@@ -97,11 +105,7 @@ pub fn bucket_tip(checks: &[&Measurement], from: i64, to: i64, off: Offset) -> T
             Some(Line { key, value, label })
         })
         .collect();
-    let busy = checks.iter().filter(|m| m.under_load).count();
-    let mut notes = vec![format!(
-        "Median (10 % to 90 %) of {} checks",
-        checks.len() - busy
-    )];
+    let mut notes = vec![format!("Median (10 % to 90 %) of {calm} checks")];
     if busy > 0 {
         notes.push(format!("{busy} more while the computer was busy"));
     }
@@ -271,8 +275,12 @@ fn ping_rows(m: &Measurement) -> Vec<(&'static str, String)> {
         ("Loss", value(m.packet_loss_pct, "%")),
         ("Router ping", value(m.gateway_ping_ms, "ms")),
         (
-            "Router ping under load",
+            "Router ping while downloading",
             value(m.gateway_loaded_ping_ms, "ms"),
+        ),
+        (
+            "Router ping while uploading",
+            value(m.gateway_loaded_ping_up_ms, "ms"),
         ),
         ("Router jitter", value(m.gateway_jitter_ms, "ms")),
         ("Router loss", value(m.gateway_loss_pct, "%")),

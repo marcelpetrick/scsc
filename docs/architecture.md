@@ -35,6 +35,21 @@ Each check pings three points at the same time: the own router, the first public
 
 Between the hourly checks, one ping a minute goes to the same three points, with a fixed address as the point in the internet: 1.1.1.1, or 2606:4700:4700::1111 where there is only IPv6. It finds short outages and spikes that an hourly check cannot see. The second within the minute varies. The watch pauses while a check runs, because the check itself delays pings. When old checks are deleted, the pings from before the oldest remaining check go with them.
 
+The server sums the pings up for the page. The buckets of the chart get wider with the chosen time, so nothing is judged by them. The jitter comes from the single pings of each clock hour (mean difference of neighbours, at least 20 of them), and the same pings give the same answer for every chosen time. The answer also says how long the internet was really watched, because "no outage" means nothing for a time without pings.
+
+## What the dashboard may say
+
+The page says "not enough data" or nothing rather than something that may be wrong. The rules are in `scsc_core::analysis`:
+
+- **Like with like.** A connection is its type, its wifi name and its provider. Speeds of two connections are never compared, and a contracted speed counts only for the connections that are ticked in the settings.
+- **The time before.** A check is slow below 70 % (a setting) of the median of its connection in the time before the chosen one, at least 30 days, and only if the usual scatter of that connection does not explain it. The chosen time itself is no reference, because a long slowdown would hide itself. With fewer than 10 earlier checks the page says so. "All" has nothing before it; there the median of the whole time is the reference, and the page names it.
+- **Similar hours.** The last 24 hours and the key numbers are compared with earlier checks at the same hour, one hour more or less, weighted like the hours of the chosen time.
+- **Chance.** A difference is named only if it is sizeable (10 % or more) and a rank test finds it unlikely to be chance (below 1 %, divided by the number of comparisons). Else the text says that the values vary too much. The slowest three hours of the day need at least three days.
+- **Places.** Jitter and loss get a place only if more than half of all bad checks start there, those with an unknown start included, with a clear lead over the second place.
+- **Factors of jitter.** Equal values are never split into two groups. Factors that split the checks in the same way are shown as one. If groups and correlation contradict each other, the factor is left out.
+- **Servers** are compared by their share of the usual speed on the same connection.
+- **Every-minute pings** do not know which connection they used. With a filter for a connection they have no say in where the jitter starts.
+
 ## Dashboard files
 
 `cargo xtask web` writes exactly `index.html`, `style.css`, `scsc_web.js` and `scsc_web_bg.wasm` to `web/dist`. The `scsc` binary embeds these four files and serves them at `/` and by name. The first two are copied from `web/static`.

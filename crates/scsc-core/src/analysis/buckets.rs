@@ -74,6 +74,11 @@ fn weekday_hour(m: &Measurement) -> (usize, usize) {
     (weekday as usize, hour as usize)
 }
 
+/// Number of the local day.
+pub(super) fn local_day(m: &Measurement) -> i64 {
+    (m.started_at_ms + i64::from(m.utc_offset_min) * 60_000).div_euclid(DAY)
+}
+
 pub(super) fn hour_of_day(m: &Measurement) -> usize {
     weekday_hour(m).1
 }

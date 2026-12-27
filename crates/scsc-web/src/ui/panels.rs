@@ -3,19 +3,20 @@
 
 use scsc_core::analysis::*;
 use scsc_core::{ConnType, Measurement, Phase, Status};
+use wasm_bindgen::JsCast;
 use web_sys::{HtmlDialogElement, HtmlElement, HtmlInputElement, HtmlSelectElement};
 
 use super::app::{App, Detail, Samples};
 use super::dom::{self, add, by_id, make, percent, set_attr, set_text, show, with_id};
 use super::net;
-use crate::data::{choices, mostly, page_state};
+use crate::data::{choices, jitter_facts, page_state};
 use crate::details;
 use crate::format::{megabytes, number, value};
 use crate::scale::heat_level;
-use crate::state::{Range, Tab, Theme, more_filters, name_of};
+use crate::state::{Range, Tab, Theme, from_json, more_filters, name_of, to_json};
 use crate::table::{Column, PAGE, connection, page_count};
-use crate::text::{self, JitterFacts, Mood};
-use crate::tiles::{Tone, tiles};
+use crate::text::{self, Mood};
+use crate::tiles::{Shown, Tone, tiles};
 use crate::time;
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -291,23 +292,17 @@ fn headline(app: &App) {
 }
 
 fn render_tiles(app: &App) {
-    let now = app.checks();
-    let mut before: Vec<&Measurement> = Vec::new();
-    if let (Some(from), to) = app.limits() {
-        let length = to.unwrap_or(app.bounds.to as i64) - from;
-        let filter = Filter {
-            from_ms: Some(from - length),
-            to_ms: Some(from - 1),
-            ..app.prefs.filter.clone()
-        };
-        before = app.all.iter().filter(|m| filter.matches(m)).collect();
-    }
-    let list = tiles(
-        &now,
-        &before,
-        app.range_pulses.as_ref(),
-        &app.prefs.settings,
-    );
+    let (Some(down), Some(up)) = (app.summary(Phase::Download), app.summary(Phase::Upload)) else {
+        return;
+    };
+    let list = tiles(&Shown {
+        now: &app.checks(),
+        earlier: app.earlier().as_deref(),
+        speeds: [down, up],
+        pulses: app.range_pulses.as_ref(),
+        span_ms: (app.bounds.to - app.bounds.from) as i64,
+        picked: app.prefs.filter.picks_connection(),
+    });
     with_id("tiles", |parent| {
         dom::clear(parent);
         for tile in list {
@@ -350,10 +345,13 @@ fn pulse_note(app: &App) {
     let f = &app.prefs.filter;
     let filtered = f.any_time() != Filter::default();
     let mut note = String::from("Every minute: one ping to each point, paused during a check.");
-    if filtered {
+    if f.picks_connection() {
         note.push_str(
-            " The filters above, such as provider or network, do not apply to these pings.",
+            " The filters above, such as provider or network, do not apply to these pings, so \
+             they have no say in where the jitter starts.",
         );
+    } else if filtered {
+        note.push_str(" The filters above do not apply to these pings.");
     } else {
         note.push_str(" Only the time applies to these pings, not the other filters.");
     }
@@ -566,18 +564,13 @@ fn jitter(app: &App) {
     let checks = app.checks();
     let set = &app.prefs.settings;
     let own = jitter_origins(&checks, set);
-    let buckets = app.range_pulses.as_ref().map_or(&[][..], |p| &p.buckets);
-    let pulses = pulse_origins(buckets, set);
+    // The pings do not say which connection they used.
+    let picked = app.prefs.filter.picks_connection();
+    let hours = app.range_pulses.as_ref().filter(|_| !picked);
+    let pulses = pulse_origins(hours.map_or(&[], |p| &p.jitter), set);
     let bloat = [Phase::Download, Phase::Upload].map(|p| (p, bufferbloat(&checks, p)));
-    let queue = |b: &Bufferbloat| {
-        b.place == BloatPlace::Line && matches!(b.grade, BloatGrade::Poor | BloatGrade::Bad)
-    };
-    let facts = JitterFacts {
-        conn: mostly(checks.iter().map(|m| m.conn_type)),
-        power_save: mostly(checks.iter().filter_map(|m| m.wifi_power_save)) == Some(true),
-        queue_on_line: bloat.iter().any(|(_, b)| b.as_ref().is_some_and(queue)),
-    };
-    let answer = text::jitter_answer(own.main(), pulses.main(), &facts);
+    let facts = |origin| jitter_facts(&checks, origin, set);
+    let answer = text::jitter_answer(own.main(), pulses.main(), facts);
     set_text("jitter-verdict", &answer.sentence);
     let hint = answer
         .hint
@@ -591,7 +584,9 @@ fn jitter(app: &App) {
             let mut text = format!("{:.0} % of the checks", part * 100.0);
             if pulses.total() > 0 {
                 let part = share(&pulses, origin) * 100.0;
-                text.push_str(&format!(" \u{b7} {part:.0} % of the every-minute pings"));
+                text.push_str(&format!(
+                    " \u{b7} {part:.0} % of the hours watched every minute"
+                ));
             }
             let class = if matches!(origin, Origin::Calm | Origin::Unknown) {
                 "bar calm"
@@ -607,16 +602,7 @@ fn jitter(app: &App) {
             add(list, &make("li", "", &text::bufferbloat(phase, b)));
         }
     });
-    set_text("loss-origin", &loss_text(&loss_origins(&checks)));
-}
-
-fn loss_text(shares: &OriginShares) -> String {
-    match shares.main() {
-        MainOrigin::NotEnoughData => "Not enough checks with loss and a clear start.".into(),
-        MainOrigin::MostlyCalm => "Hardly any check lost pings.".into(),
-        MainOrigin::Mixed => "Loss starts in different places.".into(),
-        MainOrigin::From(o) => format!("Most loss starts here: {}.", text::origin(o)),
-    }
+    set_text("loss-origin", &text::loss(loss_origins(&checks).main()));
 }
 
 /// Apart from the pulses, because it takes the longest and does not depend on them.
@@ -624,15 +610,13 @@ fn factors(app: &App) {
     let report = jitter_factors(&app.checks());
     with_id("factors", |list| {
         dom::clear(list);
-        for f in &report.found {
+        for f in report.found.iter().filter(|f| f.mirrors.is_none()) {
             let strength = format!("strength {:.0} of 100", f.strength * 100.0);
-            let row = bar_row(
-                f.factor.label(),
-                &strength,
-                f.strength,
-                "bar",
-                &text::factor(f),
-            );
+            let mut note = text::factor(f);
+            if let Some(mirrors) = text::mirrors(&report, f.factor) {
+                note = format!("{note} {mirrors}");
+            }
+            let row = bar_row(f.factor.label(), &strength, f.strength, "bar", &note);
             add(list, &row);
         }
     });
@@ -796,11 +780,54 @@ pub fn render_samples(app: &App) {
 pub fn open_settings(app: &App) {
     let set = &app.prefs.settings;
     let speed = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
-    set_input("s-down", &speed(set.contract(Phase::Download)));
-    set_input("s-up", &speed(set.contract(Phase::Upload)));
+    set_input("s-down", &speed(set.contract_mbps(Phase::Download)));
+    set_input("s-up", &speed(set.contract_mbps(Phase::Upload)));
+    contract_choices(app);
     set_input("s-slow", &format!("{:.0}", set.slow_share() * 100.0));
     set_input("s-jitter", &set.jitter_limit().to_string());
     if let Some(dialog) = by_id::<HtmlDialogElement>("settings").filter(|d| !d.open()) {
         let _ = dialog.show_modal();
     }
+}
+
+/// One box for each known connection. The first time the one is chosen that the shown checks
+/// used most: an old provider can have more checks in the whole time.
+fn contract_choices(app: &App) {
+    let chosen = &app.prefs.settings.contract_for;
+    let mut known = connections(&app.all.iter().collect::<Vec<_>>());
+    let current = connections(&app.checks());
+    let gone = chosen.iter().filter(|c| !known.contains(c)).cloned();
+    known.extend(gone.collect::<Vec<_>>());
+    with_id("s-for", |list| {
+        dom::clear(list);
+        for (i, connection) in known.iter().enumerate() {
+            let on = chosen.contains(connection)
+                || (chosen.is_empty() && current.first() == Some(connection));
+            let label = make("label", "check", "");
+            let input = make("input", "", "");
+            set_attr(&input, "type", "checkbox");
+            set_attr(&input, "data-testid", &format!("s-for-{i}"));
+            set_attr(&input, "value", &to_json(connection));
+            if on {
+                set_attr(&input, "checked", "");
+            }
+            add(&label, &input);
+            add(&label, &make("span", "", &text::connection(connection)));
+            add(list, &label);
+        }
+    });
+}
+
+/// The connections whose box is ticked.
+pub fn contract_chosen() -> Vec<Connection> {
+    let Some(list) = by_id::<HtmlElement>("s-for") else {
+        return Vec::new();
+    };
+    let labels = list.children();
+    (0..labels.length())
+        .filter_map(|i| labels.item(i)?.first_element_child())
+        .filter_map(|e| e.dyn_into::<HtmlInputElement>().ok())
+        .filter(HtmlInputElement::checked)
+        .filter_map(|input| from_json(&input.value()))
+        .collect()
 }

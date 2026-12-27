@@ -65,6 +65,13 @@ const CHARTS: [Chart; 5] = [
         at_least: 5.0,
     },
 ];
+
+/// The three points of the path are often equally jittery, and then the last line would
+/// hide the others. So a line is wider than those drawn over it, and its edges stay visible.
+fn path_width(nth: usize) -> f64 {
+    6.0 - 2.0 * nth as f64
+}
+
 pub const PULSES: &str = "c-pulse";
 pub const OVERVIEW: &str = "c-overview";
 
@@ -355,10 +362,12 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
     plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
     let by_server = app.prefs.color_by.filter(|_| speed);
     plot.clipped(0.0, || {
-        for (_, color, segments) in &drawn {
+        for (nth, (_, color, segments)) in drawn.iter().enumerate() {
             // Colour means the server then, so the lines step back.
             let (color, width) = if by_server.is_some() {
                 ("axis", 1.5)
+            } else if chart.id == "c-path" {
+                (*color, path_width(nth))
             } else {
                 (*color, 2.0)
             };
@@ -578,6 +587,8 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
         bucket_ms: time::MINUTE,
         buckets: Vec::new(),
         outages: Vec::new(),
+        jitter: Vec::new(),
+        watched_ms: 0,
     };
     let pulses = app.pulses().unwrap_or(&empty);
     let (top, ticks) = nice_axis(axis_limit(&pulses::heights(pulses, view), 10.0), 4);
@@ -594,7 +605,7 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
                 .fill_rect(x(from), TOP, (x(to) - x(from)).max(3.0), plot.h);
         }
         plot.ctx.set_global_alpha(1.0);
-        for (color, pick) in PULSE_LINES {
+        for (nth, (color, pick)) in PULSE_LINES.into_iter().enumerate() {
             for line in pulses::lines(pulses, pick) {
                 let stops: Vec<Stop> = line
                     .iter()
@@ -606,7 +617,7 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
                         slow: false,
                     })
                     .collect();
-                plot.band_and_line(&stops, view, top, color, 2.0);
+                plot.band_and_line(&stops, view, top, color, path_width(nth));
             }
         }
         for b in pulses.buckets.iter().filter(|b| b.internet.lost > 0) {

@@ -20,13 +20,34 @@ pub fn median(values: impl IntoIterator<Item = f64>) -> Option<f64> {
     percentile(&sorted(values), 0.5)
 }
 
+/// Median where some values count more than others. Between two halves of the same weight it
+/// is the middle of both neighbours, as with the plain median.
+pub fn weighted_median(values: impl IntoIterator<Item = (f64, f64)>) -> Option<f64> {
+    let mut v: Vec<(f64, f64)> = values.into_iter().filter(|v| v.1 > 0.0).collect();
+    v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let half = v.iter().map(|(_, w)| w).sum::<f64>() / 2.0;
+    let slack = half * 1e-9;
+    let mut sum = 0.0;
+    for (i, (value, weight)) in v.iter().enumerate() {
+        sum += weight;
+        if sum > half + slack {
+            return Some(*value);
+        }
+        if sum >= half - slack {
+            let next = v.get(i + 1).map_or(*value, |n| n.0);
+            return Some((value + next) / 2.0);
+        }
+    }
+    None
+}
+
 pub fn mean(values: impl IntoIterator<Item = f64>) -> Option<f64> {
     let (mut sum, mut count) = (0.0, 0_usize);
     for v in values.into_iter().filter(|v| v.is_finite()) {
         sum += v;
         count += 1;
     }
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 /// Where the middle of a group of values is and how far most of them scatter.
@@ -52,7 +73,7 @@ impl Spread {
 
 /// Change in percent. `None` when there is nothing to compare with.
 pub fn change_pct(now: f64, before: f64) -> Option<f64> {
-    (before > 0.0).then(|| (now / before - 1.0) * 100.0)
+    (before > 0.0).then_some((now / before - 1.0) * 100.0)
 }
 
 /// Ranks from 1 on; equal values share the mean of their ranks. Also gives the sum of

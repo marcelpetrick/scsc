@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Metric, Spread, change_pct, kruskal_wallis, median};
+use super::connection::by_connection;
+use super::{Metric, Spread, kruskal_wallis, median};
 use crate::{Measurement, Phase};
 
 /// Servers with fewer checks are shown but not compared.
@@ -19,7 +20,8 @@ pub struct ServerStat {
     pub spread: Spread,
     /// Median idle ping; only for downloads, because the ping goes to that server.
     pub ping_ms: Option<f64>,
-    /// Median against the median of the checks on all servers.
+    /// Against the usual speed of the servers on the same connections. `None` when there is
+    /// no connection with enough checks of this and of another server.
     pub diff_pct: Option<f64>,
 }
 
@@ -40,6 +42,7 @@ pub enum ServerVerdict {
 pub struct ServerReport {
     /// Fastest first.
     pub rows: Vec<ServerStat>,
+    /// Median of all checks; `None` with several connections, where it means nothing.
     pub overall_mbps: Option<f64>,
     pub verdict: ServerVerdict,
 }
@@ -50,14 +53,46 @@ struct Group {
     pings: Vec<f64>,
 }
 
+type Speeds<'a> = BTreeMap<&'a str, Vec<f64>>;
+
+/// Speeds as shares of what the servers usually reach on the same connection. Only
+/// connections with at least two servers to compare count: a server that was only used at
+/// home and one that was only used at work differ by the line.
+fn relative<'a>(checks: &[&'a Measurement], phase: Phase) -> Speeds<'a> {
+    let mut shares = Speeds::new();
+    for connection in by_connection(checks, Metric::speed(phase)) {
+        let mut servers = Speeds::new();
+        for (m, mbps) in connection {
+            if let Some(server) = server(m, phase) {
+                servers.entry(server).or_default().push(mbps);
+            }
+        }
+        servers.retain(|_, speeds| speeds.len() >= MIN_SERVER_CHECKS);
+        // Each server has the same weight, however often it was used.
+        let usual = median(servers.values().filter_map(|s| median(s.iter().copied())));
+        let Some(usual) = usual.filter(|v| *v > 0.0 && servers.len() >= 2) else {
+            continue;
+        };
+        for (server, speeds) in servers {
+            let own = shares.entry(server).or_default();
+            own.extend(speeds.iter().map(|v| v / usual));
+        }
+    }
+    shares
+}
+
+fn server(m: &Measurement, phase: Phase) -> Option<&str> {
+    match phase {
+        Phase::Download => m.download_server.as_deref(),
+        Phase::Upload => m.upload_server.as_deref(),
+    }
+}
+
 pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
+    let metric = Metric::speed(phase);
     let mut groups: BTreeMap<&str, Group> = BTreeMap::new();
     for m in checks {
-        let server = match phase {
-            Phase::Download => m.download_server.as_deref(),
-            Phase::Upload => m.upload_server.as_deref(),
-        };
-        let (Some(server), Some(mbps)) = (server, Metric::speed(phase).of_idle(m)) else {
+        let (Some(server), Some(mbps)) = (server(m, phase), metric.of_idle(m)) else {
             continue;
         };
         let group = groups.entry(server).or_default();
@@ -66,36 +101,43 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
             group.pings.extend(Metric::Ping.of(m));
         }
     }
-    let overall_mbps = median(groups.values().flat_map(|g| g.speeds.iter().copied()));
-    let verdict = compare(&groups);
+    let shares = relative(checks, phase);
+    let single = by_connection(checks, metric).len() == 1;
+    let speeds = groups.values().flat_map(|g| g.speeds.iter().copied());
+    let overall_mbps = median(speeds).filter(|_| single);
     let mut rows: Vec<ServerStat> = groups
         .into_iter()
         .filter_map(|(name, group)| {
             let spread = Spread::of(group.speeds)?;
+            let share = shares.get(name).and_then(|s| median(s.iter().copied()));
             Some(ServerStat {
                 name: name.to_string(),
                 spread,
                 ping_ms: median(group.pings),
-                diff_pct: overall_mbps.and_then(|all| change_pct(spread.median, all)),
+                diff_pct: share.map(|s| (s - 1.0) * 100.0),
             })
         })
         .collect();
-    rows.sort_by(|a, b| b.spread.median.total_cmp(&a.spread.median));
+    // Servers that can be compared come first.
+    let rank = |r: &ServerStat| (r.diff_pct.unwrap_or(f64::NEG_INFINITY), r.spread.median);
+    rows.sort_by(|a, b| {
+        let (a, b) = (rank(a), rank(b));
+        b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1))
+    });
     ServerReport {
         rows,
         overall_mbps,
-        verdict,
+        verdict: compare(&shares),
     }
 }
 
 /// First asks whether the servers differ at all, then looks for the pair with the largest
 /// gap that is clear by itself. The limit for a pair is divided by the number of pairs,
 /// because among many pairs some differ by chance.
-fn compare(groups: &BTreeMap<&str, Group>) -> ServerVerdict {
-    let mut known: Vec<(&str, f64, &Vec<f64>)> = groups
+fn compare(shares: &Speeds) -> ServerVerdict {
+    let mut known: Vec<(&str, f64, &Vec<f64>)> = shares
         .iter()
-        .filter(|(_, g)| g.speeds.len() >= MIN_SERVER_CHECKS)
-        .filter_map(|(name, g)| Some((*name, median(g.speeds.iter().copied())?, &g.speeds)))
+        .filter_map(|(name, s)| Some((*name, median(s.iter().copied())?, s)))
         .collect();
     if known.len() < 2 {
         return ServerVerdict::NotEnoughData;

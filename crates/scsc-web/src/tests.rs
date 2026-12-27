@@ -3,7 +3,7 @@ use scsc_core::analysis::*;
 use scsc_core::{ApiPulses, ConnType, Measurement, Outage, Phase, PulseBucket, PulseStats, Status};
 
 use crate::csv;
-use crate::data::{choices, merge, mostly};
+use crate::data::{choices, jitter_facts, merge, mostly};
 use crate::details;
 use crate::format as f;
 use crate::pulses;
@@ -15,7 +15,7 @@ use crate::series::{
 use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters};
 use crate::table::{Column, Table, page_count};
 use crate::text;
-use crate::tiles::{Tone, tiles};
+use crate::tiles::{Shown, Tile, Tone, tiles};
 use crate::time::{self, HOUR, MINUTE};
 use crate::view::{Part, Window, overview_drag, overview_part, pinch};
 
@@ -238,17 +238,14 @@ fn numbers_are_short_and_missing_is_a_dash() {
 }
 
 /// The verdict against a contract of 100 Mbit/s.
-fn against_100(m: &Measurement) -> Option<Speed> {
+fn against_100(m: &Measurement) -> Option<bool> {
     let set = Settings {
         contract_down_mbps: Some(100.0),
+        contract_for: vec![Connection::of(m)],
         ..Settings::default()
     };
-    judge(
-        m,
-        Phase::Download,
-        &References::of(&[], Phase::Download, &set),
-        &set,
-    )
+    let usual = References::of(&[m], None, Phase::Download, &set);
+    is_slow(m, Phase::Download, &usual, &set)
 }
 
 fn series(values: &[(i64, Option<f64>)]) -> Vec<Point> {
@@ -403,7 +400,7 @@ fn cable(isp: &str) -> Connection {
 
 fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
     Some(LastDay {
-        connection: (kind == ReferenceKind::Median).then(|| cable("Net A")),
+        connection: cable("Net A"),
         recent: Spread {
             count: 24,
             median,
@@ -411,7 +408,7 @@ fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
             p90: median,
         },
         base: Reference { mbps: base, kind },
-        trend: Trend::of(median, base, &Settings::default()),
+        trend: Trend::of(median, base, true, &Settings::default()),
     })
 }
 
@@ -426,18 +423,18 @@ fn the_headline_answers_in_plain_words() {
     assert_eq!(mood, text::Mood::Bad);
     assert_eq!(
         line,
-        "Download is slower than usual: 61 of 94 Mbit/s in the last 24 h. Upload is as usual: 41 Mbit/s.|Compared with the 30 days before on the same connection (Cable, Net A)."
+        "Download is slower than usual: 61 of 94 Mbit/s in the last 24 h. Upload is as usual: 41 Mbit/s.|Compared with similar hours of the 30 days before on the same connection (Cable, Net A)."
     );
     let (mood, line) = say(last(93.0, 94.0, usual), last(41.0, 40.0, usual), true);
     assert_eq!(mood, text::Mood::Good);
     assert_eq!(
         line,
-        "Download and upload are as fast as usual: 93 and 41 Mbit/s in the last 24 h.|Compared with the 30 days before on the same connection (Cable, Net A)."
+        "Download and upload are as fast as usual: 93 and 41 Mbit/s in the last 24 h.|Compared with similar hours of the 30 days before on the same connection (Cable, Net A)."
     );
     let (_, line) = say(last(61.0, 100.0, ReferenceKind::Contract), None, false);
     assert_eq!(
         line,
-        "Download is below the contracted speed: 61 of 100 Mbit/s in the last 24 h of the chosen time. Upload: not enough data.|"
+        "Download is below the contracted speed: 61 of 100 Mbit/s in the last 24 h of the chosen time. Upload: not enough data.|Compared with the contract for Cable, Net A."
     );
     let (mood, line) = say(None, None, true);
     assert_eq!(mood, text::Mood::Unknown);
@@ -446,14 +443,14 @@ fn the_headline_answers_in_plain_words() {
         "{line}"
     );
     let mut other = last(41.0, 40.0, usual).unwrap();
-    other.connection = Some(Connection {
+    other.connection = Connection {
         conn_type: ConnType::Wifi,
         isp: None,
         network: Some("Home".into()),
-    });
+    };
     let (_, line) = say(last(93.0, 94.0, usual), Some(other), true);
     assert!(
-        line.ends_with("(Cable, Net A; Wifi Home, provider not known)."),
+        line.contains("(Cable, Net A). ") && line.ends_with("(Wifi Home, provider not known)."),
         "{line}"
     );
 }
@@ -481,7 +478,7 @@ fn the_jitter_text_gives_an_origin_and_a_hint() {
         queue_on_line: false,
     };
     let home = MainOrigin::From(Origin::HomeNetwork);
-    let answer = text::jitter_answer(home, MainOrigin::NotEnoughData, &wifi);
+    let answer = text::jitter_answer(home, MainOrigin::NotEnoughData, |_| wifi);
     assert!(answer.sentence.contains("home network"));
     let hint = answer.hint.unwrap();
     assert!(
@@ -494,14 +491,14 @@ fn the_jitter_text_gives_an_origin_and_a_hint() {
         queue_on_line: true,
         ..wifi
     };
-    let answer = text::jitter_answer(MainOrigin::NotEnoughData, line, &queue);
+    let answer = text::jitter_answer(MainOrigin::NotEnoughData, line, |_| queue);
     assert!(
         answer.sentence.contains("line of the provider"),
         "{}",
         answer.sentence
     );
     assert!(answer.hint.unwrap().contains("queue"));
-    let split = text::jitter_answer(home, line, &wifi);
+    let split = text::jitter_answer(home, line, |_| wifi);
     assert!(
         split.sentence.contains("every-minute pings point to"),
         "{}",
@@ -522,6 +519,7 @@ fn factors_never_claim_a_cause() {
         chance: 0.001,
         worse: side("low", 12.0),
         better: side("high", 3.0),
+        mirrors: None,
     };
     let line = text::factor(&f);
     assert_eq!(
@@ -572,14 +570,28 @@ fn hourly(from: i64, n: i64, down: f64, jitter: f64) -> Vec<Measurement> {
         .collect()
 }
 
+/// The tiles of a time of one day; `earlier` is what came before it.
+fn tiles_of(now: &[Measurement], earlier: Option<&[Measurement]>) -> Vec<Tile> {
+    let now: Vec<&Measurement> = now.iter().collect();
+    let earlier: Option<Vec<&Measurement>> = earlier.map(|e| e.iter().collect());
+    let earlier = earlier.as_deref();
+    let set = Settings::default();
+    let of = |phase| summarize(&now, earlier, phase, &set);
+    tiles(&Shown {
+        now: &now,
+        earlier,
+        speeds: [&of(Phase::Download), &of(Phase::Upload)],
+        pulses: None,
+        span_ms: 24 * HOUR,
+        picked: false,
+    })
+}
+
 #[test]
 fn tiles_show_the_change_and_whether_it_is_good() {
-    let (now, before) = (
-        hourly(MONDAY, 6, 60.0, 2.0),
-        hourly(MONDAY - 9 * HOUR, 6, 100.0, 4.0),
-    );
-    let (now, before): (Vec<_>, Vec<_>) = (now.iter().collect(), before.iter().collect());
-    let t = tiles(&now, &before, None, &Settings::default());
+    let now = hourly(MONDAY, 6, 60.0, 2.0);
+    let before = hourly(MONDAY - 48 * HOUR, 48, 100.0, 4.0);
+    let t = tiles_of(&now, Some(&before));
     let ids: Vec<&str> = t.iter().map(|t| t.id).collect();
     assert_eq!(
         ids,
@@ -592,34 +604,29 @@ fn tiles_show_the_change_and_whether_it_is_good() {
         ("", "not measured")
     );
     assert_eq!(t[3].tone, Tone::Good, "less jitter is better");
-    assert_eq!(t[4].value, "0 / ?");
-    assert!(t[4].note.contains("0 / ? % in the time before"));
-    let alone = tiles(&now, &[], None, &Settings::default());
-    assert!(
-        alone[0].note.contains("too little earlier data")
-            && alone[4].note.contains("too little earlier data")
+    assert_eq!(t[4].value, "100 / ?", "a slow time does not hide itself");
+    assert!(t[4].note.contains("usually 0 / ? %"), "{}", t[4].note);
+    let alone = tiles_of(&now, Some(&[]));
+    assert!(alone[0].note.contains("too little earlier data"));
+    assert_eq!(alone[4].value, "");
+    assert!(alone[4].note.contains("no earlier data to compare"));
+    let all = tiles_of(&before, None);
+    assert_eq!(all[0].note, "median of the whole time");
+    assert_eq!(
+        (all[4].value.as_str(), all[4].note.as_str()),
+        ("0 / ?", "download / upload")
     );
     // The same speeds at two places, only the mixture changed.
     let mixed = |home: i64, office: i64| -> Vec<Measurement> {
         let mut all = hourly(MONDAY, home, 100.0, 2.0);
-        all.extend(
-            hourly(MONDAY + 24 * HOUR, office, 500.0, 2.0)
-                .into_iter()
-                .map(|mut m| {
-                    m.isp = Some("Office Net".into());
-                    m
-                }),
-        );
+        let mut there = hourly(MONDAY + 48 * HOUR, office, 500.0, 2.0);
+        for m in &mut there {
+            m.isp = Some("Office Net".into());
+        }
+        all.append(&mut there);
         all
     };
-    let (home, office) = (mixed(20, 5), mixed(5, 20));
-    let refs = |all: &'static [Measurement]| all.iter().collect::<Vec<_>>();
-    let moved = tiles(
-        &refs(office.leak()),
-        &refs(home.leak()),
-        None,
-        &Settings::default(),
-    );
+    let moved = tiles_of(&mixed(5, 20), Some(&mixed(50, 40)));
     assert_eq!(
         (moved[0].value.as_str(), moved[0].tone),
         ("500", Tone::Neutral)
@@ -630,12 +637,24 @@ fn tiles_show_the_change_and_whether_it_is_good() {
         moved[0].note
     );
     assert_eq!(moved[4].value, "0 / ?");
-    let same = tiles(&now, &now, None, &Settings::default());
-    assert!(same[0].note.contains("as in the time before"));
     assert_eq!(
-        tiles(&[], &[], None, &Settings::default())[4].note,
-        "not enough data"
+        tiles_of(&[], Some(&[]))[4].note,
+        "not enough data in the chosen time"
     );
+    // Six checks between 20 and 60 against a time that went from 20 to 90: can be chance.
+    let spread = |from: i64, n: i64, step: f64| {
+        let mut checks = hourly(from, n, 0.0, 2.0);
+        for (i, m) in checks.iter_mut().enumerate() {
+            m.download_mbps = Some(20.0 + step * i as f64);
+        }
+        checks
+    };
+    let wide = tiles_of(
+        &spread(MONDAY, 6, 8.0),
+        Some(&spread(MONDAY - 48 * HOUR, 48, 1.5)),
+    );
+    assert_eq!(wide[0].tone, Tone::Neutral);
+    assert!(wide[0].note.contains("varies too much"), "{}", wide[0].note);
 }
 
 fn stats(sent: u32, lost: u32, median: Option<f64>) -> PulseStats {
@@ -678,26 +697,50 @@ fn some_pulses() -> ApiPulses {
             pulse(30, ok()),
         ],
         outages: vec![outage(Some(true)), outage(Some(false)), outage(None)],
+        jitter: Vec::new(),
+        watched_ms: 3 * HOUR,
     }
 }
 
 #[test]
-fn the_outage_tile_says_about() {
-    let tile = |p: Option<&ApiPulses>| tiles(&[], &[], p, &Settings::default()).remove(5);
-    assert_eq!(tile(None).value, "");
+fn the_outage_tile_says_how_long_it_watched() {
+    let day = summarize(&[], None, Phase::Download, &Settings::default());
+    let tile = |pulses: Option<&ApiPulses>, picked| {
+        tiles(&Shown {
+            now: &[],
+            earlier: None,
+            speeds: [&day, &day],
+            pulses,
+            span_ms: 7 * 24 * HOUR,
+            picked,
+        })
+        .remove(5)
+    };
+    assert_eq!(tile(None, false).value, "");
     let mut p = some_pulses();
-    let t = tile(Some(&p));
+    let t = tile(Some(&p), false);
     assert_eq!((t.value.as_str(), t.tone), ("3", Tone::Bad));
     assert_eq!(
         t.note,
-        "about 9 min in total: 1 in the home network, 1 at the provider or beyond, 1 at an unknown place"
+        "about 9 min in 3 h watched of 7 d: 1 in the home network, 1 at the provider or beyond, \
+         1 at an unknown place"
     );
     p.outages.clear();
-    assert_eq!(tile(Some(&p)).value, "0");
-    p.buckets.clear();
-    assert!(
-        tile(Some(&p)).note.contains("no every-minute pings"),
-        "no data is not zero"
+    let t = tile(Some(&p), true);
+    assert_eq!((t.value.as_str(), t.tone), ("0", Tone::Neutral));
+    assert_eq!(t.note, "in 3 h watched of 7 d, all connections");
+    p.watched_ms = 7 * 24 * HOUR + MINUTE;
+    let t = tile(Some(&p), false);
+    assert_eq!(
+        (t.note.as_str(), t.tone),
+        ("in 7 d watched of 7 d", Tone::Good)
+    );
+    // Only the router was pinged.
+    p.watched_ms = 0;
+    let t = tile(Some(&p), false);
+    assert_eq!(
+        (t.value.as_str(), t.note.as_str()),
+        ("", "not watched in this time")
     );
 }
 
@@ -791,6 +834,11 @@ fn a_bucket_tooltip_leaves_busy_checks_out_of_the_median() {
     let tip = details::bucket_tip(&all, MONDAY, MONDAY + 24 * HOUR, &utc);
     assert_eq!(tip.lines[0].value, "50 Mbit/s (50 to 50)");
     assert_eq!(tip.lines.len(), 2, "no line for what was never measured");
+    let mut few = checks.clone();
+    few[1].download_mbps = None;
+    let few: Vec<&Measurement> = few.iter().collect();
+    let tip_of_few = details::bucket_tip(&few, MONDAY, MONDAY + 24 * HOUR, &utc);
+    assert_eq!(tip_of_few.lines[0].value, "50 Mbit/s (50 to 50, from 1)");
     assert_eq!(
         tip.notes[..2],
         [
@@ -898,17 +946,20 @@ fn presets_reach_back_the_right_time() {
 
 #[test]
 fn insights_name_hours_and_the_longest_period() {
-    let hour = HourStat {
-        hour: 20,
+    let hours = SlowHours {
+        from: 19,
+        to: 22,
         share: 0.42,
     };
     let down = PhaseSummary {
         usual: References::default(),
+        measured: 62,
+        usually_slow_pct: Some(8.4),
         share: Share {
             judged: 50,
             slow: 5,
         },
-        slowest_hours: vec![hour],
+        slowest_hours: Some(hours),
         longest_slow: Some(SlowPeriod {
             from_ms: MONDAY,
             to_ms: MONDAY + 4 * HOUR,
@@ -916,18 +967,34 @@ fn insights_name_hours_and_the_longest_period() {
         }),
     };
     let up = PhaseSummary {
+        measured: 3,
         share: Share::default(),
-        slowest_hours: vec![],
+        slowest_hours: None,
         longest_slow: None,
         ..down.clone()
     };
     let lines = text::insights(&down, &up, &utc);
     assert_eq!(
         lines[0],
-        "Download: 5 of 50 checks were slow (10 %). Slowest hours: 20-21 h (42 %) of the reference. \
-         Longest slow period: 4 h from 1 Jan 2024, 00:00 (5 checks)."
+        "Download: 5 of 50 checks were slow (10 %), at these hours usually 8 %. 12 more have too \
+         little to compare with on their connection. Slowest hours: 19 to 22 h, 42 % of the median \
+         of the same day. Longest slow period: 4 h from 1 Jan 2024, 00:00 (5 checks)."
     );
     assert_eq!(lines[1], "Upload: not enough data in the chosen time.");
+    let mut open = PhaseSummary {
+        measured: 168,
+        ..up
+    };
+    let say = |s: &PhaseSummary| text::insights(s, s, &utc).remove(1);
+    assert_eq!(
+        say(&open),
+        "Upload: no earlier data to compare with on the same connection."
+    );
+    open.usual.period = Period::WholeTime;
+    assert_eq!(
+        say(&open),
+        "Upload: not enough data on the same connection."
+    );
 }
 
 #[test]
@@ -935,7 +1002,7 @@ fn every_trend_has_words() {
     let set = Settings::default();
     let say = |median: f64, kind| {
         let day = LastDay {
-            connection: None,
+            connection: cable("Net A"),
             recent: Spread {
                 count: 9,
                 median,
@@ -943,7 +1010,7 @@ fn every_trend_has_words() {
                 p90: median,
             },
             base: Reference { mbps: 100.0, kind },
-            trend: Trend::of(median, 100.0, &set),
+            trend: Trend::of(median, 100.0, true, &set),
         };
         let (mood, line, _) = text::headline(None, Some(&day), true);
         (mood, line)
@@ -1034,7 +1101,8 @@ fn every_origin_has_its_own_hint() {
         power_save: false,
         queue_on_line: false,
     };
-    let hint = |o| text::jitter_answer(MainOrigin::From(o), MainOrigin::NotEnoughData, &cable).hint;
+    let hint =
+        |o| text::jitter_answer(MainOrigin::From(o), MainOrigin::NotEnoughData, |_| cable).hint;
     assert!(hint(Origin::HomeNetwork).unwrap().contains("another cable"));
     assert!(hint(Origin::ProviderLine).unwrap().contains("modem"));
     assert!(
@@ -1044,7 +1112,7 @@ fn every_origin_has_its_own_hint() {
     );
     assert!(hint(Origin::Beyond).unwrap().contains("Nothing at home"));
     assert_eq!(hint(Origin::Unknown), None);
-    let say = |c, p| text::jitter_answer(c, p, &cable).sentence;
+    let say = |c, p| text::jitter_answer(c, p, |_| cable).sentence;
     let home = MainOrigin::From(Origin::HomeNetwork);
     assert!(say(home, home).ends_with("say the same."));
     assert!(say(MainOrigin::Mixed, MainOrigin::MostlyCalm).ends_with("pings are mostly calm."));
@@ -1184,7 +1252,7 @@ fn hints_for_the_line_and_for_a_missing_start() {
         power_save: false,
         queue_on_line: false,
     };
-    let say = |c, p| text::jitter_answer(c, p, &facts);
+    let say = |c, p| text::jitter_answer(c, p, |_| facts);
     let mixed = say(MainOrigin::Mixed, MainOrigin::NotEnoughData);
     assert_eq!(
         mixed.sentence,
@@ -1209,7 +1277,7 @@ fn both_directions_below_the_contract() {
         last(20.0, 40.0, contract).as_ref(),
         true,
     );
-    assert_eq!(basis, "", "a contract holds for every connection");
+    assert_eq!(basis, "Compared with the contract for Cable, Net A.");
     assert_eq!(mood, text::Mood::Bad);
     assert!(
         line.starts_with("Upload is below the contracted speed: 20 of 40"),
@@ -1259,7 +1327,7 @@ fn the_reference_line_names_each_connection() {
     for (i, mbps) in [200.0, 50.0, 90.0, 30.0].into_iter().enumerate() {
         checks.extend(hourly(
             MONDAY + i as i64 * 24 * HOUR,
-            9 - i as i64,
+            19 - i as i64,
             mbps,
             2.0,
         ));
@@ -1268,38 +1336,180 @@ fn the_reference_line_names_each_connection() {
             m.conn_type = ConnType::Ethernet;
         }
     }
-    for m in &mut checks[9..17] {
+    for m in &mut checks[19..37] {
         m.upload_mbps = Some(20.0);
     }
     let all: Vec<&Measurement> = checks.iter().collect();
     let say = |checks: &[&Measurement], set: &Settings| {
-        let of = |phase| References::of(checks, phase, set);
+        let of = |phase| References::of(checks, None, phase, set);
         text::usual_speeds(&of(Phase::Download), &of(Phase::Upload))
     };
     let set = Settings::default();
     assert_eq!(say(&[], &set), None);
-    assert_eq!(say(&all[..9], &set).unwrap(), "Download median: 200");
+    assert_eq!(
+        say(&all[..19], &set).unwrap(),
+        "Download median of the whole time: 200"
+    );
     assert_eq!(
         say(&all, &set).unwrap(),
-        "Median download / upload: 200 / ? with Cable, Net 0; 50 / 20 with Cable, Net 1; \
-         90 / ? with Cable, Net 2; 1 more"
+        "Median download / upload of the whole time: 200 / ? with Cable, Net 0; \
+         50 / 20 with Cable, Net 1; 90 / ? with Cable, Net 2; 1 more"
     );
     let contract = Settings {
         contract_down_mbps: Some(250.0),
-        ..set
+        contract_for: vec![cable("Net 0")],
+        ..Settings::default()
     };
     assert_eq!(
-        say(&all, &contract).unwrap(),
-        "Download contract: 250 \u{b7} Upload median: 20"
+        say(&all[..37], &contract).unwrap(),
+        "Download, median of the whole time: 250 (contract) with Cable, Net 0; \
+         50 with Cable, Net 1 \u{b7} Upload median of the whole time: 20"
     );
-    let upload = Settings {
-        contract_up_mbps: Some(40.0),
-        ..set
-    };
     assert_eq!(
-        say(&all[..17], &upload).unwrap(),
-        "Download medians: 200 with Cable, Net 0; 50 with Cable, Net 1 \u{b7} Upload contract: 40"
+        say(&all[..19], &contract).unwrap(),
+        "Download contract: 250"
     );
+    // The checks before the chosen time say what is usual in it.
+    let before = References::of(&all[..5], Some(&all[5..19]), Phase::Download, &set);
+    assert_eq!(
+        text::usual_speeds(&before, &References::default()).unwrap(),
+        "Download median of the time before: 200"
+    );
+}
+
+#[test]
+fn places_close_to_each_other_are_both_named() {
+    let place = |origin, pct| Place { origin, pct };
+    let both = MainOrigin::Between(
+        place(Origin::ProviderLine, 14.2),
+        place(Origin::HomeNetwork, 13.0),
+    );
+    let none = text::JitterFacts {
+        conn: None,
+        power_save: false,
+        queue_on_line: false,
+    };
+    let say = |main| text::jitter_answer(main, MainOrigin::NotEnoughData, |_| none);
+    assert_eq!(
+        say(both).sentence,
+        "High jitter starts about equally in the line of the provider (14 %) and at home \
+         (13 % of the checks)."
+    );
+    assert_eq!(say(both).hint, None);
+    assert!(
+        say(MainOrigin::MostlyUnknown)
+            .sentence
+            .contains("do not show where")
+    );
+    assert!(text::loss(both).starts_with("Loss starts about equally in the line"));
+    let far = MainOrigin::Between(
+        place(Origin::Beyond, 14.0),
+        place(Origin::ProviderOrBeyond, 13.0),
+    );
+    assert!(text::loss(far).contains("first router (14 %) and at the provider or further out"));
+    let home = MainOrigin::From(Origin::HomeNetwork);
+    assert_eq!(text::loss(home), "Most loss starts in the home network.");
+    for (main, words) in [
+        (MainOrigin::Mixed, "none stands out"),
+        (MainOrigin::MostlyCalm, "Hardly any"),
+        (MainOrigin::MostlyUnknown, "do not show where"),
+        (MainOrigin::NotEnoughData, "Not enough checks"),
+    ] {
+        assert!(text::loss(main).contains(words), "{words}");
+    }
+    let unknown = MainOrigin::Between(place(Origin::Calm, 1.0), place(Origin::Unknown, 1.0));
+    assert!(text::loss(unknown).contains("no clear place"));
+}
+
+#[test]
+fn the_hint_is_about_the_checks_with_that_origin() {
+    // Most checks are calm and on a cable; the jitter is only in the wifi.
+    let mut checks = hourly(MONDAY, 100, 90.0, 1.0);
+    for (i, m) in checks.iter_mut().enumerate() {
+        if i < 60 {
+            m.conn_type = ConnType::Ethernet;
+            m.gateway_jitter_ms = Some(1.0);
+            continue;
+        }
+        m.gateway_jitter_ms = Some(9.0);
+        m.ping_jitter_ms = Some(10.0);
+        m.wifi_power_save = Some(true);
+        m.ping_ms = Some(10.0);
+        m.loaded_ping_up_ms = Some(300.0);
+        m.gateway_ping_ms = Some(1.0);
+        m.gateway_loaded_ping_up_ms = Some(2.0);
+    }
+    let all: Vec<&Measurement> = checks.iter().collect();
+    let set = Settings::default();
+    let facts = |origin| jitter_facts(&all, origin, &set);
+    let answer = text::jitter_answer(
+        jitter_origins(&all, &set).main(),
+        MainOrigin::NotEnoughData,
+        facts,
+    );
+    let hint = answer.hint.unwrap();
+    assert!(
+        hint.contains("Try a network cable") && hint.contains("power saving"),
+        "{hint}"
+    );
+    assert!(facts(Origin::HomeNetwork).queue_on_line);
+    assert_eq!(facts(Origin::Beyond).conn, None);
+    // Only the pings of every minute know the home network: nothing is known about the wifi.
+    let home = MainOrigin::From(Origin::HomeNetwork);
+    let answer = text::jitter_answer(MainOrigin::NotEnoughData, home, |_| facts(Origin::Beyond));
+    assert!(answer.hint.unwrap().contains("wifi and a network cable"));
+}
+
+#[test]
+fn factors_that_cannot_be_told_apart_are_named_together() {
+    let mut checks = hourly(MONDAY, 80, 90.0, 1.0);
+    for (i, m) in checks.iter_mut().enumerate() {
+        let far = i % 3 == 0;
+        m.ping_jitter_ms = Some(if far { 12.0 } else { 2.0 } + (i % 7) as f64 * 0.1);
+        m.wifi_freq_mhz = Some(if far { 2437 } else { 5180 });
+        m.wifi_ap = Some(if far { "aa:01" } else { "aa:02" }.into());
+    }
+    let report = jitter_factors(&checks.iter().collect::<Vec<_>>());
+    let leaders: Vec<&FactorResult> = report
+        .found
+        .iter()
+        .filter(|f| f.mirrors.is_none())
+        .collect();
+    assert_eq!((leaders.len(), report.found.len()), (1, 2));
+    assert_eq!(
+        text::mirrors(&report, leaders[0].factor).unwrap(),
+        "Changes together with: Access point. The data cannot tell which of them counts."
+    );
+    assert_eq!(text::mirrors(&report, Factor::AccessPoint), None);
+}
+
+#[test]
+fn an_unclear_day_is_called_unclear() {
+    let day = |kind| {
+        let mut day = last(45.0, 60.0, kind).unwrap();
+        day.trend = Trend::of(45.0, 60.0, false, &Settings::default());
+        text::headline(Some(&day), last(80.0, 81.0, kind).as_ref(), true)
+    };
+    let (mood, line, _) = day(ReferenceKind::Median);
+    assert_eq!(mood, text::Mood::Unknown);
+    assert_eq!(
+        line,
+        "Download varies too much to say whether it differs from usual: 45, usually 60 Mbit/s in \
+         the last 24 h. Upload is as usual: 80 Mbit/s."
+    );
+    let (_, line, _) = day(ReferenceKind::Contract);
+    assert!(
+        line.contains("with the contracted speed: 45, contract 60 Mbit/s"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_connection_survives_a_form() {
+    use crate::state::{from_json, to_json};
+    let home = cable("Net \"A\"");
+    assert_eq!(from_json(&to_json(&home)), Some(home));
+    assert_eq!(from_json::<Connection>("{"), None);
 }
 
 #[test]

@@ -10,6 +10,7 @@ mod buckets;
 mod connection;
 mod factors;
 mod filter;
+mod hours;
 mod jitter;
 mod servers;
 mod stats;
@@ -18,17 +19,20 @@ mod tests;
 mod verdict;
 
 pub use buckets::{Bucket, bucket_width_ms, by_hour, by_weekday_hour, time_buckets};
-pub use connection::{Connection, Pair, References, Usual, like_with_like};
+pub use connection::{Connection, Pair, Period, References, Usual, connections, like_with_like};
 pub use factors::{Factor, FactorReport, FactorResult, Side, holm, jitter_factors, spearman};
 pub use filter::{Band, Filter, Metric};
+pub use hours::{MIN_EARLIER, Matched};
 pub use jitter::{
     BloatGrade, BloatPlace, Bufferbloat, HIGH_LOSS_PCT, MainOrigin, Origin, OriginShares,
-    OutageSummary, Path, bufferbloat, jitter_origins, loss_origins, outage_length_ms,
+    OutageSummary, Path, Place, bufferbloat, jitter_origins, loss_origins, outage_length_ms,
     outage_summary, pulse_origins,
 };
 pub use servers::{MIN_SERVER_CHECKS, ServerReport, ServerStat, ServerVerdict, by_server};
-pub use stats::{Spread, change_pct, chi_square_tail, kruskal_wallis, mean, median, percentile};
+pub use stats::{
+    Spread, change_pct, chi_square_tail, kruskal_wallis, mean, median, percentile, weighted_median,
+};
 pub use verdict::{
-    HourStat, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind, Settings, Share,
-    SlowPeriod, Speed, Trend, judge, last_day, share_of_slow, summarize,
+    Change, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind, Settings, Share,
+    SlowHours, SlowPeriod, Trend, change, earlier_from, is_slow, last_day, summarize,
 };

@@ -751,7 +751,7 @@ fn rate_after(points: &[Point], from: Duration) -> Option<f64> {
     let end = points.last()?;
     let bytes = end.bytes as f64 - bytes_at(points, from);
     let seconds = end.at.checked_sub(from)?.as_secs_f64();
-    (bytes > 0.0 && seconds > 0.0).then(|| bytes * 8.0 / 1e6 / seconds)
+    (bytes > 0.0 && seconds > 0.0).then_some(bytes * 8.0 / 1e6 / seconds)
 }
 
 /// Bytes moved up to a moment, on a straight line between the two nearest points.

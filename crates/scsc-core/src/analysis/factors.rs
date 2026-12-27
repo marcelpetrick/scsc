@@ -13,6 +13,9 @@ const MIN_PER_GROUP: usize = 10;
 const CHANCE: f64 = 0.05;
 /// With many checks even tiny connections are certain; these are not worth showing.
 const WEAK: f64 = 0.15;
+/// The side with more jitter must have this many times more; else the sentence would name two
+/// equal numbers, or even contradict itself.
+const SIZEABLE: f64 = 1.1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Factor {
@@ -150,6 +153,9 @@ pub struct FactorResult {
     /// Groups with the most and the least jitter. For numbers the "low" and "high" third.
     pub worse: Side,
     pub better: Side,
+    /// A stronger factor that splits the checks in nearly the same way, such as the band and
+    /// the access point: the data cannot tell which of them counts.
+    pub mirrors: Option<Factor>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -160,57 +166,130 @@ pub struct FactorReport {
     pub tested: usize,
 }
 
+/// A factor with the side of each check: true for more jitter, `None` for neither side.
+struct Candidate {
+    result: FactorResult,
+    sides: Vec<Option<bool>>,
+}
+
 pub fn jitter_factors(checks: &[&Measurement]) -> FactorReport {
-    let mut results: Vec<FactorResult> = Factor::ALL
+    let mut all: Vec<Candidate> = Factor::ALL
         .into_iter()
         .filter_map(|f| numbers(f, checks).or_else(|| groups(f, checks)))
         .collect();
-    let tested = results.len();
-    let chances: Vec<f64> = results.iter().map(|r| r.chance).collect();
-    for (result, chance) in results.iter_mut().zip(holm(&chances)) {
-        result.chance = chance;
+    let tested = all.len();
+    let chances: Vec<f64> = all.iter().map(|c| c.result.chance).collect();
+    for (candidate, chance) in all.iter_mut().zip(holm(&chances)) {
+        candidate.result.chance = chance;
     }
-    results.retain(|r| r.chance < CHANCE && r.strength >= WEAK);
-    results.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    all.retain(|c| {
+        let r = &c.result;
+        r.chance < CHANCE && r.strength >= WEAK && r.worse.median_ms > r.better.median_ms * SIZEABLE
+    });
+    all.sort_by(|a, b| b.result.strength.total_cmp(&a.result.strength));
+    for i in 1..all.len() {
+        let (before, rest) = all.split_at_mut(i);
+        let own = &mut rest[0];
+        let leader = before
+            .iter()
+            .find(|c| c.result.mirrors.is_none() && same_split(&c.sides, &own.sides));
+        own.result.mirrors = leader.map(|c| c.result.factor);
+    }
     FactorReport {
-        found: results,
+        found: all.into_iter().map(|c| c.result).collect(),
         tested,
     }
 }
 
-fn numbers(factor: Factor, checks: &[&Measurement]) -> Option<FactorResult> {
-    let mut pairs: Vec<(f64, f64)> = checks
+/// Whether two factors put at least nine of ten checks on the same side. Both sides must
+/// have checks, or else there is nothing that could differ.
+fn same_split(a: &[Option<bool>], b: &[Option<bool>]) -> bool {
+    let both: Vec<(bool, bool)> = a.iter().zip(b).filter_map(|(a, b)| (*a).zip(*b)).collect();
+    let agree = |side| {
+        both.iter()
+            .filter(|(a, b)| *a == side && *b == side)
+            .count()
+    };
+    let on = |side| both.iter().filter(|(a, _)| *a == side).count();
+    [true, false]
+        .into_iter()
+        .all(|side| on(side) >= MIN_PER_GROUP && agree(side) * 10 >= on(side) * 9)
+}
+
+/// The largest value of the low side and the smallest of the high side: about a third each.
+/// Equal values always stay on one side. `None` when all are equal.
+fn cut(sorted: &[f64]) -> Option<(f64, f64)> {
+    let third = (sorted.len() / 3).max(MIN_PER_GROUP);
+    let (low, high) = (
+        *sorted.get(third - 1)?,
+        *sorted.get(sorted.len().checked_sub(third)?)?,
+    );
+    if low < high {
+        return Some((low, high));
+    }
+    // One value fills the middle. It goes to the side that leaves the other one larger.
+    let below = sorted.partition_point(|v| *v < low);
+    let up_to = sorted.partition_point(|v| *v <= low);
+    if below > sorted.len() - up_to {
+        Some((sorted[below - 1], low))
+    } else {
+        Some((low, *sorted.get(up_to)?))
+    }
+}
+
+fn numbers(factor: Factor, checks: &[&Measurement]) -> Option<Candidate> {
+    let values: Vec<Option<(f64, f64)>> = checks
         .iter()
-        .filter_map(|m| Some((factor.number(m)?, Metric::Jitter.of(m)?)))
+        .map(|m| Some((factor.number(m)?, Metric::Jitter.of(m)?)))
         .collect();
+    let pairs: Vec<(f64, f64)> = values.iter().flatten().copied().collect();
     if pairs.len() < 2 * MIN_PER_GROUP {
         return None;
     }
     let rho = spearman(&pairs)?;
     let chance = chi_square_tail(rho * rho * (pairs.len() - 1) as f64, 1);
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let third = (pairs.len() / 3).max(MIN_PER_GROUP);
-    let side = |label: &str, part: &[(f64, f64)]| {
-        let median_ms = median(part.iter().map(|p| p.1))?;
+    let mut sorted: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let (low_to, high_from) = cut(&sorted)?;
+    let is_high = |v: f64| {
+        if v <= low_to {
+            Some(false)
+        } else {
+            (v >= high_from).then_some(true)
+        }
+    };
+    let side = |label: &str, high: bool| {
+        let part = pairs.iter().filter(|p| is_high(p.0) == Some(high));
+        let jitter: Vec<f64> = part.map(|p| p.1).collect();
+        let checks = jitter.len();
         Some(Side {
             label: label.to_string(),
-            median_ms,
-            checks: part.len(),
+            median_ms: median(jitter).filter(|_| checks >= MIN_PER_GROUP)?,
+            checks,
         })
     };
-    let low = side("low", &pairs[..third])?;
-    let high = side("high", &pairs[pairs.len() - third..])?;
+    let nothing = low_to == 0.0 && sorted[0] == 0.0;
+    let low = side(if nothing { "none" } else { "low" }, false)?;
+    let high = side(if nothing { "some" } else { "high" }, true)?;
+    // When the medians point the other way than the correlation, the caller drops it.
     let (worse, better) = if rho > 0.0 { (high, low) } else { (low, high) };
-    Some(FactorResult {
-        factor,
-        strength: rho.abs(),
-        chance,
-        worse,
-        better,
+    let sides = values
+        .iter()
+        .map(|v| Some(is_high(v.as_ref()?.0)? == (rho > 0.0)));
+    Some(Candidate {
+        sides: sides.collect(),
+        result: FactorResult {
+            factor,
+            strength: rho.abs(),
+            chance,
+            worse,
+            better,
+            mirrors: None,
+        },
     })
 }
 
-fn groups(factor: Factor, checks: &[&Measurement]) -> Option<FactorResult> {
+fn groups(factor: Factor, checks: &[&Measurement]) -> Option<Candidate> {
     let mut by_name: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for m in checks {
         if let (Some(name), Some(jitter)) = (factor.group(m), Metric::Jitter.of(m)) {
@@ -237,12 +316,25 @@ fn groups(factor: Factor, checks: &[&Measurement]) -> Option<FactorResult> {
     sides.sort_by(|a, b| a.median_ms.total_cmp(&b.median_ms));
     let better = sides.first()?.clone();
     let worse = sides.last()?.clone();
-    Some(FactorResult {
-        factor,
-        strength,
-        chance,
-        worse,
-        better,
+    let side = |m: &&Measurement| {
+        Metric::Jitter.of(m)?;
+        let name = factor.group(m)?;
+        if name == worse.label {
+            Some(true)
+        } else {
+            (name == better.label).then_some(false)
+        }
+    };
+    Some(Candidate {
+        sides: checks.iter().map(side).collect(),
+        result: FactorResult {
+            factor,
+            strength,
+            chance,
+            worse,
+            better,
+            mirrors: None,
+        },
     })
 }
 

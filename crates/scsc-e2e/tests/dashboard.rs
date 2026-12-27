@@ -43,8 +43,9 @@ fn idle(checks: &[&Measurement], speed: Speed) -> Option<f64> {
     )
 }
 
-/// Medians of the last day and of the 30 days before, both on the connection that was used
-/// most in the last day.
+/// Medians of the last day and of similar hours of the 30 days before, both on the connection
+/// that was used most in the last day. Similar: at most one hour earlier or later; each hour
+/// counts as often as the last day has it.
 fn last_day(checks: &[Measurement], now: i64, speed: Speed) -> (f64, f64) {
     let key = |m: &Measurement| (m.conn_type, m.isp.clone(), m.ssid.clone());
     let useful = |m: &&Measurement| !m.under_load && speed(m).is_some();
@@ -56,11 +57,34 @@ fn last_day(checks: &[Measurement], now: i64, speed: Speed) -> (f64, f64) {
     }
     let main = counts.into_iter().max_by_key(|(_, count)| *count);
     let main = main.expect("checks in the last day").0;
-    let same = |list: Vec<&Measurement>| {
-        let list: Vec<&Measurement> = list.into_iter().filter(|m| key(m) == main).collect();
-        idle(&list, speed).expect("checks on this connection")
+    let same = |list: Vec<&Measurement>| -> Vec<(i64, f64)> {
+        let own = list.into_iter().filter(|m| key(m) == main && !m.under_load);
+        own.filter_map(|m| {
+            let local = m.started_at_ms + i64::from(m.utc_offset_min) * 60_000;
+            Some((local.rem_euclid(DAY) / HOUR, speed(m)?))
+        })
+        .collect()
     };
-    (same(day), same(within(checks, now - 31 * DAY, now - DAY)))
+    let earlier = same(within(checks, now - 31 * DAY, now - DAY));
+    let near = |a: i64, b: i64| [0, 1, 23].contains(&(a - b).abs());
+    let around = |hour: i64| earlier.iter().filter(|e| near(e.0, hour)).count();
+    let day: Vec<(i64, f64)> = same(day).into_iter().filter(|d| around(d.0) >= 3).collect();
+    let mut weighted: Vec<(f64, f64)> = earlier
+        .iter()
+        .map(|(hour, v)| {
+            let weights = day.iter().filter(|d| near(d.0, *hour));
+            (*v, weights.map(|d| 1.0 / around(d.0) as f64).sum())
+        })
+        .collect();
+    weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = weighted.iter().map(|w| w.1).sum::<f64>() / 2.0;
+    let mut sum = 0.0;
+    let middle = weighted.iter().find(|w| {
+        sum += w.1;
+        sum >= half
+    });
+    let recent = median(day.iter().map(|d| d.1)).expect("comparable checks");
+    (recent, middle.expect("earlier checks").0)
 }
 
 /// First number in a text such as "168 of 1440 checks".
@@ -125,9 +149,41 @@ fn headline_and_tiles_match_the_numbers_of_the_api() {
         let both = headline.contains("are as fast as usual") && word == "as usual";
         let own = headline.contains(&format!("{name} {word}"))
             || headline.contains(&format!("{name} is {word}"));
-        assert!(both || own, "{name} {recent} of {usual}: {headline}");
+        // Whether a large difference is more than chance is tested where it is calculated.
+        let open = word != "as usual" && headline.contains(&format!("{name} varies too much"));
+        assert!(
+            both || own || open,
+            "{name} {recent} of {usual}: {headline}"
+        );
     }
     page.wait_text("basis", "on the same connection");
+    page.assert_clean();
+}
+
+fn tick_all(page: &mut Page, list: &str) {
+    page.eval(&format!(
+        "document.querySelectorAll('[data-testid={list}] input').forEach(i => i.checked = true)"
+    ));
+}
+
+// REQ-013
+#[test]
+fn slow_checks_are_measured_by_the_time_before() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.wait_text("reference", "of the time before");
+    page.wait_text("insights", "at these hours usually");
+    page.wait_text("insights", "Slowest hours: ");
+    page.wait_text("tile-slow", "at these hours usually");
+    page.wait_pulses();
+    page.wait_text("tile-outages", "watched of 7 d");
+    page.click("range-all");
+    page.wait_text("reference", "of the whole time");
+    page.wait_text("tile-download", "median of the whole time");
+    // The demo has 60 days, so nothing is known about the time before the last 90.
+    page.click("range-quarter");
+    page.wait_text("insights", "no earlier data to compare with");
+    page.wait_text("tile-slow", "no earlier data to compare with");
     page.assert_clean();
 }
 
@@ -138,9 +194,17 @@ fn a_contract_replaces_the_usual_speed_and_few_checks_give_no_verdict() {
     let mut page = Page::open(&scsc.url());
     page.click("settings-open");
     page.enter("s-down", "1000");
+    // First only the most used connection, then also the others.
+    page.wait_text("s-for", "Cable, Example Fibre");
+    page.click("settings-save");
+    page.wait_text("reference", "1000 (contract) with ");
+    page.wait_text("reference", " with Wifi Demo Home, ");
+    page.click("settings-open");
+    tick_all(&mut page, "s-for");
     page.click("settings-save");
     page.wait_text("headline", "Download is below the contracted speed");
     page.wait_text("reference", "Download contract: 1000");
+    page.wait_text("basis", "Compared with the contract for");
     // It is still there after the next visit.
     page.go();
     page.wait_text("headline", "of 1000 Mbit/s");
@@ -263,7 +327,9 @@ fn filters_change_the_count_and_reset_brings_all_back() {
 fn the_server_matters_for_download_and_not_for_upload() {
     let scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
+    // Two providers with different speeds do not matter: each is compared with itself.
     page.click("range-all");
+    page.wait_text("server-verdict", "Yes, the server matters");
     page.choose("f-isp", "Example Fibre");
     page.wait_text("server-verdict", "Yes, the server matters");
     page.click("servers-upload");
@@ -282,7 +348,7 @@ fn five_servers_have_a_row_each_and_no_mixed_up_colours() {
         "cloudflare",
         "wtnet",
         "vultr-fra",
-        "core-backbone-fra",
+        "an-old-server",
         "scaleway",
     ];
     page.before_load(&format!(
@@ -321,22 +387,25 @@ fn the_jitter_view_names_the_built_in_causes() {
         page.wait_text("factors", cause);
     }
     // Far from the access point the own wifi is the cause, close to it the evening is.
+    page.wait_text("origins", "of the hours watched every minute");
     page.click("more");
     page.choose("f-ap", "3c:07");
     page.wait_text(
         "jitter-verdict",
         "Most high jitter starts in the home network",
     );
+    // The pings of every minute belong to all access points.
+    let origins = page.text("origins");
+    assert!(!origins.contains("every minute"), "{origins}");
     page.choose("f-ap", "3c:01");
     page.wait_text(
         "jitter-verdict",
         "Most high jitter starts in the line of the provider",
     );
     page.wait_text("factors", "evening (18-24 h)");
-    assert!(
-        page.pixels("c-path", "isp") > 50,
-        "the line of the provider"
-    );
+    // The line of the internet runs over the one of the provider, and both must be seen.
+    let seen = page.pixels("c-path", "isp");
+    assert!(seen > 200, "the line of the provider: {seen}");
     page.assert_clean();
 }
 
@@ -352,8 +421,6 @@ fn a_check_opens_with_its_curves() {
     page.wait_visible("d-pings", true);
     page.wait_text("details", "Example Fibre");
     let drawn = |page: &mut Page, canvas: &str, color: &str| {
-        // The curves come with the next frame.
-        page.frame();
         // A fast download takes less than half a second, so its line is short.
         let seen = page.pixels(canvas, color);
         assert!(seen > 10, "{color} in {canvas}: {seen}");
@@ -448,7 +515,6 @@ fn light_and_dark_are_readable() {
                 assert!(ratio >= 4.5, "{scheme}: {text} on {below}: {ratio:.2}");
             }
         }
-        page.frame();
         assert!(page.pixels("c-speed", "down") > 100, "{scheme}: the line");
         surfaces.push(color(&mut page, "surface"));
     }

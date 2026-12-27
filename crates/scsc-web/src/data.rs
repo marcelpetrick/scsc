@@ -3,7 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use scsc_core::Measurement;
+use scsc_core::analysis::{
+    BloatGrade, BloatPlace, Bufferbloat, Origin, Path, Settings, bufferbloat,
+};
+use scsc_core::{Measurement, Phase};
+
+use crate::text::JitterFacts;
 
 /// Adds new checks to the known ones, oldest first and each only once. Checks from before
 /// `first_ms` were deleted by the collector and go away here too.
@@ -53,6 +58,27 @@ pub fn mostly<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Option<T>
         }
     }
     candidate.filter(|c| all.iter().filter(|v| *v == c).count() * 2 > all.len())
+}
+
+/// What the hint for this origin has to know, only from the checks with that origin: jitter in
+/// the wifi is no reason to change a cable that most other checks used.
+pub fn jitter_facts(checks: &[&Measurement], origin: Origin, set: &Settings) -> JitterFacts {
+    let limit = set.jitter_limit();
+    let own: Vec<&Measurement> = checks
+        .iter()
+        .filter(|m| Path::jitter(m).origin(limit) == origin)
+        .copied()
+        .collect();
+    let queue = |b: Bufferbloat| {
+        b.place == BloatPlace::Line && matches!(b.grade, BloatGrade::Poor | BloatGrade::Bad)
+    };
+    JitterFacts {
+        conn: mostly(own.iter().map(|m| m.conn_type)),
+        power_save: mostly(own.iter().filter_map(|m| m.wifi_power_save)) == Some(true),
+        queue_on_line: [Phase::Download, Phase::Upload]
+            .into_iter()
+            .any(|phase| bufferbloat(&own, phase).is_some_and(queue)),
+    }
 }
 
 /// Is a full reload needed because checks are missing or the file is another one? One more

@@ -138,12 +138,6 @@ pub(crate) fn download_servers() -> Vec<Server> {
             104_857_600,
         ),
         range(
-            "core-backbone-fra",
-            "fra.lg.core-backbone.com",
-            "/files/100MB.test",
-            100_000_000,
-        ),
-        range(
             "scaleway",
             "scaleway.testdebit.info",
             "/100M.iso",
@@ -254,14 +248,10 @@ mod tests {
             .iter()
             .map(|p| p.upload.server.name.as_str())
             .collect();
-        let expected = [
-            "cloudflare",
-            "core-backbone-fra",
-            "scaleway",
-            "vultr-fra",
-            "wtnet",
-        ];
-        assert_eq!(downloads, expected.into());
+        assert_eq!(
+            downloads,
+            ["cloudflare", "scaleway", "vultr-fra", "wtnet"].into()
+        );
         assert_eq!(uploads, ["cloudflare", "clouvider-fra", "wtnet"].into());
         for server in download_servers().into_iter().chain(upload_servers()) {
             let url = match &server.kind {

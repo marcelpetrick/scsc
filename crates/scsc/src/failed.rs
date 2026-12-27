@@ -64,6 +64,7 @@ pub fn blank(started_at_ms: i64) -> Measurement {
         gateway_jitter_ms: None,
         gateway_loss_pct: None,
         gateway_loaded_ping_ms: None,
+        gateway_loaded_ping_up_ms: None,
         isp_hop_ping_ms: None,
         isp_hop_jitter_ms: None,
         isp_hop_loss_pct: None,

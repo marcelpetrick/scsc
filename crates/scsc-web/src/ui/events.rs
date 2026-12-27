@@ -603,6 +603,7 @@ fn save_settings() {
     let settings = Settings {
         contract_down_mbps: number("s-down"),
         contract_up_mbps: number("s-up"),
+        contract_for: panels::contract_chosen(),
         slow_below: number("s-slow").map_or(usual.slow_below, |p| p / 100.0),
         high_jitter_ms: number("s-jitter").unwrap_or(usual.high_jitter_ms),
     };

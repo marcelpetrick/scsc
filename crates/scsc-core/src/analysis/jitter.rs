@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Where on the way does the jitter start?
 
-use super::{MIN_CHECKS, Settings, median, percentile};
-use crate::{Measurement, Outage, Phase, PulseBucket, PulseStats};
+use super::{MIN_CHECKS, Settings, median};
+use crate::{Measurement, Outage, Phase, PulseJitter};
 
 /// Loss above this counts as high, in percent.
 pub const HIGH_LOSS_PCT: f64 = 2.0;
@@ -85,11 +85,23 @@ impl Path {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An origin and its share of all measured checks, in percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub origin: Origin,
+    pub pct: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MainOrigin {
     NotEnoughData,
     MostlyCalm,
+    /// More than half of all bad checks, and clearly more than any other origin.
     From(Origin),
+    /// Two origins that are too close to name one. The more frequent one comes first.
+    Between(Place, Place),
+    /// At least half of the bad checks do not show where it starts.
+    MostlyUnknown,
     /// Several origins, none with half of the bad checks.
     Mixed,
 }
@@ -127,32 +139,59 @@ impl OriginShares {
     pub fn main(&self) -> MainOrigin {
         const CALM_SHARE: f64 = 0.9;
         let calm = self.count(Origin::Calm);
-        let known = self.total() - self.count(Origin::Unknown);
-        if known < MIN_CHECKS {
+        let bad = self.total() - calm;
+        if self.total() < MIN_CHECKS {
             return MainOrigin::NotEnoughData;
         }
         if calm as f64 >= CALM_SHARE * self.total() as f64 {
             return MainOrigin::MostlyCalm;
         }
-        let bad = known - calm;
         if bad < MIN_CHECKS {
             return MainOrigin::NotEnoughData;
         }
-        Origin::ALL
+        if self.count(Origin::Unknown) * 2 >= bad {
+            return MainOrigin::MostlyUnknown;
+        }
+        let mut places: Vec<(Origin, usize)> = Origin::ALL
             .into_iter()
             .filter(|o| !matches!(o, Origin::Calm | Origin::Unknown))
-            .find(|o| self.count(*o) * 2 >= bad)
-            .map_or(MainOrigin::Mixed, MainOrigin::From)
+            .map(|o| (o, self.count(o)))
+            .collect();
+        places.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let [first, second, third] = [places[0], places[1], places[2]];
+        if first.1 * 2 > bad && clear_lead(first.1, second.1) {
+            return MainOrigin::From(first.0);
+        }
+        let place = |(origin, count)| Place {
+            origin,
+            pct: count as f64 * 100.0 / self.total() as f64,
+        };
+        // "About equally" needs two that are close to each other and ahead of the rest.
+        if second.1 * 3 >= first.1 * 2 && clear_lead(second.1, third.1) {
+            return MainOrigin::Between(place(first), place(second));
+        }
+        MainOrigin::Mixed
     }
 }
 
+/// With a fair coin a lead of two standard deviations is rare.
+fn clear_lead(first: usize, second: usize) -> bool {
+    let lead = first.saturating_sub(second);
+    lead * lead > 4 * (first + second)
+}
+
+/// Checks without a value for the whole way say nothing and are left out.
 pub fn jitter_origins(checks: &[&Measurement], set: &Settings) -> OriginShares {
     let limit = set.jitter_limit();
-    OriginShares::collect(checks.iter().map(|m| Path::jitter(m).origin(limit)))
+    let paths = checks.iter().map(|m| Path::jitter(m));
+    let measured = paths.filter(|p| p.server.is_some());
+    OriginShares::collect(measured.map(|p| p.origin(limit)))
 }
 
 pub fn loss_origins(checks: &[&Measurement]) -> OriginShares {
-    OriginShares::collect(checks.iter().map(|m| Path::loss(m).origin(HIGH_LOSS_PCT)))
+    let paths = checks.iter().map(|m| Path::loss(m));
+    let measured = paths.filter(|p| p.server.is_some());
+    OriginShares::collect(measured.map(|p| p.origin(HIGH_LOSS_PCT)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,30 +222,42 @@ pub struct Bufferbloat {
     pub place: BloatPlace,
 }
 
-/// `None` below `MIN_CHECKS` checks with both pings.
+/// `None` below `MIN_CHECKS` checks with both pings. The place needs as many checks that also
+/// have both pings to the own router, and compares only those.
 pub fn bufferbloat(checks: &[&Measurement], phase: Phase) -> Option<Bufferbloat> {
     let more = |loaded: Option<f64>, idle: Option<f64>| Some((loaded? - idle?).max(0.0));
-    let added: Vec<f64> = checks
-        .iter()
-        .filter_map(|m| {
-            let loaded = match phase {
-                Phase::Download => m.loaded_ping_ms,
-                Phase::Upload => m.loaded_ping_up_ms,
-            };
-            more(loaded, m.ping_ms)
-        })
-        .collect();
-    if added.len() < MIN_CHECKS {
+    let added = |m: &Measurement| {
+        let loaded = match phase {
+            Phase::Download => m.loaded_ping_ms,
+            Phase::Upload => m.loaded_ping_up_ms,
+        };
+        more(loaded, m.ping_ms)
+    };
+    let at_home = |m: &Measurement| {
+        let loaded = match phase {
+            Phase::Download => m.gateway_loaded_ping_ms,
+            Phase::Upload => m.gateway_loaded_ping_up_ms,
+        };
+        more(loaded, m.gateway_ping_ms)
+    };
+    let all: Vec<f64> = checks.iter().filter_map(|m| added(m)).collect();
+    if all.len() < MIN_CHECKS {
         return None;
     }
-    let at_home = checks
+    let added_ms = median(all)?;
+    let (ways, homes): (Vec<f64>, Vec<f64>) = checks
         .iter()
-        .filter_map(|m| more(m.gateway_loaded_ping_ms, m.gateway_ping_ms));
-    let added_ms = median(added)?;
-    let place = match median(at_home) {
-        None => BloatPlace::Unknown,
-        Some(home) if home * 2.0 >= added_ms => BloatPlace::HomeNetwork,
-        Some(_) => BloatPlace::Line,
+        .filter_map(|m| Some((added(m)?, at_home(m)?)))
+        .unzip();
+    let place = match (median(ways), median(homes.iter().copied())) {
+        (Some(way), Some(home)) if homes.len() >= MIN_CHECKS => {
+            if home * 2.0 >= way {
+                BloatPlace::HomeNetwork
+            } else {
+                BloatPlace::Line
+            }
+        }
+        _ => BloatPlace::Unknown,
     };
     let grade = match added_ms {
         v if v < 30.0 => BloatGrade::Good,
@@ -221,37 +272,14 @@ pub fn bufferbloat(checks: &[&Measurement], phase: Phase) -> Option<Bufferbloat>
     })
 }
 
-/// The every-minute pings as a second source: each group of at least 20 pings counts like one
-/// check. Their jitter is how far the slowest 5 % are above the median. With buckets of more
-/// than one ping this is a little too high, but at all three points alike.
-pub fn pulse_origins(buckets: &[PulseBucket], set: &Settings) -> OriginShares {
-    const PINGS: u32 = 20;
-    /// Same scatter gives about 1.5 times the value that the difference of neighbours gives.
-    const SCALE: f64 = 1.5;
-    let mut origins = Vec::new();
-    let mut start = 0;
-    let mut sent = 0;
-    for (i, bucket) in buckets.iter().enumerate() {
-        sent += bucket.internet.sent;
-        if sent >= PINGS {
-            let group = &buckets[start..=i];
-            let path = Path {
-                gateway: spikes(group.iter().map(|b| &b.gateway)),
-                isp_hop: spikes(group.iter().map(|b| &b.isp_hop)),
-                server: spikes(group.iter().map(|b| &b.internet)),
-            };
-            origins.push(path.origin(set.jitter_limit() * SCALE));
-            start = i + 1;
-            sent = 0;
-        }
-    }
-    OriginShares::collect(origins.into_iter())
-}
-
-fn spikes<'a>(stats: impl Iterator<Item = &'a PulseStats> + Clone) -> Option<f64> {
-    let mut high: Vec<f64> = stats.clone().filter_map(|s| s.p95_ms).collect();
-    high.sort_unstable_by(f64::total_cmp);
-    Some(percentile(&high, 0.95)? - median(stats.filter_map(|s| s.median_ms))?)
+/// The every-minute pings as a second source: each watched hour counts like one check.
+pub fn pulse_origins(hours: &[PulseJitter], set: &Settings) -> OriginShares {
+    let path = |[gateway, isp_hop, server]: &PulseJitter| Path {
+        gateway: *gateway,
+        isp_hop: *isp_hop,
+        server: *server,
+    };
+    OriginShares::collect(hours.iter().map(|h| path(h).origin(set.jitter_limit())))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

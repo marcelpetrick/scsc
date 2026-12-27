@@ -74,6 +74,17 @@ impl Filter {
             && same(self.hostname.as_ref(), Some(&m.hostname))
     }
 
+    /// Whether only some connections are let through. The every-minute pings do not say which
+    /// connection they used, so they do not belong to such a choice.
+    pub fn picks_connection(&self) -> bool {
+        self.conn_type.is_some()
+            || self.isp.is_some()
+            || self.network.is_some()
+            || self.wifi_band.is_some()
+            || self.access_point.is_some()
+            || self.hostname.is_some()
+    }
+
     /// The same filter without its time limits.
     pub fn any_time(&self) -> Self {
         Self {

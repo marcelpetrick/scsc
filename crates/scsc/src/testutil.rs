@@ -50,6 +50,7 @@ pub fn full(started_at_ms: i64) -> Outcome {
         gateway_jitter_ms: Some(25.25),
         gateway_loss_pct: Some(26.25),
         gateway_loaded_ping_ms: Some(27.25),
+        gateway_loaded_ping_up_ms: Some(27.5),
         isp_hop_ping_ms: Some(28.25),
         isp_hop_jitter_ms: Some(29.25),
         isp_hop_loss_pct: Some(30.25),

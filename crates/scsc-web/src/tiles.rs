@@ -2,7 +2,7 @@
 //! The row of key numbers.
 
 use scsc_core::analysis::*;
-use scsc_core::{ApiPulses, Measurement, Phase};
+use scsc_core::{ApiPulses, Measurement};
 
 use crate::format::{duration, number, signed_pct};
 use crate::text;
@@ -31,6 +31,8 @@ struct Kind {
     metric: Metric,
     unit: &'static str,
     more_is_better: bool,
+    /// Smaller steps do not matter to a person.
+    least: f64,
 }
 
 const KINDS: [Kind; 4] = [
@@ -40,6 +42,7 @@ const KINDS: [Kind; 4] = [
         metric: Metric::Download,
         unit: "Mbit/s",
         more_is_better: true,
+        least: 0.0,
     },
     Kind {
         id: "upload",
@@ -47,6 +50,7 @@ const KINDS: [Kind; 4] = [
         metric: Metric::Upload,
         unit: "Mbit/s",
         more_is_better: true,
+        least: 0.0,
     },
     Kind {
         id: "ping",
@@ -54,6 +58,7 @@ const KINDS: [Kind; 4] = [
         metric: Metric::Ping,
         unit: "ms",
         more_is_better: false,
+        least: 1.0,
     },
     Kind {
         id: "jitter",
@@ -61,31 +66,49 @@ const KINDS: [Kind; 4] = [
         metric: Metric::Jitter,
         unit: "ms",
         more_is_better: false,
+        least: 1.0,
     },
 ];
 
-fn spread(checks: &[&Measurement], metric: Metric) -> Option<Spread> {
-    Spread::of(checks.iter().filter_map(|m| metric.of_idle(m)))
+/// Everything that the tiles are about.
+pub struct Shown<'a> {
+    pub now: &'a [&'a Measurement],
+    /// The checks before the chosen time; `None` when all are shown.
+    pub earlier: Option<&'a [&'a Measurement]>,
+    /// Download and upload.
+    pub speeds: [&'a PhaseSummary; 2],
+    pub pulses: Option<&'a ApiPulses>,
+    /// Length of the chosen time.
+    pub span_ms: i64,
+    /// Only some connections are chosen, but the pings belong to all.
+    pub picked: bool,
 }
 
-/// Median of the chosen time, with the change against the same length of time before. The change
-/// is that of the most used connection, or else moving to another place would look like one.
-fn median_tile(kind: &Kind, now: &[&Measurement], before: &[&Measurement]) -> Tile {
-    let current = spread(now, kind.metric);
-    let change = like_with_like(now, before, kind.metric)
-        .and_then(|pair| change_pct(pair.now.median, pair.before.median));
-    let (note, tone) = match change {
-        None if current.is_none() => ("not measured".into(), Tone::Neutral),
-        None => (
+/// Median of the chosen time, with the change against the time before. The change is that of
+/// the most used connection at similar hours, or else moving to another place would look like
+/// one. It has a colour only when it is sizeable and more than chance.
+fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
+    let values = shown.now.iter().filter_map(|m| kind.metric.of_idle(m));
+    let current = Spread::of(values);
+    let change = shown
+        .earlier
+        .and_then(|earlier| change(shown.now, earlier, kind.metric, kind.least));
+    let (note, tone) = match (change, shown.earlier) {
+        _ if current.is_none() => ("not measured".into(), Tone::Neutral),
+        (None, None) => ("median of the whole time".into(), Tone::Neutral),
+        (None, Some(_)) => (
             "median; too little earlier data on the same connection".into(),
             Tone::Neutral,
         ),
-        // Single checks scatter, so small changes mean nothing.
-        Some(pct) if pct.abs() < 5.0 => (
-            "median; as in the time before on the same connection".into(),
+        (Some(Change::Same), _) => (
+            "median; about as in the time before on the same connection".into(),
             Tone::Neutral,
         ),
-        Some(pct) => {
+        (Some(Change::Unclear), _) => (
+            "median; varies too much to compare it with the time before".into(),
+            Tone::Neutral,
+        ),
+        (Some(Change::Clear(pct)), _) => {
             let good = (pct > 0.0) == kind.more_is_better;
             let tone = if good { Tone::Good } else { Tone::Bad };
             (
@@ -107,79 +130,94 @@ fn median_tile(kind: &Kind, now: &[&Measurement], before: &[&Measurement]) -> Ti
     }
 }
 
-fn slow_tile(shares: [Share; 2], before: [Share; 2]) -> Tile {
-    let text = |s: Share| s.percent().map_or("?".to_string(), |p| format!("{p:.0}"));
-    let pair = |s: [Share; 2]| format!("{} / {}", text(s[0]), text(s[1]));
-    let known = |s: [Share; 2]| s.iter().any(|s| s.percent().is_some());
-    let note = match (known(shares), known(before)) {
-        (false, _) => "not enough data".into(),
-        (true, false) => "download / upload; too little earlier data".into(),
-        (true, true) => format!("download / upload; {} % in the time before", pair(before)),
+fn slow_tile(speeds: [&PhaseSummary; 2]) -> Tile {
+    let pair = |values: [Option<f64>; 2]| {
+        let text = |v: Option<f64>| v.map_or("?".to_string(), |p| format!("{p:.0}"));
+        let known = values.iter().any(Option::is_some);
+        known.then(|| format!("{} / {}", text(values[0]), text(values[1])))
     };
-    let value = if known(shares) {
-        pair(shares)
-    } else {
-        String::new()
+    let value = pair(speeds.map(|s| s.share.percent()));
+    let note = match (&value, pair(speeds.map(|s| s.usually_slow_pct))) {
+        (None, _) => {
+            // The direction with more checks knows the better reason.
+            let [down, up] = speeds;
+            let most = if down.measured >= up.measured {
+                down
+            } else {
+                up
+            };
+            text::no_share(most).into()
+        }
+        (Some(_), None) => "download / upload".into(),
+        (Some(_), Some(usual)) => {
+            format!("download / upload; at these hours usually {usual} %")
+        }
     };
     Tile {
         id: "slow",
         label: "Slow checks",
-        value,
+        value: value.unwrap_or_default(),
         unit: "%",
         note,
         tone: Tone::Neutral,
     }
 }
 
-fn outage_tile(pulses: Option<&ApiPulses>) -> Tile {
-    let tile = |value: String, note: String, tone| Tile {
+fn outage_tile(shown: &Shown) -> Tile {
+    /// With less of the time watched, "no outage" is no good news.
+    const MOST: f64 = 0.8;
+    let (value, note, tone) = match shown.pulses {
+        None => (
+            String::new(),
+            "no answer from the server yet".into(),
+            Tone::Neutral,
+        ),
+        Some(p) if p.watched_ms == 0 => (
+            String::new(),
+            "not watched in this time".into(),
+            Tone::Neutral,
+        ),
+        Some(p) => {
+            // Edges and pauses are rounded, so the watch can seem longer than the time.
+            let watched = p.watched_ms.min(shown.span_ms);
+            let all = if shown.picked {
+                ", all connections"
+            } else {
+                ""
+            };
+            let time = format!(
+                "in {} watched of {}{all}",
+                duration(watched),
+                duration(shown.span_ms)
+            );
+            let sum = outage_summary(&p.outages);
+            if sum.count == 0 {
+                let most = watched as f64 >= MOST * shown.span_ms as f64;
+                let tone = if most { Tone::Good } else { Tone::Neutral };
+                ("0".into(), time, tone)
+            } else {
+                let note = format!(
+                    "about {} {time}: {}",
+                    duration(sum.total_ms),
+                    text::outages(&sum)
+                );
+                (sum.count.to_string(), note, Tone::Bad)
+            }
+        }
+    };
+    Tile {
         id: "outages",
         label: "Outages",
         value,
         unit: "",
         note,
         tone,
-    };
-    match pulses {
-        None => tile(
-            String::new(),
-            "no answer from the server yet".into(),
-            Tone::Neutral,
-        ),
-        Some(p) if p.buckets.is_empty() && p.outages.is_empty() => tile(
-            String::new(),
-            "no every-minute pings in this time".into(),
-            Tone::Neutral,
-        ),
-        Some(p) => {
-            let sum = outage_summary(&p.outages);
-            if sum.count == 0 {
-                return tile("0".into(), "of two minutes or more".into(), Tone::Good);
-            }
-            let note = format!(
-                "about {} in total: {}",
-                duration(sum.total_ms),
-                text::outages(&sum)
-            );
-            tile(sum.count.to_string(), note, Tone::Bad)
-        }
     }
 }
 
-pub fn tiles(
-    now: &[&Measurement],
-    before: &[&Measurement],
-    pulses: Option<&ApiPulses>,
-    set: &Settings,
-) -> Vec<Tile> {
-    let share = |checks: &[&Measurement], phase| {
-        // Both times against the same reference, or else the change would hide itself.
-        share_of_slow(checks, phase, &References::of(now, phase, set), set)
-    };
-    let both =
-        |checks: &[&Measurement]| [share(checks, Phase::Download), share(checks, Phase::Upload)];
-    let mut tiles: Vec<Tile> = KINDS.iter().map(|k| median_tile(k, now, before)).collect();
-    tiles.push(slow_tile(both(now), both(before)));
-    tiles.push(outage_tile(pulses));
+pub fn tiles(shown: &Shown) -> Vec<Tile> {
+    let mut tiles: Vec<Tile> = KINDS.iter().map(|k| median_tile(k, shown)).collect();
+    tiles.push(slow_tile(shown.speeds));
+    tiles.push(outage_tile(shown));
     tiles
 }

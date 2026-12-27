@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use scsc_core::Measurement;
-use scsc_core::analysis::{Metric, Speed, bucket_width_ms, median, time_buckets};
+use scsc_core::analysis::{Metric, bucket_width_ms, median, time_buckets};
 
 use crate::time::HOUR;
 use crate::view::Window;
@@ -21,7 +21,7 @@ pub struct Point {
 pub fn points(
     checks: &[&Measurement],
     metric: Metric,
-    judge: impl Fn(&Measurement) -> Option<Speed>,
+    slow: impl Fn(&Measurement) -> Option<bool>,
 ) -> Vec<Point> {
     checks
         .iter()
@@ -29,7 +29,7 @@ pub fn points(
             t: m.started_at_ms as f64,
             v: metric.of(m),
             busy: m.under_load,
-            slow: judge(m) == Some(Speed::Slow),
+            slow: slow(m) == Some(true),
         })
         .collect()
 }

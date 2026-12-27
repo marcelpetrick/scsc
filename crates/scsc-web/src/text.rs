@@ -47,19 +47,27 @@ fn state(day: &LastDay) -> &'static str {
         (ReferenceKind::Median, Trend::ABitSlower) => "is a little slower than usual",
         (ReferenceKind::Median, Trend::Same) => "is as usual",
         (ReferenceKind::Median, Trend::Faster) => "is faster than usual",
+        (ReferenceKind::Median, Trend::Unclear) => {
+            "varies too much to say whether it differs from usual"
+        }
         (ReferenceKind::Contract, Trend::Slower) => "is below the contracted speed",
         (ReferenceKind::Contract, Trend::ABitSlower) => "is a little below the contracted speed",
         (ReferenceKind::Contract, Trend::Same) => "is about the contracted speed",
         (ReferenceKind::Contract, Trend::Faster) => "is above the contracted speed",
+        (ReferenceKind::Contract, Trend::Unclear) => {
+            "varies too much to compare it with the contracted speed"
+        }
     }
 }
 
 fn speeds(day: &LastDay) -> String {
     let (now, base) = (number(day.recent.median), number(day.base.mbps));
-    match day.trend {
-        Trend::Same => format!("{now} Mbit/s"),
-        Trend::Faster => format!("{now} instead of {base} Mbit/s"),
-        Trend::Slower | Trend::ABitSlower => format!("{now} of {base} Mbit/s"),
+    match (day.trend, day.base.kind) {
+        (Trend::Same, _) => format!("{now} Mbit/s"),
+        (Trend::Faster, _) => format!("{now} instead of {base} Mbit/s"),
+        (Trend::Slower | Trend::ABitSlower, _) => format!("{now} of {base} Mbit/s"),
+        (Trend::Unclear, ReferenceKind::Median) => format!("{now}, usually {base} Mbit/s"),
+        (Trend::Unclear, ReferenceKind::Contract) => format!("{now}, contract {base} Mbit/s"),
     }
 }
 
@@ -68,6 +76,7 @@ fn mood(day: &LastDay) -> Mood {
         Trend::Slower => Mood::Bad,
         Trend::ABitSlower => Mood::Warn,
         Trend::Same | Trend::Faster => Mood::Good,
+        Trend::Unclear => Mood::Unknown,
     }
 }
 
@@ -80,20 +89,23 @@ pub fn connection(c: &Connection) -> String {
     }
 }
 
-/// Says which connection was compared, once if both directions used the same.
+/// Says what was compared, once if both directions used the same.
 fn compared(days: &[(Phase, &LastDay)]) -> String {
-    let mut names: Vec<String> = days
+    let mut parts: Vec<String> = days
         .iter()
-        .filter_map(|(_, d)| d.connection.as_ref().map(connection))
+        .map(|(_, d)| {
+            let name = connection(&d.connection);
+            match d.base.kind {
+                ReferenceKind::Median => format!(
+                    "Compared with similar hours of the 30 days before on the same connection \
+                     ({name})."
+                ),
+                ReferenceKind::Contract => format!("Compared with the contract for {name}."),
+            }
+        })
         .collect();
-    names.dedup();
-    if names.is_empty() {
-        return String::new();
-    }
-    format!(
-        " Compared with the 30 days before on the same connection ({}).",
-        names.join("; ")
-    )
+    parts.dedup();
+    parts.join(" ")
 }
 
 /// Was the last day slower? The worse direction comes first. `until_now`: the chosen time
@@ -112,19 +124,20 @@ pub fn headline(
         .into_iter()
         .filter_map(|(p, d)| Some((p, d?)))
         .collect();
-    let basis = compared(&known).trim_start().to_string();
+    let basis = compared(&known);
     let rank = |d: &LastDay| match mood(d) {
         Mood::Bad => 0,
         Mood::Warn => 1,
-        _ => 2,
+        Mood::Unknown => 2,
+        Mood::Good => 3,
     };
     known.sort_by_key(|(_, d)| rank(d));
     let Some((first_phase, first)) = known.first() else {
         let text = format!("Not enough data to compare {when}.");
         let basis = format!(
-            "This needs at least {MIN_CHECKS} checks in 24 h and {MIN_CHECKS} in the 30 days \
-             before on the same connection (type, network and provider), or a contracted speed \
-             in the settings."
+            "This needs at least {MIN_CHECKS} checks in 24 h and {MIN_EARLIER} at similar hours \
+             of the 30 days before on the same connection (type, network and provider), or a \
+             contracted speed in the settings."
         );
         return (Mood::Unknown, text, basis);
     };
@@ -148,28 +161,36 @@ pub fn headline(
     (mood(first), format!("{lead} {rest}"), basis)
 }
 
+fn period(p: Period) -> &'static str {
+    match p {
+        Period::Before => "of the time before",
+        Period::WholeTime => "of the whole time",
+    }
+}
+
 /// The speeds that slow checks are measured by, for the line below the title of the chart.
 pub fn usual_speeds(down: &References, up: &References) -> Option<String> {
     let both = [(Phase::Download, down), (Phase::Upload, up)];
     // Two lists of the same connections would say each name twice.
-    let contract = |r: &References| r.line().is_some_and(|l| l.kind == ReferenceKind::Contract);
-    let several = both.iter().any(|(_, r)| r.medians().len() > 1);
-    let parts = if several && !contract(down) && !contract(up) {
-        vec![medians(
-            "Median download / upload",
-            down.medians(),
-            Some(up.medians()),
-        )]
+    let median = |u: &Usual| u.base.kind == ReferenceKind::Median;
+    let several = both.iter().any(|(_, r)| r.list().len() > 1);
+    let parts = if several && both.iter().all(|(_, r)| r.list().iter().all(median)) {
+        let title = format!("Median download / upload {}", period(down.period));
+        vec![each(&title, down.list(), Some(up.list()))]
     } else {
         let one = |(p, r): (Phase, &References)| match r.line() {
             Some(line) => {
                 let kind = match line.kind {
-                    ReferenceKind::Contract => "contract",
-                    ReferenceKind::Median => "median",
+                    ReferenceKind::Contract => "contract".to_string(),
+                    ReferenceKind::Median => format!("median {}", period(r.period)),
                 };
                 Some(format!("{} {kind}: {}", phase(p), number(line.mbps)))
             }
-            None => medians(&format!("{} medians", phase(p)), r.medians(), None),
+            None => each(
+                &format!("{}, median {}", phase(p), period(r.period)),
+                r.list(),
+                None,
+            ),
         };
         both.into_iter().map(one).collect()
     };
@@ -177,15 +198,19 @@ pub fn usual_speeds(down: &References, up: &References) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
 
-fn medians(title: &str, list: &[Usual], second: Option<&[Usual]>) -> Option<String> {
+fn each(title: &str, list: &[Usual], second: Option<&[Usual]>) -> Option<String> {
     const SHOWN: usize = 3;
     let speed = |u: &Usual| {
+        let contract = match u.base.kind {
+            ReferenceKind::Contract => " (contract)",
+            ReferenceKind::Median => "",
+        };
         let Some(second) = second else {
-            return number(u.mbps);
+            return format!("{}{contract}", number(u.base.mbps));
         };
         let other = second.iter().find(|o| o.connection == u.connection);
-        let other = other.map_or("?".to_string(), |o| number(o.mbps));
-        format!("{} / {other}", number(u.mbps))
+        let other = other.map_or("?".to_string(), |o| number(o.base.mbps));
+        format!("{} / {other}", number(u.base.mbps))
     };
     let mut parts: Vec<String> = list
         .iter()
@@ -198,26 +223,41 @@ fn medians(title: &str, list: &[Usual], second: Option<&[Usual]>) -> Option<Stri
     (!parts.is_empty()).then(|| format!("{title}: {}", parts.join("; ")))
 }
 
+/// Why there is no share of slow checks.
+pub fn no_share(s: &PhaseSummary) -> &'static str {
+    match s.usual.period {
+        _ if s.measured < MIN_CHECKS => "not enough data in the chosen time",
+        Period::Before => "no earlier data to compare with on the same connection",
+        Period::WholeTime => "not enough data on the same connection",
+    }
+}
+
 pub fn insights(down: &PhaseSummary, up: &PhaseSummary, off: Offset) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (name, s) in [("Download", down), ("Upload", up)] {
-        let Some(pct) = s.share.percent() else {
-            lines.push(format!("{name}: not enough data in the chosen time."));
-            continue;
+    let line = |(name, s): (&str, &PhaseSummary)| {
+        let mut line = match s.share.percent() {
+            None => format!("{name}: {}.", no_share(s)),
+            Some(pct) => {
+                let usual = s.usually_slow_pct.map_or(String::new(), |usual| {
+                    format!(", at these hours usually {usual:.0} %")
+                });
+                format!(
+                    "{name}: {} of {} checks were slow ({pct:.0} %){usual}.",
+                    s.share.slow, s.share.judged
+                )
+            }
         };
-        let mut line = format!(
-            "{name}: {} of {} checks were slow ({pct:.0} %).",
-            s.share.slow, s.share.judged
-        );
-        if !s.slowest_hours.is_empty() {
-            let hours: Vec<String> = s
-                .slowest_hours
-                .iter()
-                .map(|h| format!("{}-{} h ({:.0} %)", h.hour, h.hour + 1, h.share * 100.0))
-                .collect();
+        let open = s.measured - s.share.judged;
+        if open > 0 && s.share.percent().is_some() {
             line.push_str(&format!(
-                " Slowest hours: {} of the reference.",
-                hours.join(", ")
+                " {open} more have too little to compare with on their connection."
+            ));
+        }
+        if let Some(h) = s.slowest_hours {
+            line.push_str(&format!(
+                " Slowest hours: {} to {} h, {:.0} % of the median of the same day.",
+                h.from,
+                h.to,
+                h.share * 100.0
             ));
         }
         if let Some(p) = s.longest_slow {
@@ -228,16 +268,16 @@ pub fn insights(down: &PhaseSummary, up: &PhaseSummary, off: Offset) -> Vec<Stri
                 p.checks
             ));
         }
-        lines.push(line);
-    }
-    lines
+        line
+    };
+    [("Download", down), ("Upload", up)].map(line).to_vec()
 }
 
 pub fn server_verdict(v: &ServerVerdict) -> String {
     match v {
         ServerVerdict::NotEnoughData => format!(
             "Not enough data to say whether the server matters: at least two servers need \
-             {MIN_SERVER_CHECKS} checks each."
+             {MIN_SERVER_CHECKS} checks each on the same connection."
         ),
         ServerVerdict::No => {
             "No clear difference between the servers: what is there is small or may be chance."
@@ -254,7 +294,6 @@ pub fn server_verdict(v: &ServerVerdict) -> String {
     }
 }
 
-/// Against the median of all servers.
 /// The servers that share the grey: more colours could not be told apart.
 pub fn other_servers(names: &[String]) -> String {
     match names {
@@ -263,6 +302,7 @@ pub fn other_servers(names: &[String]) -> String {
     }
 }
 
+/// The percentage is against the servers on the same connections.
 pub fn server_row(s: &ServerStat) -> String {
     let mut parts = vec![format!("{} Mbit/s", number(s.spread.median))];
     parts.extend(s.diff_pct.map(signed_pct));
@@ -299,7 +339,40 @@ fn place(o: Origin) -> &'static str {
     }
 }
 
-/// What the hint needs to know about the connection.
+fn at_place(o: Origin) -> &'static str {
+    match o {
+        Origin::HomeNetwork => "at home",
+        Origin::ProviderLine => "in the line of the provider",
+        Origin::Beyond => "behind the provider's first router",
+        Origin::ProviderOrBeyond => "at the provider or further out",
+        Origin::Calm | Origin::Unknown => "at no clear place",
+    }
+}
+
+fn about_equally(a: Place, b: Place) -> String {
+    format!(
+        "about equally {} ({:.0} %) and {} ({:.0} % of the checks)",
+        at_place(a.origin),
+        a.pct,
+        at_place(b.origin),
+        b.pct
+    )
+}
+
+pub fn loss(origin: MainOrigin) -> String {
+    match origin {
+        MainOrigin::NotEnoughData => "Not enough checks with loss to name a place.".into(),
+        MainOrigin::MostlyCalm => "Hardly any check lost pings.".into(),
+        MainOrigin::Mixed => "Loss starts in different places, none stands out.".into(),
+        MainOrigin::MostlyUnknown => {
+            "Pings get lost, but most checks do not show where it starts.".into()
+        }
+        MainOrigin::Between(a, b) => format!("Loss starts {}.", about_equally(a, b)),
+        MainOrigin::From(o) => format!("Most loss starts in {}.", place(o)),
+    }
+}
+
+/// What the hint needs to know about the checks with its origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JitterFacts {
     /// Most frequent connection type.
@@ -325,6 +398,9 @@ fn hint(o: Origin, facts: &JitterFacts) -> Option<String> {
                 text.push_str(" Wifi power saving is on: try to turn it off.");
             }
             text
+        }
+        Origin::HomeNetwork if facts.conn.is_none() => {
+            "Compare wifi and a network cable for a day each.".into()
         }
         Origin::HomeNetwork => "Try another cable or port, and restart the router.".into(),
         Origin::ProviderLine | Origin::ProviderOrBeyond if facts.queue_on_line => {
@@ -353,7 +429,12 @@ fn hint(o: Origin, facts: &JitterFacts) -> Option<String> {
 }
 
 /// Where the jitter most likely starts, from the checks and the every-minute pings.
-pub fn jitter_answer(checks: MainOrigin, pulses: MainOrigin, facts: &JitterFacts) -> Answer {
+/// `facts` are asked for the one origin that the hint is about.
+pub fn jitter_answer(
+    checks: MainOrigin,
+    pulses: MainOrigin,
+    facts: impl Fn(Origin) -> JitterFacts,
+) -> Answer {
     let from = |m| {
         if let MainOrigin::From(o) = m {
             Some(o)
@@ -365,9 +446,11 @@ pub fn jitter_answer(checks: MainOrigin, pulses: MainOrigin, facts: &JitterFacts
         MainOrigin::From(o) => format!("Most high jitter starts in {}.", place(o)),
         MainOrigin::MostlyCalm => "The connection is mostly calm in the checks.".into(),
         MainOrigin::Mixed => "High jitter starts in different places, none stands out.".into(),
-        MainOrigin::NotEnoughData => {
-            "Not enough checks with high jitter and a clear start to name a place.".into()
+        MainOrigin::Between(a, b) => format!("High jitter starts {}.", about_equally(a, b)),
+        MainOrigin::MostlyUnknown => {
+            "There is high jitter, but most checks do not show where it starts.".into()
         }
+        MainOrigin::NotEnoughData => "Not enough checks with high jitter to name a place.".into(),
     };
     match (from(checks), pulses) {
         (Some(a), MainOrigin::From(b)) if a == b => {
@@ -381,7 +464,9 @@ pub fn jitter_answer(checks: MainOrigin, pulses: MainOrigin, facts: &JitterFacts
         }
         _ => {}
     }
-    let hint = from(checks).or(from(pulses)).and_then(|o| hint(o, facts));
+    let hint = from(checks)
+        .or(from(pulses))
+        .and_then(|o| hint(o, &facts(o)));
     Answer { sentence, hint }
 }
 
@@ -416,6 +501,22 @@ pub fn factor(f: &FactorResult) -> String {
         f.better.label,
         number(f.better.median_ms)
     )
+}
+
+/// Names the factors that split the checks like this one.
+pub fn mirrors(report: &FactorReport, leader: Factor) -> Option<String> {
+    let same: Vec<&str> = report
+        .found
+        .iter()
+        .filter(|f| f.mirrors == Some(leader))
+        .map(|f| f.factor.label())
+        .collect();
+    (!same.is_empty()).then(|| {
+        format!(
+            "Changes together with: {}. The data cannot tell which of them counts.",
+            same.join(", ")
+        )
+    })
 }
 
 pub fn outages(s: &OutageSummary) -> String {

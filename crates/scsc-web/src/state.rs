@@ -199,6 +199,15 @@ pub fn by_name<T: DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_value(Value::String(name.to_string())).ok()
 }
 
+/// A value with several fields, as the value of an input.
+pub fn to_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+pub fn from_json<T: DeserializeOwned>(text: &str) -> Option<T> {
+    serde_json::from_str(text).ok()
+}
+
 /// Number from an input. Empty or not above zero means: no value.
 pub fn positive(text: &str) -> Option<f64> {
     text.trim()

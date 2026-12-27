@@ -148,7 +148,7 @@
               <div class="switch" id="server-switch" role="group" aria-label="Direction"><button type="button" data-phase="download" data-testid="servers-download">Download</button><button type="button" data-phase="upload" data-testid="servers-upload">Upload</button></div></div>
             <p id="server-verdict" data-testid="server-verdict"></p>
             <ul id="server-list" class="servers" data-testid="server-list"></ul>
-            <p class="muted hint">Dot: median. Line: 10 % to 90 %. Mark: median of all servers. A click filters by the server; this panel keeps showing all of them.</p>
+            <p class="muted hint">Dot: median. Line: 10 % to 90 %. Mark: median of all servers, with one connection. Percent: against the other servers on the same connection. A click filters by the server; this panel keeps showing all of them.</p>
           </section>
         </div>
         </div>
@@ -210,10 +210,11 @@
   <dialog id="settings" class="glass" data-testid="settings" aria-labelledby="settings-title">
     <form method="dialog" id="settings-form">
       <h2 id="settings-title">Settings</h2>
-      <p class="muted">Leave a speed empty to compare each check with the median of its own connection (type, network and provider).</p>
+      <p class="muted">Without a contracted speed each check is compared with the median of its own connection (type, network and provider) in the time before.</p>
       <label class="field"><span>Contracted download, Mbit/s</span><input type="number" id="s-down" data-testid="s-down" min="0" step="any" inputmode="decimal"></label>
       <label class="field"><span>Contracted upload, Mbit/s</span><input type="number" id="s-up" data-testid="s-up" min="0" step="any" inputmode="decimal"></label>
-      <label class="field"><span>Slow is below, % of the reference</span><input type="number" id="s-slow" data-testid="s-slow" min="5" max="100" step="1" required></label>
+      <fieldset class="choices"><legend>The contract counts for</legend><div id="s-for" data-testid="s-for"></div></fieldset>
+      <label class="field"><span>Slow is below, % of the contract or median. Against the median, a check must also be slower than the usual scatter.</span><input type="number" id="s-slow" data-testid="s-slow" min="5" max="100" step="1" required></label>
       <label class="field"><span>High jitter is above, ms</span><input type="number" id="s-jitter" data-testid="s-jitter" min="0.1" max="1000" step="any" required></label>
       <div class="buttons"><button type="submit" value="save" id="settings-save" data-testid="settings-save">Save</button><button type="submit" value="cancel" formnovalidate>Cancel</button></div>
     </form>
