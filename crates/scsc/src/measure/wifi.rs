@@ -195,7 +195,7 @@ fn parse_survey(text: &str) -> Option<Counters> {
         let value = block
             .lines()
             .find_map(|l| l.trim_start().strip_prefix(key))?;
-        value.split_whitespace().next()?.parse().ok()
+        first_number(value).map(|v| v as u64)
     };
     Some(Counters {
         part: number("channel busy time:")?,
@@ -337,5 +337,7 @@ mod tests {
         // Another access point: the counters of its channel have nothing to do with the first.
         assert_eq!(share_pct(before, survey("5500", 5000, 4000)), None);
         assert_eq!(survey("?", 1000, 300), None, "an unknown channel");
+        // As in the output for the link: some versions print a decimal place.
+        assert_eq!(survey("5180.0", 1000, 300), before);
     }
 }
