@@ -112,7 +112,7 @@ fn compared(days: &[(Phase, &LastDay)]) -> String {
     parts.dedup();
     if days.iter().any(|(_, d)| d.same_servers.is_some()) {
         parts.push(
-            "Other test servers than before were used, so each check is compared with the same \
+            "The mix of test servers differs from before, so each check is compared with the same \
              server."
                 .into(),
         );
@@ -419,6 +419,9 @@ pub fn heat_readout(cell: Option<String>, connections: usize) -> String {
         "Point at a field, or use the arrow keys. Local time, without checks under load.".into()
     });
     if connections > 1 {
+        if !text.ends_with('.') {
+            text.push('.');
+        }
         text.push_str(&format!(
             " {connections} connections are mixed here: choose one in the filters to compare hours."
         ));

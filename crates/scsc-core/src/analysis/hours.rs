@@ -3,7 +3,7 @@
 //! evenings, and evenings are often slower: all hours together would then show a change that
 //! is none.
 
-use super::stats::days_differ;
+use super::stats::days_moved;
 use super::{MIN_CHECKS, Spread, chi_square_tail, median, percentile, weighted_median};
 
 /// Fewer earlier checks say too little about what is usual.
@@ -101,17 +101,15 @@ impl Hours {
     /// Is the difference more than chance, for the checks and also for whole days? The times
     /// say which checks belong to the same day. `None` with too few earlier days.
     pub fn differ(&self, now: (&[i64], &[AtHour]), before: (&[i64], &[AtHour])) -> Option<bool> {
-        /// Highest accepted chances that two times that are alike look this different.
+        /// Highest accepted chance that two times that are alike look this different.
         const CHANCE: f64 = 0.01;
-        const CHANCE_BY_DAY: f64 = 0.02;
         let windows = windows(before.1);
         let days = |(times, values): (&[i64], &[AtHour])| by_day(times, values, &windows);
         let earlier = days(before);
         if earlier.len() < MIN_EARLIER_DAYS {
             return None;
         }
-        let by_day = days_differ(&days(now), &earlier)?;
-        Some(by_day < CHANCE_BY_DAY && self.chance(now.1, &windows) < CHANCE)
+        Some(days_moved(&days(now), &earlier)? && self.chance(now.1, &windows) < CHANCE)
     }
 
     /// The rank test of Mann and Whitney, with each value ranked only among the earlier values
@@ -153,8 +151,8 @@ fn windows(before: &[AtHour]) -> Vec<Vec<f64>> {
     (0..24).map(window).collect()
 }
 
-/// One value for each day: the median of its checks, each as a share of what is usual at its
-/// hour. The checks of a day resemble each other, so many of them are not many proofs. With
+/// One value for each day: the logarithm of the median of its checks, each as a share of what
+/// is usual at its hour. The checks of a day resemble each other, so many of them are not many proofs. With
 /// very few checks a day, a "day" lasts until it has enough of them.
 fn by_day(times: &[i64], values: &[AtHour], windows: &[Vec<f64>]) -> Vec<f64> {
     const LEAST: usize = 3;
@@ -168,5 +166,7 @@ fn by_day(times: &[i64], values: &[AtHour], windows: &[Vec<f64>]) -> Vec<f64> {
         }
     }
     let full = days.into_iter().filter(|(_, day)| day.len() >= LEAST);
-    full.filter_map(|(_, day)| median(day)).collect()
+    // A day without any speed has no logarithm; a hundredth is far enough from usual.
+    full.filter_map(|(_, day)| Some(median(day)?.max(0.01).ln()))
+        .collect()
 }

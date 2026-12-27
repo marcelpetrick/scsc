@@ -371,6 +371,61 @@ fn a_clear_slowdown_is_still_named() {
 }
 
 #[test]
+fn a_slowdown_stays_named_while_it_lasts() {
+    const RUNS: usize = 40;
+    let set = Settings::default();
+    let mut rng = Rng(23);
+    let steady = habit(0.15, 0.0, 0.05, 0.0);
+    // Speed, days of history, and how many of them were slow or fast already.
+    for (habit, share, history, days) in [
+        (steady, 0.5, 30, 1),
+        (steady, 0.5, 14, 2),
+        (steady, 0.5, 14, 5),
+        (steady, 0.5, 30, 10),
+        (steady, 0.65, 30, 5),
+        (steady, 0.65, 30, 10),
+        (steady, 2.0, 30, 10),
+        (habit(0.05, 0.0, 0.1, 0.0), 0.5, 30, 10),
+    ] {
+        let mut found = [0; 4];
+        for _ in 0..RUNS {
+            let mut list = speeds(&mut rng, 24 * (history + 1), habit);
+            list[24 * (history - days)..]
+                .iter_mut()
+                .for_each(|v| *v *= share);
+            let mut checks = hourly(MONDAY, &list);
+            for m in &mut checks {
+                m.ping_ms = m.download_mbps;
+            }
+            let all = refs(&checks);
+            let (before, now) = all.split_at(24 * history);
+            let end = now[23].started_at_ms;
+            let trend = last_day(&all, Phase::Download, &set, end).unwrap().trend;
+            let slower = matches!(trend, Trend::Slower | Trend::ABitSlower);
+            found[0] += usize::from(if share < 1.0 {
+                slower
+            } else {
+                trend == Trend::Faster
+            });
+            for (i, metric) in [(1, Metric::Download), (2, Metric::Ping)] {
+                let change = change(now, before, metric, 0.0);
+                let right = |pct: f64| (pct < 0.0) == (share < 1.0);
+                found[i] += usize::from(matches!(change, Some(Change::Clear(p)) if right(p)));
+            }
+            let s = summarize(now, Some(before), Phase::Download, &set);
+            // Single checks stay slow too, and so does the period.
+            let most = s.share.slow >= 12 && s.longest_slow.is_some();
+            found[3] += usize::from(most || share > 0.5);
+        }
+        let least = RUNS * 9 / 10;
+        assert!(
+            found.iter().all(|n| *n >= least),
+            "{habit:?}, {share}, {days} of {history} days: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn only_a_group_that_differs_is_named() {
     // Two large groups differ. A third one is like the better of them, but has few checks.
     let mut rng = Rng(77);

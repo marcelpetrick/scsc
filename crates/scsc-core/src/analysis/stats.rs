@@ -163,13 +163,14 @@ pub(super) fn student_tail(t: f64, df: usize) -> f64 {
 /// Chance that two groups of days that are alike have means this far apart: Student's test.
 /// A single day in one group is enough, because the other one tells how much days differ.
 /// When a day resembles the day before, a week holds less news than seven separate days, but
-/// never less than one. `None` when there are too few days for that.
-pub(super) fn days_differ(a: &[f64], b: &[f64]) -> Option<f64> {
+/// never less than one. A short list hides that, so `least_memory` is always assumed. `None`
+/// when there are too few days for that.
+pub(super) fn days_differ(a: &[f64], b: &[f64], least_memory: f64) -> Option<f64> {
     let (mean_a, mean_b) = (mean(a.iter().copied())?, mean(b.iter().copied())?);
     let df = (a.len() + b.len()).checked_sub(2).filter(|df| *df > 0)?;
     let squares = |v: &[f64], mean: f64| v.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
     let variance = (squares(a, mean_a) + squares(b, mean_b)) / df as f64;
-    let memory = memory(a, mean_a, b, mean_b).clamp(0.0, 0.9);
+    let memory = memory(a, mean_a, b, mean_b).clamp(least_memory, 0.9);
     let less = (1.0 + memory) / (1.0 - memory);
     let error = variance
         * [a, b]
@@ -177,6 +178,41 @@ pub(super) fn days_differ(a: &[f64], b: &[f64]) -> Option<f64> {
             .iter()
             .sum::<f64>();
     Some(tail(mean_a - mean_b, error, df))
+}
+
+/// Does a time differ from the days before it? The values are logarithms, so that half and
+/// double are equally far. When a slowdown lasts, some of the earlier days are slow already.
+/// They must not count as the usual difference between days, or else the slowdown would hide
+/// itself after a few days. The days on the other side of the median are surely not part of
+/// it, so they tell how much days differ, and earlier days much farther out are left out.
+pub(super) fn days_moved(now: &[f64], earlier: &[f64]) -> Option<bool> {
+    /// Highest accepted chance that days that are alike look this different.
+    const CHANCE: f64 = 0.015;
+    const LEAST_MEMORY: f64 = 0.5;
+    /// Spreads that an earlier day may be away.
+    const OUTSIDE: f64 = 2.5;
+    /// A quarter slower or a third faster, and two spreads: clear without a further test.
+    const FAR: f64 = 0.3;
+    const FAR_SPREADS: f64 = 2.0;
+    let middle = median(earlier.iter().copied())?;
+    let level = median(now.iter().copied())?;
+    let toward = |day: f64| {
+        if level > middle {
+            day - middle
+        } else {
+            middle - day
+        }
+    };
+    let away: f64 = earlier.iter().map(|d| toward(*d).min(0.0).powi(2)).sum();
+    let spread = (2.0 * away / earlier.len().saturating_sub(1).max(1) as f64).sqrt();
+    let usual: Vec<f64> = earlier
+        .iter()
+        .copied()
+        .filter(|d| toward(*d) <= OUTSIDE * spread)
+        .collect();
+    let gap = (level - median(usual.iter().copied())?).abs();
+    let far = gap > FAR && gap > FAR_SPREADS * spread;
+    Some(far || days_differ(now, &usual, LEAST_MEMORY)? < CHANCE)
 }
 
 /// How much of its deviation a day takes over from the day before, 0 to 1. A short list makes

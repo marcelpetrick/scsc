@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::buckets::hour_of_day;
+use super::buckets::{hour_of_day, local_day};
 use super::hours::{AtHour, Hours};
 use super::{MIN_SERVER_CHECKS, Metric, Reference, ReferenceKind, Settings, Spread, median};
 use crate::{ConnType, Measurement, Phase};
@@ -210,11 +210,14 @@ struct ServerUsual {
 }
 
 impl ServerUsual {
-    fn of(server: Option<&str>, speeds: &[f64]) -> Option<Self> {
+    /// `steady`: the speeds without the days that were slow as a whole.
+    fn of(server: Option<&str>, speeds: &[f64], steady: &[f64]) -> Option<Self> {
         /// Below this many mean deviations from the median are 5 % of evenly scattered values.
         const RARE: f64 = 1.645 * 1.4826;
         let mbps = median(speeds.iter().copied())?;
-        let scatter = median(speeds.iter().map(|v| (v - mbps).abs()))?;
+        let middle = median(steady.iter().copied()).unwrap_or(mbps);
+        let steady = if steady.is_empty() { speeds } else { steady };
+        let scatter = median(steady.iter().map(|v| (v - middle).abs()))?;
         Some(Self {
             server: server.map(Into::into),
             mbps,
@@ -231,11 +234,39 @@ pub(super) enum Verdict {
     Slow,
 }
 
+/// The checks without the days that were slow as a whole. When a slowdown lasts, they are part
+/// of the time before. Counted as usual scatter, they would soon make every slow check look
+/// usual. A line that only scatters has no such days.
+pub(super) fn without_slow_days<'a>(group: &Group<'a>, metric: Metric) -> Group<'a> {
+    /// A whole day below this share of the usual speed is no scatter.
+    const SLOW_DAY: f64 = 0.8;
+    const LEAST: usize = 3;
+    let usual: HashMap<Option<&str>, f64> = by_server(group, metric)
+        .into_iter()
+        .filter_map(|(name, values)| Some((name, median(values).filter(|v| *v > 0.0)?)))
+        .collect();
+    let mut days: HashMap<i64, Vec<f64>> = HashMap::new();
+    for (m, v) in group {
+        if let Some(usual) = usual.get(&server(m, metric)) {
+            days.entry(local_day(m)).or_default().push(v / usual);
+        }
+    }
+    days.retain(|_, day| {
+        day.len() >= LEAST && median(day.iter().copied()).is_some_and(|share| share < SLOW_DAY)
+    });
+    let steady = |m: &Measurement| !days.contains_key(&local_day(m));
+    group.iter().filter(|(m, _)| steady(m)).copied().collect()
+}
+
 impl Usual {
     fn of(connection: Connection, group: &Group, metric: Metric) -> Option<Self> {
+        let steady = by_server(&without_slow_days(group, metric), metric);
         let servers: Vec<ServerUsual> = by_server(group, metric)
             .into_iter()
-            .filter_map(|(server, speeds)| ServerUsual::of(server, &speeds))
+            .filter_map(|(server, speeds)| {
+                let steady = steady.get(&server).map_or(&[][..], Vec::as_slice);
+                ServerUsual::of(server, &speeds, steady)
+            })
             .collect();
         if servers.is_empty() {
             return None;

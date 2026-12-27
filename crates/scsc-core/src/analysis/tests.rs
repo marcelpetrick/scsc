@@ -422,17 +422,17 @@ fn days_are_compared_like_in_the_tables_of_student() {
         assert!((got - p).abs() < 1e-4, "{t} {df}: {got}");
     }
     // Four days with a deviation of 1 and one that is 5 away: t = 5 / sqrt(4/3 * 5/4).
-    let p = days_differ(&[15.0], &[9.0, 11.0, 11.0, 9.0]).unwrap();
+    let p = days_differ(&[15.0], &[9.0, 11.0, 11.0, 9.0], 0.0).unwrap();
     assert!(
         (p - student_tail(5.0 / (5.0_f64 / 3.0).sqrt(), 3)).abs() < 1e-12,
         "{p}"
     );
     assert_eq!(
-        days_differ(&[15.0], &[9.0]),
+        days_differ(&[15.0], &[9.0], 0.0),
         None,
         "nobody knows how much days differ"
     );
-    assert_eq!(days_differ(&[9.0], &[9.0, 9.0]), Some(1.0));
+    assert_eq!(days_differ(&[9.0], &[9.0, 9.0], 0.0), Some(1.0));
     assert_eq!(days_shift(&[1.0]), None);
     // t = 2 / sqrt(2/3 / 2) with two degrees of freedom.
     let p = days_shift(&[1.0, 2.0, 3.0]).unwrap();

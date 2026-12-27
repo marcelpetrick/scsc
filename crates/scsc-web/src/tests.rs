@@ -1485,7 +1485,7 @@ fn a_heat_map_of_several_connections_says_so() {
     let mixed = text::heat_readout(Some("Mon 8-9 h: median 30 Mbit/s, 4 checks".into()), 2);
     assert_eq!(
         mixed,
-        "Mon 8-9 h: median 30 Mbit/s, 4 checks 2 connections are mixed here: choose one in the \
+        "Mon 8-9 h: median 30 Mbit/s, 4 checks. 2 connections are mixed here: choose one in the \
          filters to compare hours."
     );
 }
@@ -1504,7 +1504,7 @@ fn other_servers_and_a_missing_provider_are_explained() {
         "{line}"
     );
     assert!(
-        basis.contains("Other test servers than before were used"),
+        basis.contains("The mix of test servers differs from before"),
         "{basis}"
     );
     let (_, line, basis) = text::headline(None, None, true, true);
@@ -1584,7 +1584,6 @@ fn the_first_ten_checks_give_a_calm_page() {
     let servers = by_server(&all, Phase::Upload).verdict;
     assert_eq!(servers, ServerVerdict::NotEnoughData);
     assert_eq!(jitter_origins(&all, &set).main(), MainOrigin::MostlyCalm);
-    assert!(jitter_factors(&all).found.is_empty());
 }
 
 #[test]

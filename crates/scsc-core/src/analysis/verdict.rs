@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::buckets::{hour_of_day, local_day};
-use super::connection::{Group, Verdict, by_connection, first_unnamed, has_name, unnamed};
+use super::connection::{
+    Group, Verdict, by_connection, first_unnamed, has_name, unnamed, without_slow_days,
+};
 use super::hours::{AtHour, usual_mean};
 use super::stats::{days_shift, ranks};
 use super::{
@@ -329,7 +331,15 @@ pub fn summarize(
     let before = earlier.map(|earlier| by_connection(earlier, metric));
     let usual = References::of_groups(&groups, before.as_deref(), phase, set);
     let now = judged(&groups, phase, &usual, set);
-    let before = judged(&before.unwrap_or_default(), phase, &usual, set);
+    let before = before.unwrap_or_default();
+    // Days that were slow as a whole do not tell how slow checks follow each other by chance.
+    let steady: Vec<Group> = before
+        .iter()
+        .map(|group| without_slow_days(group, metric))
+        .filter(|group| !group.is_empty())
+        .collect();
+    let steady = judged(&steady, phase, &usual, set);
+    let before = judged(&before, phase, &usual, set);
     let count = |verdict| now.iter().filter(|j| j.verdict == verdict).count();
     PhaseSummary {
         measured: groups.iter().map(Vec::len).sum(),
@@ -339,7 +349,7 @@ pub fn summarize(
             scattered: count(Verdict::Scatter),
         },
         usually_slow_pct: usually_slow(&now, &before, usual.list().len()),
-        longest_slow: longest_slow(&now, &before),
+        longest_slow: longest_slow(&now, &steady),
         unnamed: first_unnamed(&groups),
         slowest_hours: slowest_hours(groups),
         usual,
@@ -385,8 +395,8 @@ pub struct LastDay {
     pub base: Reference,
     pub trend: Trend,
     pub connection: Connection,
-    /// The share of the usual speed of the same servers. Only set when other servers than
-    /// before were used and the two medians would tell something else.
+    /// The share of the usual speed of the same servers. Only set when the mix of servers differs
+    /// from before, by a new list or by chance, and the two medians would tell something else.
     pub same_servers: Option<f64>,
 }
 
