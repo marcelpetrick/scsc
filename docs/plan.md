@@ -31,3 +31,4 @@
 | 2026-12-26 | Public release through GitHub Actions, README, screenshots | step 5, D-012 |
 | 2026-12-26 | Collector on demand in a terminal | D-011, REQ-017 |
 | 2026-12-26 | Crash-safe | REQ-018 |
+| 2026-12-27 | More work side by side: up to eight subagents | AGENTS.md |
