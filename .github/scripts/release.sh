@@ -4,7 +4,8 @@
 # The steps of a release that need more than one line. Used by .github/workflows/release.yml.
 #
 #   release.sh check-tag <tag>          fails unless the tag is v<version in Cargo.toml>
-#   release.sh package <target> <dir>   packs target/release/scsc, README and LICENSE
+#   release.sh package <target> <dir>   packs target/release/scsc, README, LICENSE and the license
+#                                       texts from "cargo xtask licenses"
 #   release.sh changelog <tag>          prints the changes since the version tag before this one
 
 set -euo pipefail
@@ -28,14 +29,18 @@ check_tag() {
 }
 
 package() {
-    local target=$1 out=$2 name box time
+    local target=$1 out=$2 name box time file
+    local files=(README.md LICENSE target/licenses/{THIRD-PARTY-LICENSES.txt,RUST-LIBRARY-LICENSES.html})
+    for file in target/release/scsc "${files[@]}"; do
+        [[ -s $file ]] || die "$file is missing"
+    done
     name=scsc-$(project_version)-$target
     box=$(mktemp -d)
     # shellcheck disable=SC2064 # the folder of now, not of the time when the script ends
     trap "rm -rf -- '$box'" EXIT
     mkdir -p "$box/$name" "$out"
     install -m 755 target/release/scsc "$box/$name/scsc"
-    install -m 644 README.md LICENSE "$box/$name/"
+    install -m 644 "${files[@]}" "$box/$name/"
     # Same commit, same archive: fixed order, owner and time.
     time=$(git log -1 --format=%ct)
     tar -C "$box" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$time" -cf - "$name" |

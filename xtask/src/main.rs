@@ -7,10 +7,13 @@ use std::process::{Command, ExitCode};
 
 use wasm_bindgen_cli_support::Bindgen;
 
+mod licenses;
+
 const TARGET: &str = "wasm32-unknown-unknown";
 const USAGE: &str = "Usage:
-  cargo xtask web     build the dashboard into web/dist
-  cargo xtask build   build the dashboard and then the release program";
+  cargo xtask web        build the dashboard into web/dist
+  cargo xtask build      build the dashboard and then the release program
+  cargo xtask licenses   write the license texts of all crates into target/licenses";
 
 /// Starts the module, so that the page needs no script of its own.
 const START: &str = r#"
@@ -29,6 +32,7 @@ fn main() -> ExitCode {
     let result = match task.as_deref() {
         Some("web") => web(),
         Some("build") => web().and_then(|()| cargo(&["build", "--release", "-p", "scsc"], &[])),
+        Some("licenses") => licenses::write(),
         _ => Err(USAGE.to_string()),
     };
     match result {

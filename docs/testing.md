@@ -32,9 +32,31 @@ To remove the fetched tools, delete the folder `.pipeline-tools`.
 | `test` | Line coverage | Fewer than 99 % of the lines ran in the tests |
 | `build` | `cargo xtask build` | The dashboard does not have exactly its four files, or the program reports another version than `Cargo.toml` |
 | `build` | Smoke test | The release program cannot write demo data, or its server does not return the four files and `/api/info`, or it accepts a foreign `Host` header (REQ-015) |
-| `e2e` | End-to-end tests | A user journey in a real browser fails. The step says `SKIPPED` as long as `crates/scsc-e2e` does not exist |
+| `build` | License texts | A crate in the program or the dashboard has no license text and no written exception in `xtask/src/licenses.rs` |
+| `build` | Release archive | The archive does not hold exactly the program, `README.md`, `LICENSE` and the two files with the license texts |
+| `e2e` | End-to-end tests | A user journey through the release program in a real browser fails |
 
 Every Cargo step uses `--locked`: an outdated `Cargo.lock` is an error.
+
+## Run single tests
+
+```sh
+cargo test
+```
+
+This runs the tests of the program. It needs neither a browser nor the dashboard. `cargo test --workspace` also runs the end-to-end tests. For these, run `cargo xtask build` first and install Chrome or Chromium; without them the tests fail and say what is missing.
+
+| Setting | Effect on the end-to-end tests |
+|---|---|
+| `CHROME=/path/to/browser` | Uses this browser, not the first known one that starts |
+| `SCSC_BIN=/path/to/scsc` | Tests this program, not `target/release/scsc` |
+
+To take the pictures in `docs/img` again after a change of the dashboard:
+
+```sh
+cargo xtask build
+cargo run --package scsc-e2e --example screenshots
+```
 
 Tests never use the internet. Tests that need it are marked `#[ignore]` and run only by hand:
 
@@ -69,6 +91,12 @@ Put calculations of the dashboard next to `ui`, not into it, so that they count.
 
 The workflow stops at once if the tag differs from the version in `Cargo.toml`. It publishes only after all CI jobs passed on the tagged commit and both programs passed the smoke test on their own kind of processor. The programs are built on Ubuntu 22.04 and need glibc 2.35 or newer. The changelog comes from the Conventional Commits since the version tag before.
 
+Each archive holds the program, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES.txt` with the license texts of all crates in the program and the dashboard, and `RUST-LIBRARY-LICENSES.html` for the standard library of Rust. `cargo xtask licenses` writes the last two into `target/licenses`.
+
+If a job fails for a reason outside the project, such as a lost connection, use "Re-run failed jobs" on the page of the run. If the last job already created a release, delete that release first, but keep the tag.
+
+GitHub removes the Ubuntu 22.04 runners on 2027-04-17, and switches them off for some hours on 2027-03-23, 03-30, 04-06 and 04-13. Before that, move the `program` job to `ubuntu-24.04` and `ubuntu-24.04-arm`. The programs then need glibc 2.39.
+
 To check a download, put it next to `SHA256SUMS` and run `sha256sum --check --ignore-missing SHA256SUMS`. It prints `OK`.
 
 To see the changelog of a local tag: `.github/scripts/release.sh changelog v<version>`.
@@ -82,4 +110,4 @@ To see the changelog of a local tag: `.github/scripts/release.sh changelog v<ver
 | Checking tools, with checksums | `check_tools` in `localPipeline.sh` |
 | Actions, as full commit IDs | `.github/workflows/` |
 
-Rust 1.101.0 came out on 2026-12-24, two days before the pipeline was written. The project stays on 1.100.1 until the full pipeline has passed with 1.101.0.
+Rust stays on 1.100.1 for now, although 1.101.0 is out since 2026-12-24. Tests, build and end-to-end tests pass with 1.101.0, but its clippy has five new findings (`unnecessary_lazy_evaluations`) in `stats.rs`, `verdict.rs`, `ping.rs` and `transfer.rs`. When these are fixed, set the version in `rust-toolchain.toml` and run `./localPipeline.sh`.

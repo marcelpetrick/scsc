@@ -17,6 +17,8 @@ readonly WEB_TARGET=wasm32-unknown-unknown
 readonly RELEASE_TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 readonly DASHBOARD_FILES=(index.html style.css scsc_web.js scsc_web_bg.wasm)
 readonly SCSC=target/release/scsc
+# In the order of "LC_ALL=C sort".
+readonly ARCHIVE_FILES=(LICENSE README.md RUST-LIBRARY-LICENSES.html THIRD-PARTY-LICENSES.txt scsc)
 
 # Line coverage: the smallest share in percent, and all that is left out of it (D-010).
 readonly COVERAGE_MIN=99
@@ -370,14 +372,12 @@ check_coverage() {
 }
 
 run_tests() {
-    local crate excluded=()
+    local crate excluded=(--exclude scsc-e2e)
     step "tests"
     cargo test --locked --workspace --exclude scsc-e2e
     step "line coverage"
-    for crate in scsc-e2e "${COVERAGE_EXCLUDED_CRATES[@]}"; do
-        if [[ -d $crate || -d crates/$crate ]]; then
-            excluded+=(--exclude "$crate")
-        fi
+    for crate in "${COVERAGE_EXCLUDED_CRATES[@]}"; do
+        excluded+=(--exclude "$crate")
     done
     cargo llvm-cov --locked --workspace "${excluded[@]}" --lcov --output-path "$workdir/lcov.info"
     check_coverage "$workdir/lcov.info"
@@ -456,12 +456,27 @@ run_smoke() {
     printf 'The dashboard and /api/info answer; a foreign Host header is refused.\n'
 }
 
+run_archive() {
+    step "license texts (cargo xtask licenses)"
+    cargo run --locked --quiet --package xtask -- licenses
+    step "release archive"
+    local box=$workdir/archive target name files text
+    target=$(rustc --print host-tuple)
+    name=scsc-$(project_version)-$target
+    .github/scripts/release.sh package "$target" "$box"
+    tar -xzf "$box/$name.tar.gz" -C "$box"
+    files=$(cd "$box/$name" && find . -type f -size +0 -printf '%P\n' | LC_ALL=C sort)
+    [[ $files == "$(printf '%s\n' "${ARCHIVE_FILES[@]}")" ]] ||
+        die "the archive holds other files than expected: $files"
+    # One from the program, one from the dashboard, and the note of SQLite.
+    for text in 'Used by: .*rusqlite ' 'Used by: .*wasm-bindgen ' 'The author disclaims copyright'; do
+        grep -q -- "$text" "$box/$name/THIRD-PARTY-LICENSES.txt" || die "no license text for: $text"
+    done
+    "$box/$name/scsc" --version
+}
+
 run_e2e() {
     step "end-to-end tests"
-    if [[ ! -d crates/scsc-e2e ]]; then
-        printf 'SKIPPED: crates/scsc-e2e does not exist yet\n'
-        return
-    fi
     cargo test --locked --package scsc-e2e
 }
 
@@ -488,5 +503,8 @@ if has_part supply; then run_supply; fi
 if has_part sbom; then run_sbom; fi
 if has_part test; then run_tests; fi
 if has_part build || has_part e2e; then run_build; fi
-if has_part build; then run_smoke; fi
+if has_part build; then
+    run_smoke
+    run_archive
+fi
 if has_part e2e; then run_e2e; fi
