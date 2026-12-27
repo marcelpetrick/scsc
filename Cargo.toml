@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/scsc-core", "crates/scsc", "crates/scsc-web", "xtask"]
+members = ["crates/scsc-core", "crates/scsc", "crates/scsc-web", "crates/scsc-e2e", "xtask"]
 default-members = ["crates/scsc-core", "crates/scsc"]
 
 [workspace.package]

@@ -68,23 +68,31 @@ fn spread(checks: &[&Measurement], metric: Metric) -> Option<Spread> {
     Spread::of(checks.iter().filter_map(|m| metric.of_idle(m)))
 }
 
-/// Median of the chosen time, with the change against the same length of time before.
+/// Median of the chosen time, with the change against the same length of time before. The change
+/// is that of the most used connection, or else moving to another place would look like one.
 fn median_tile(kind: &Kind, now: &[&Measurement], before: &[&Measurement]) -> Tile {
     let current = spread(now, kind.metric);
-    let earlier = spread(before, kind.metric).filter(|s| s.count >= MIN_CHECKS);
-    let change = current
-        .zip(earlier)
-        .and_then(|(c, e)| change_pct(c.median, e.median));
+    let change = like_with_like(now, before, kind.metric)
+        .and_then(|pair| change_pct(pair.now.median, pair.before.median));
     let (note, tone) = match change {
         None if current.is_none() => ("not measured".into(), Tone::Neutral),
-        None => ("median; no earlier data to compare".into(), Tone::Neutral),
+        None => (
+            "median; too little earlier data on the same connection".into(),
+            Tone::Neutral,
+        ),
         // Single checks scatter, so small changes mean nothing.
-        Some(pct) if pct.abs() < 5.0 => ("median; as in the time before".into(), Tone::Neutral),
+        Some(pct) if pct.abs() < 5.0 => (
+            "median; as in the time before on the same connection".into(),
+            Tone::Neutral,
+        ),
         Some(pct) => {
             let good = (pct > 0.0) == kind.more_is_better;
             let tone = if good { Tone::Good } else { Tone::Bad };
             (
-                format!("median; {} against the time before", signed_pct(pct)),
+                format!(
+                    "median; {} against the time before on the same connection",
+                    signed_pct(pct)
+                ),
                 tone,
             )
         }
@@ -105,7 +113,7 @@ fn slow_tile(shares: [Share; 2], before: [Share; 2]) -> Tile {
     let known = |s: [Share; 2]| s.iter().any(|s| s.percent().is_some());
     let note = match (known(shares), known(before)) {
         (false, _) => "not enough data".into(),
-        (true, false) => "download / upload; no earlier data to compare".into(),
+        (true, false) => "download / upload; too little earlier data".into(),
         (true, true) => format!("download / upload; {} % in the time before", pair(before)),
     };
     let value = if known(shares) {
@@ -166,8 +174,7 @@ pub fn tiles(
 ) -> Vec<Tile> {
     let share = |checks: &[&Measurement], phase| {
         // Both times against the same reference, or else the change would hide itself.
-        let base = reference(now, phase, set);
-        share_of_slow(checks, phase, base.as_ref(), set)
+        share_of_slow(checks, phase, &References::of(now, phase, set), set)
     };
     let both =
         |checks: &[&Measurement]| [share(checks, Phase::Download), share(checks, Phase::Upload)];

@@ -140,6 +140,7 @@ main > *, #content > *, #results > *, [role="tabpanel"] > * { min-width: 0; }
 
 .top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 4px 4px 14px; }
 .top .buttons { margin-left: auto; }
+.brand { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
 .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 footer { padding: 14px 4px; font-size: 0.82rem; }
 
@@ -187,11 +188,12 @@ button[aria-pressed="true"], button[aria-selected="true"] {
 .insights { margin-top: 6px; color: var(--ink-2); }
 
 .filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.more { flex-basis: 100%; padding-top: 10px; border-top: 1px solid var(--axis); }
 .presets, .switch { display: flex; gap: 4px; }
 .field { display: grid; gap: 2px; min-width: 0; }
 .field > span { font-size: 0.78rem; color: var(--ink-2); }
 .check { display: flex; align-items: center; gap: 6px; min-height: 34px; }
-#match-count { margin-left: auto; align-self: center; font-size: 0.85rem; }
+.filters input[type="date"] { width: 8.9rem; padding: 4px 8px; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
 .tile { padding: 12px 14px; display: grid; gap: 2px; align-content: start; }
@@ -219,6 +221,7 @@ canvas { display: block; width: 100%; background: var(--surface); border-radius:
 .plot.tall { height: 260px; }
 .plot.moving { cursor: grabbing; }
 .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 0.82rem; color: var(--ink-2); }
+#reference { align-items: center; }
 .legend li { display: flex; align-items: center; gap: 6px; }
 .key { flex: none; width: 16px; height: 0; border-top: 3px solid var(--other); border-radius: 2px; }
 .k-down, .c0 { border-color: var(--down); }
@@ -235,6 +238,7 @@ canvas { display: block; width: 100%; background: var(--surface); border-radius:
 .m-busy { width: 9px; height: 9px; border: 2px solid var(--ink-2); border-radius: 50%; }
 
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr)); gap: 14px; }
+.pair { align-items: start; }
 .pair > * { min-width: 0; display: grid; gap: 10px; align-content: start; }
 #panel-jitter .glass { display: grid; gap: 10px; }
 .lead { font-size: 1.1rem; font-weight: 600; }
@@ -259,10 +263,11 @@ canvas { display: block; width: 100%; background: var(--surface); border-radius:
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 .servers, .bars { display: grid; gap: 10px; }
-.servers button { width: 100%; display: grid; gap: 4px; text-align: left; padding: 8px 12px; }
+.servers button { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; text-align: left; padding: 8px 12px; }
 .servers .name { font-weight: 600; overflow-wrap: anywhere; }
 .servers .text { font-size: 0.85rem; }
 .track { position: relative; height: 14px; }
+.servers .track { order: 1; flex: 1 0 100%; }
 .track::before { content: ""; position: absolute; inset: 6px 0 auto; height: 1px; background: var(--axis); }
 .track i { position: absolute; }
 .track .range { top: 5px; height: 4px; border-radius: 2px; background: var(--down); opacity: 0.45; }
@@ -276,10 +281,10 @@ canvas { display: block; width: 100%; background: var(--surface); border-radius:
 .plain { display: grid; gap: 6px; }
 
 .scroll { overflow-x: auto; margin: 10px 0; }
-.checks { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.checks { width: 100%; font-size: 0.9rem; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .checks th { text-align: left; white-space: nowrap; padding: 2px; }
-.checks th button { border-color: transparent; background: none; padding: 4px 8px; font-weight: 600; }
-.checks td { padding: 5px 10px; border-top: 1px solid var(--axis); white-space: nowrap; }
+.checks th button { border-color: transparent; background: none; padding: 4px 6px; font-weight: 600; }
+.checks td { padding: 5px 8px; border-top: 1px solid var(--axis); white-space: nowrap; }
 .checks td button { padding: 0 6px; min-height: 28px; }
 .checks tbody tr { cursor: pointer; }
 .checks tbody tr:hover { background: var(--control); }
@@ -311,7 +316,8 @@ dialog::backdrop { background: rgba(10, 16, 32, 0.45); }
 #settings { width: min(400px, calc(100vw - 24px)); }
 #settings-form { display: grid; gap: 12px; }
 #samples { display: grid; gap: 12px; margin: 10px 0; }
-.groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 14px 24px; }
+.groups { columns: 2 270px; column-gap: 24px; }
+.groups section { break-inside: avoid; padding-bottom: 14px; }
 .groups dl { margin: 6px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 0.87rem; }
 .groups dt { color: var(--ink-2); }
 .groups dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
@@ -320,7 +326,7 @@ dialog::backdrop { background: rgba(10, 16, 32, 0.45); }
   body { padding: 8px; }
   .glass { padding: 12px; border-radius: 14px; }
   .filters .field { flex: 1 1 130px; }
-  .filters input, .filters select { width: 100%; }
+  .filters input[type="date"], .filters select { width: 100%; }
   .plot.tall { height: 210px; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .heat { border-spacing: 1px; }

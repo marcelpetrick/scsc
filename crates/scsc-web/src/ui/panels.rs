@@ -12,7 +12,7 @@ use crate::data::{choices, mostly, page_state};
 use crate::details;
 use crate::format::{megabytes, number, value};
 use crate::scale::heat_level;
-use crate::state::{Range, Tab, Theme, name_of};
+use crate::state::{Range, Tab, Theme, more_filters, name_of};
 use crate::table::{Column, PAGE, connection, page_count};
 use crate::text::{self, JitterFacts, Mood};
 use crate::tiles::{Tone, tiles};
@@ -204,6 +204,12 @@ fn controls(app: &App) {
     );
     fill("f-host", &names(|m| Some(&m.hostname)), f.hostname.clone());
     fill("f-status", &statuses(app), f.status.as_ref().map(name_of));
+    let active = more_filters(f);
+    let more = match active {
+        0 => "More filters".to_string(),
+        n => format!("More filters ({n})"),
+    };
+    set_text("more", &more);
     if let Some(busy) = by_id::<HtmlInputElement>("f-busy") {
         busy.set_checked(f.hide_under_load);
     }
@@ -254,8 +260,10 @@ fn headline(app: &App) {
     let checks: Vec<&Measurement> = app.all.iter().filter(|m| filter.matches(m)).collect();
     let day = |phase| last_day(&checks, phase, set, end);
     let until_now = now - end < time::HOUR;
-    let (mood, line) = text::headline(day(Phase::Download), day(Phase::Upload), until_now);
+    let (down, up) = (day(Phase::Download), day(Phase::Upload));
+    let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), until_now);
     set_text("headline", &line);
+    set_text("basis", &basis);
     let (class, icon) = match mood {
         Mood::Good => ("icon good", "\u{2713}"),
         Mood::Warn => ("icon warn", "!"),
@@ -267,6 +275,13 @@ fn headline(app: &App) {
     let (Some(down), Some(up)) = (app.summary(Phase::Download), app.summary(Phase::Upload)) else {
         return;
     };
+    let usual = text::usual_speeds(&down.usual, &up.usual);
+    show("reference", usual.is_some());
+    show(
+        "reference-key",
+        [down, up].iter().any(|s| s.usual.line().is_some()),
+    );
+    set_text("reference-text", &usual.unwrap_or_default());
     with_id("insights", |list| {
         dom::clear(list);
         for line in text::insights(down, up, &dom::offset) {
@@ -501,6 +516,10 @@ fn server_track(row: &ServerStat, overall: Option<f64>, max: f64, phase: Phase) 
 pub fn server_legend(app: &App) {
     with_id("server-legend", |list| {
         dom::clear(list);
+        // The colours of the servers would contradict those of the two directions.
+        for id in ["key-down", "key-up"] {
+            show(id, app.prefs.color_by.is_none());
+        }
         let Some(phase) = app.prefs.color_by else {
             return;
         };
@@ -513,7 +532,16 @@ pub fn server_legend(app: &App) {
         for (i, name) in app.prefs.slots(phase).iter().enumerate() {
             entry(&format!("c{i}"), name);
         }
-        entry("", "Other or not known");
+        let slots = app.prefs.slots(phase);
+        let rest: Vec<String> = choices(&app.all, |m| match phase {
+            Phase::Download => m.download_server.as_deref(),
+            Phase::Upload => m.upload_server.as_deref(),
+        })
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !slots.contains(name))
+        .collect();
+        entry("", &text::other_servers(&rest));
     });
 }
 

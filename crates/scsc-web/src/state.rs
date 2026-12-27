@@ -147,6 +147,22 @@ impl Prefs {
     }
 }
 
+/// How many of the filters below "More filters" are set.
+pub fn more_filters(f: &Filter) -> usize {
+    [
+        f.network.is_some(),
+        f.wifi_band.is_some(),
+        f.access_point.is_some(),
+        f.download_server.is_some(),
+        f.upload_server.is_some(),
+        f.hostname.is_some(),
+        f.status.is_some(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count()
+}
+
 /// More colours than this cannot be told apart safely by everyone.
 pub const SLOTS: usize = 3;
 

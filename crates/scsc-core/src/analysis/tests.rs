@@ -204,28 +204,34 @@ fn weekday_and_hour_use_the_local_time_of_the_check() {
 fn the_reference_is_the_contract_or_else_the_median() {
     let mut checks = hourly(MONDAY, &[80.0, 90.0, 100.0, 110.0, 120.0]);
     let set = Settings::default();
-    let r = reference(&refs(&checks), Phase::Download, &set).unwrap();
-    assert_eq!((r.mbps, r.kind), (100.0, ReferenceKind::Median));
+    let line = |checks: &[Measurement], set: &Settings| {
+        let r = References::of(&refs(checks), Phase::Download, set).line()?;
+        Some((r.mbps, r.kind))
+    };
+    assert_eq!(line(&checks, &set), Some((100.0, ReferenceKind::Median)));
     let contract = Settings {
         contract_down_mbps: Some(200.0),
         ..set
     };
-    let r = reference(&refs(&checks), Phase::Download, &contract).unwrap();
-    assert_eq!((r.mbps, r.kind), (200.0, ReferenceKind::Contract));
-    checks[0].under_load = true;
-    assert!(
-        reference(&refs(&checks), Phase::Download, &set).is_none(),
-        "only 4 count"
+    assert_eq!(
+        line(&checks, &contract),
+        Some((200.0, ReferenceKind::Contract))
     );
+    checks[0].under_load = true;
+    assert_eq!(line(&checks, &set), None, "only 4 count");
+    // Two connections: one line would be wrong for both.
+    let mixed = home_and_office(3);
+    assert_eq!(line(&mixed, &set), None);
+    assert!(line(&mixed, &contract).is_some());
+    let usual = References::of(&refs(&mixed), Phase::Download, &set);
+    let seen: Vec<_> = usual.medians().iter().map(|u| (u.mbps, u.checks)).collect();
+    assert_eq!(seen, [(32.0, 39), (102.0, 33)], "the most used one first");
 }
 
 #[test]
 fn slow_is_below_the_share_and_none_is_not_slow() {
     let set = Settings::default();
-    let r = Reference {
-        mbps: 100.0,
-        kind: ReferenceKind::Median,
-    };
+    let r = References::of(&refs(&hourly(MONDAY, &[100.0; 5])), Phase::Download, &set);
     let of = |v| judge(&check(MONDAY, v), Phase::Download, &r, &set);
     assert_eq!(of(Some(69.9)), Some(Speed::Slow));
     assert_eq!(of(Some(70.0)), Some(Speed::Normal));
@@ -899,4 +905,48 @@ fn a_filter_without_times_keeps_the_rest() {
         ..Filter::default()
     };
     assert_eq!(f.any_time(), want);
+}
+
+/// Long working days at a slow line, the rest at a fast one. Both are as always.
+fn home_and_office(days: i64) -> Vec<Measurement> {
+    (0..days * 24)
+        .map(|h| {
+            let office = h / 24 % 7 < 5 && (7..20).contains(&(h % 24));
+            let wave = f64::from((h % 5) as i32);
+            let mut m = check(
+                MONDAY + h * HOUR,
+                Some(if office { 30.0 } else { 100.0 } + wave),
+            );
+            m.isp = Some(if office { "Office Net" } else { "Home Net" }.into());
+            m.ssid = Some(if office { "Office" } else { "Home" }.into());
+            m
+        })
+        .collect()
+}
+
+#[test]
+fn moving_between_home_and_office_is_not_slow_or_fast() {
+    let checks = home_and_office(10);
+    let set = Settings::default();
+    let s = summarize(&refs(&checks), Phase::Download, &set);
+    assert_eq!((s.share.judged, s.share.slow), (240, 0));
+    assert!(s.slowest_hours.is_empty(), "{:?}", s.slowest_hours);
+    assert_eq!(s.longest_slow, None);
+    // Weekends and working days are mixed in another way, the verdict stays.
+    for end in 4 * 24..10 * 24 {
+        let day = last_day(&refs(&checks), Phase::Download, &set, MONDAY + end * HOUR);
+        assert_eq!(day.unwrap().trend, Trend::Same, "{end}");
+    }
+}
+
+#[test]
+fn a_new_provider_has_no_usual_speed_yet() {
+    let mut checks = hourly(MONDAY, &[100.0; 72]);
+    for (i, m) in checks.iter_mut().enumerate() {
+        m.isp = Some(if i < 48 { "Old" } else { "New" }.into());
+        m.download_mbps = Some(if i < 48 { 100.0 } else { 230.0 });
+    }
+    let end = MONDAY + 3 * DAY - 1;
+    let set = Settings::default();
+    assert_eq!(last_day(&refs(&checks), Phase::Download, &set, end), None);
 }

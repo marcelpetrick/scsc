@@ -3,7 +3,7 @@
 
 use std::f64::consts::TAU;
 
-use scsc_core::analysis::{Metric, ReferenceKind};
+use scsc_core::analysis::Metric;
 use scsc_core::{ApiPulses, Measurement, Phase, PingPoint, PulseBucket, PulseStats};
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement};
@@ -319,6 +319,10 @@ pub fn frame(app: &App) {
         duration(to - from)
     );
     dom::set_text("readout", &readout);
+    dom::with_id("readout", |e| {
+        dom::set_attr(e, "data-from", &from.to_string());
+        dom::set_attr(e, "data-to", &to.to_string());
+    });
     overview(app, &colors);
     let mut tip = None;
     for chart in &CHARTS {
@@ -349,9 +353,6 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
     let (top, ticks) = nice_axis(top, 4);
     plot.grid(&ticks, top);
     plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
-    if speed {
-        reference_lines(app, &plot, top);
-    }
     let by_server = app.prefs.color_by.filter(|_| speed);
     plot.clipped(0.0, || {
         for (_, color, segments) in &drawn {
@@ -366,6 +367,9 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
             }
         }
     });
+    if speed {
+        reference_lines(app, &plot, top);
+    }
     plot.clipped(6.0, || {
         for (metric, color, segments) in &drawn {
             let phase = phase_of(*metric);
@@ -374,8 +378,8 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
                 Some(_) => {}
                 None => dots(&plot, app.points(*metric), view, mode, top, color, sight),
             }
-            if let (Mode::Buckets { .. }, Some(phase)) = (mode, phase) {
-                slow_buckets(app, &plot, phase, segments, top);
+            if phase.is_some() {
+                slow_buckets(app, &plot, segments, top);
             }
         }
     });
@@ -422,34 +426,18 @@ fn axis_top(
         .fold(limit, |top, r| top.max(r.mbps))
 }
 
+/// Names and numbers stand below the title: on the plot they would cover the lines.
 fn reference_lines(app: &App, plot: &Plot, top: f64) {
-    let mut last: Option<f64> = None;
-    for (phase, name) in [(Phase::Download, "Download"), (Phase::Upload, "Upload")] {
+    for phase in [Phase::Download, Phase::Upload] {
         let Some(base) = app.reference(phase) else {
             continue;
         };
         let y = plot.y(base.mbps, top);
         plot.stroke("ink-2", 1.5);
-        let _ = plot
-            .ctx
-            .set_line_dash(&js_sys::Array::of2(&6.into(), &4.into()));
+        let dash = js_sys::Array::of2(&6.into(), &4.into());
+        let _ = plot.ctx.set_line_dash(&dash);
         plot.segment((LEFT, y), (LEFT + plot.w, y));
         let _ = plot.ctx.set_line_dash(&js_sys::Array::new());
-        let kind = match base.kind {
-            ReferenceKind::Contract => "contract",
-            ReferenceKind::Median => "median",
-        };
-        // Two lines close together: the second label goes below its line.
-        let below = last.is_some_and(|l| (l - y).abs() < 16.0);
-        let label_y = if below { y + 14.0 } else { y - 5.0 };
-        last = Some(y);
-        let text = format!("{name} {kind} {}", number(base.mbps));
-        plot.ctx.set_line_width(4.0);
-        plot.ctx.set_stroke_style_str(plot.colors.get("surface"));
-        plot.ctx.set_text_align("right");
-        let _ = plot.ctx.stroke_text(&text, LEFT + plot.w - 4.0, label_y);
-        plot.fill("ink-2");
-        plot.text(&text, LEFT + plot.w - 4.0, label_y, "right");
     }
 }
 
@@ -488,12 +476,8 @@ fn dots(
     }
 }
 
-fn slow_buckets(app: &App, plot: &Plot, phase: Phase, segments: &[Vec<Stop>], top: f64) {
-    let Some(base) = app.reference(phase) else {
-        return;
-    };
-    let limit = base.mbps * app.prefs.settings.slow_share();
-    let inside = |s: &&Stop| app.view.contains(s.t) && s.v < limit;
+fn slow_buckets(app: &App, plot: &Plot, segments: &[Vec<Stop>], top: f64) {
+    let inside = |s: &&Stop| app.view.contains(s.t) && s.slow;
     for s in segments.iter().flatten().filter(inside) {
         plot.slow_mark(plot.x(app.view.x_of(s.t, 1.0)), plot.y(s.v, top));
     }
@@ -509,6 +493,12 @@ fn server_of(m: &Measurement, phase: Phase) -> Option<&String> {
     }
 }
 
+fn server_color(m: &Measurement, phase: Phase, slots: &[String]) -> &'static str {
+    server_of(m, phase)
+        .and_then(|s| slots.iter().position(|n| n == s))
+        .map_or("other", |n| SERVER_COLORS[n % SERVER_COLORS.len()])
+}
+
 fn server_dots(app: &App, plot: &Plot, phase: Phase, top: f64) {
     let points = app.points(Metric::speed(phase));
     let slots = app.prefs.slots(phase);
@@ -518,8 +508,7 @@ fn server_dots(app: &App, plot: &Plot, phase: Phase, top: f64) {
         let (Some(m), Some(v), true) = (check, p.v, app.view.contains(p.t)) else {
             continue;
         };
-        let slot = server_of(m, phase).and_then(|s| slots.iter().position(|n| n == s));
-        let color = slot.map_or("other", |n| SERVER_COLORS[n % SERVER_COLORS.len()]);
+        let color = server_color(m, phase, slots);
         let x = plot.x(app.view.x_of(p.t, 1.0));
         if v > top {
             plot.above_mark(x, color);
@@ -557,6 +546,13 @@ fn hover(app: &App, plot: &Plot, chart: &Chart, mode: Mode, top: f64) -> Option<
     plot.crosshair(x);
     for (metric, color) in chart.lines {
         let p = app.points(*metric)[at];
+        let color = match (app.prefs.color_by, phase_of(*metric)) {
+            (Some(by), Some(phase)) if by == phase => {
+                server_color(check, phase, app.prefs.slots(phase))
+            }
+            (Some(_), Some(_)) => "axis",
+            _ => color,
+        };
         if let Some(v) = p.v.filter(|v| *v <= top) {
             plot.mark(x, plot.y(v, top), 5.0, color, p.busy);
         }
@@ -607,6 +603,7 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
                         v: *v,
                         low: *v,
                         high: *high,
+                        slow: false,
                     })
                     .collect();
                 plot.band_and_line(&stops, view, top, color, 2.0);
@@ -782,6 +779,7 @@ fn short_chart(id: &str, colors: &Colors, series: &[(&str, Timed)]) {
                     v,
                     low: v,
                     high: v,
+                    slow: false,
                 })
                 .collect();
             plot.band_and_line(&stops, &w, top, color, 2.0);

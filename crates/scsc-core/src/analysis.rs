@@ -7,6 +7,7 @@
 //! Only the search for factors of jitter keeps them: there the load is one of the questions.
 
 mod buckets;
+mod connection;
 mod factors;
 mod filter;
 mod jitter;
@@ -17,6 +18,7 @@ mod tests;
 mod verdict;
 
 pub use buckets::{Bucket, bucket_width_ms, by_hour, by_weekday_hour, time_buckets};
+pub use connection::{Connection, Pair, References, Usual, like_with_like};
 pub use factors::{Factor, FactorReport, FactorResult, Side, holm, jitter_factors, spearman};
 pub use filter::{Band, Filter, Metric};
 pub use jitter::{
@@ -28,5 +30,5 @@ pub use servers::{MIN_SERVER_CHECKS, ServerReport, ServerStat, ServerVerdict, by
 pub use stats::{Spread, change_pct, chi_square_tail, kruskal_wallis, mean, median, percentile};
 pub use verdict::{
     HourStat, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind, Settings, Share,
-    SlowPeriod, Speed, Trend, judge, last_day, reference, share_of_slow, summarize,
+    SlowPeriod, Speed, Trend, judge, last_day, share_of_slow, summarize,
 };

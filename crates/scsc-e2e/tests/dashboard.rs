@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! User journeys through the dashboard in a real browser, with demo data.
+
+use std::collections::HashMap;
+
+use scsc_core::{ConnType, Measurement};
+use scsc_e2e::{Page, Scsc, Span};
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut v: Vec<f64> = values.collect();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    (n > 0).then(|| (v[(n - 1) / 2] + v[n / 2]) / 2.0)
+}
+
+/// Number as the page writes it: three digits at least, no empty decimals.
+fn shown(v: f64) -> String {
+    let text = match v {
+        v if v >= 99.95 => return format!("{v:.0}"),
+        v if v >= 1.0 => format!("{v:.1}"),
+        v => format!("{v:.2}"),
+    };
+    let short = text.trim_end_matches('0').trim_end_matches('.');
+    short.to_string()
+}
+
+fn within(checks: &[Measurement], from: i64, to: i64) -> Vec<&Measurement> {
+    let inside = |m: &&Measurement| m.started_at_ms > from && m.started_at_ms <= to;
+    checks.iter().filter(inside).collect()
+}
+
+type Speed = fn(&Measurement) -> Option<f64>;
+
+fn idle(checks: &[&Measurement], speed: Speed) -> Option<f64> {
+    median(
+        checks
+            .iter()
+            .filter(|m| !m.under_load)
+            .filter_map(|m| speed(m)),
+    )
+}
+
+/// Medians of the last day and of the 30 days before, both on the connection that was used
+/// most in the last day.
+fn last_day(checks: &[Measurement], now: i64, speed: Speed) -> (f64, f64) {
+    let key = |m: &Measurement| (m.conn_type, m.isp.clone(), m.ssid.clone());
+    let useful = |m: &&Measurement| !m.under_load && speed(m).is_some();
+    let day = within(checks, now - DAY, now);
+    let mut counts = HashMap::new();
+    for m in day.iter().copied().filter(useful) {
+        let entry = counts.entry(key(m)).or_insert((0, 0));
+        *entry = (entry.0 + 1, m.started_at_ms);
+    }
+    let main = counts.into_iter().max_by_key(|(_, count)| *count);
+    let main = main.expect("checks in the last day").0;
+    let same = |list: Vec<&Measurement>| {
+        let list: Vec<&Measurement> = list.into_iter().filter(|m| key(m) == main).collect();
+        idle(&list, speed).expect("checks on this connection")
+    };
+    (same(day), same(within(checks, now - 31 * DAY, now - DAY)))
+}
+
+/// First number in a text such as "168 of 1440 checks".
+fn count(page: &mut Page) -> usize {
+    let text = page.text("match-count");
+    let first = text.split(' ').next().unwrap_or_default();
+    first
+        .parse()
+        .unwrap_or_else(|_| panic!("no number: {text}"))
+}
+
+fn wait_count(page: &mut Page, wanted: usize) {
+    page.wait_text("match-count", &format!("{wanted} of "));
+    assert_eq!(count(page), wanted);
+}
+
+fn near(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+// REQ-013
+#[test]
+fn headline_and_tiles_match_the_numbers_of_the_api() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    let checks = scsc.checks();
+    let Span { from, to } = page.span();
+    let (from, now) = (from as i64, to as i64);
+    assert!(near((now - from) as f64, (7 * DAY) as f64, 1_000.0));
+
+    let week = within(&checks, from - 1, now);
+    wait_count(&mut page, week.len());
+    let values: [(&str, Speed); 4] = [
+        ("tile-download", |m| m.download_mbps),
+        ("tile-upload", |m| m.upload_mbps),
+        ("tile-ping", |m| m.ping_ms),
+        ("tile-jitter", |m| m.ping_jitter_ms),
+    ];
+    for (tile, value) in values {
+        let wanted = shown(idle(&week, value).expect("values in the last week"));
+        let text = page.text(tile);
+        assert!(text.contains(&wanted), "{tile}: {text}, not {wanted}");
+    }
+
+    let headline = page.text("headline");
+    let directions: [(&str, Speed); 2] = [
+        ("Download", |m| m.download_mbps),
+        ("Upload", |m| m.upload_mbps),
+    ];
+    for (name, speed) in directions {
+        let (recent, usual) = last_day(&checks, now, speed);
+        assert!(
+            headline.contains(&shown(recent)),
+            "{name} {recent}: {headline}"
+        );
+        let word = match recent / usual {
+            r if r < 0.7 => "is slower than usual",
+            r if r < 0.9 => "is a little slower than usual",
+            r if r > 1.3 => "is faster than usual",
+            _ => "as usual",
+        };
+        let both = headline.contains("are as fast as usual") && word == "as usual";
+        let own = headline.contains(&format!("{name} {word}"))
+            || headline.contains(&format!("{name} is {word}"));
+        assert!(both || own, "{name} {recent} of {usual}: {headline}");
+    }
+    page.wait_text("basis", "on the same connection");
+    page.assert_clean();
+}
+
+// REQ-013
+#[test]
+fn a_contract_replaces_the_usual_speed_and_few_checks_give_no_verdict() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("settings-open");
+    page.enter("s-down", "1000");
+    page.click("settings-save");
+    page.wait_text("headline", "Download is below the contracted speed");
+    page.wait_text("reference", "Download contract: 1000");
+    // It is still there after the next visit.
+    page.go();
+    page.wait_text("headline", "of 1000 Mbit/s");
+    page.click("settings-open");
+    page.enter("s-down", "");
+    page.click("settings-save");
+    page.wait_text("headline", "usual");
+
+    page.click("more");
+    page.choose("f-status", "Failed");
+    page.wait_text("headline", "Not enough data");
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn presets_wheel_drag_keys_and_buttons_change_the_time() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    for (id, days) in [
+        ("range-day", 1.0),
+        ("range-month", 30.0),
+        ("range-week", 7.0),
+    ] {
+        page.click(id);
+        page.wait_span(id, |s| near(s.hours(), days * 24.0, 0.01));
+    }
+    let all = page.span();
+
+    page.wheel("c-speed", 0.5, -300.0);
+    let zoomed = page.wait_span("wheel", |s| s.hours() < all.hours() * 0.7);
+    assert!(zoomed.from > all.from && zoomed.to < all.to, "{zoomed:?}");
+
+    page.drag("c-speed", 0.4, 0.6, false);
+    let dragged = page.wait_span("drag", |s| s.from < zoomed.from);
+    assert!(near(dragged.hours(), zoomed.hours(), 0.01), "same length");
+    let moved = (zoomed.from - dragged.from) / (zoomed.to - zoomed.from);
+    assert!(
+        near(moved, 0.2, 0.03),
+        "the time follows the pointer: {moved}"
+    );
+
+    page.drag("c-speed", 0.4, 0.6, true);
+    let part = page.wait_span("selection", |s| s.hours() < dragged.hours() * 0.5);
+    assert!(part.from > dragged.from && part.to < dragged.to, "{part:?}");
+
+    page.click("zoom-reset");
+    page.wait_span("show all", |s| *s == all);
+    page.click("zoom-in");
+    let half = page.wait_span("plus button", |s| near(s.hours(), all.hours() / 2.0, 0.01));
+    page.click("pan-left");
+    let left = page.wait_span("left button", |s| s.from < half.from);
+    page.click("pan-right");
+    page.wait_span("right button", |s| s.from > left.from);
+    page.click("zoom-out");
+    page.wait_span("minus button", |s| near(s.hours(), all.hours(), 0.01));
+
+    page.focus("charts");
+    page.key("+");
+    let near_by = page.wait_span("plus key", |s| s.hours() < all.hours());
+    page.key("ArrowLeft");
+    let left = page.wait_span("left key", |s| s.from < near_by.from);
+    page.key("ArrowRight");
+    page.wait_span("right key", |s| s.from > left.from);
+    page.key("-");
+    page.wait_span("minus key", |s| s.hours() > near_by.hours());
+    page.key("+");
+    page.key("0");
+    page.wait_span("zero key", |s| *s == all);
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn filters_change_the_count_and_reset_brings_all_back() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    let checks = scsc.checks();
+    let start = count(&mut page);
+    page.click("range-all");
+    wait_count(&mut page, checks.len());
+
+    let number = |fits: &dyn Fn(&Measurement) -> bool| checks.iter().filter(|m| fits(m)).count();
+    let cable = |m: &Measurement| m.conn_type == ConnType::Ethernet;
+    page.choose("f-conn", "Cable");
+    wait_count(&mut page, number(&cable));
+    page.click("f-busy");
+    let calm = number(&|m| cable(m) && !m.under_load);
+    wait_count(&mut page, calm);
+
+    // The rare filters wait behind a button that counts them.
+    assert!(!page.visible("f-down"));
+    assert_eq!(page.text("more"), "More filters");
+    page.click("more");
+    page.wait_visible("f-down", true);
+    let server = page.options("f-down").remove(0);
+    page.choose("f-down", &server);
+    let both =
+        |m: &Measurement| cable(m) && !m.under_load && m.download_server.as_ref() == Some(&server);
+    wait_count(&mut page, number(&both));
+    page.wait_text("more", "More filters (1)");
+
+    // Nothing fits: say so and offer the way back.
+    page.choose("f-status", "Failed");
+    page.wait_visible("nomatch", true);
+    page.click("nomatch-reset");
+    wait_count(&mut page, start);
+    page.click("range-all");
+    page.choose("f-isp", "Example Fibre");
+    let fibre = |m: &Measurement| m.isp.as_deref() == Some("Example Fibre");
+    wait_count(&mut page, number(&fibre));
+    page.click("reset");
+    wait_count(&mut page, start);
+    assert_eq!(page.text("more"), "More filters");
+    page.assert_clean();
+}
+
+// REQ-009
+#[test]
+fn the_server_matters_for_download_and_not_for_upload() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("range-all");
+    page.choose("f-isp", "Example Fibre");
+    page.wait_text("server-verdict", "Yes, the server matters");
+    page.click("servers-upload");
+    page.wait_text("server-verdict", "No clear difference");
+    page.click("servers-download");
+    page.wait_text("server-verdict", "Yes, the server matters");
+    page.assert_clean();
+}
+
+// REQ-009
+#[test]
+fn five_servers_have_a_row_each_and_no_mixed_up_colours() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    let names = [
+        "cloudflare",
+        "wtnet",
+        "vultr-fra",
+        "core-backbone-fra",
+        "scaleway",
+    ];
+    page.before_load(&format!(
+        "const ask = window.fetch; window.fetch = async (...a) => {{ const r = await ask(...a); \
+         if (!String(a[0]).startsWith('/api/measurements')) return r; const d = await r.json(); \
+         for (const m of d.measurements ?? []) \
+         if (m.download_server) m.download_server = {names:?}[m.id % 5]; \
+         return new Response(JSON.stringify(d)); }};"
+    ));
+    page.go();
+    let rows = "document.querySelectorAll('[data-testid=server-list] li').length === 5";
+    page.wait("five rows", rows);
+    page.choose("color-by", "Download servers");
+    page.wait_text("server-legend", "(grey: no own colour)");
+    let legend = page.text("server-legend");
+    for name in names {
+        assert!(legend.contains(name), "{name}: {legend}");
+    }
+    let entries = page.eval("document.querySelectorAll('[data-testid=server-legend] li').length");
+    assert_eq!(entries, 4, "three colours and the grey");
+    page.size(390, 844);
+    assert_no_sideways(&mut page, "five servers");
+    page.assert_clean();
+}
+
+// REQ-010
+#[test]
+fn the_jitter_view_names_the_built_in_causes() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("range-all");
+    page.click("tab-jitter");
+    page.wait_visible("jitter-panel", true);
+    page.wait_pulses();
+    for cause in ["Wifi signal", "Repeated wifi frames", "Time of day"] {
+        page.wait_text("factors", cause);
+    }
+    // Far from the access point the own wifi is the cause, close to it the evening is.
+    page.click("more");
+    page.choose("f-ap", "3c:07");
+    page.wait_text(
+        "jitter-verdict",
+        "Most high jitter starts in the home network",
+    );
+    page.choose("f-ap", "3c:01");
+    page.wait_text(
+        "jitter-verdict",
+        "Most high jitter starts in the line of the provider",
+    );
+    page.wait_text("factors", "evening (18-24 h)");
+    assert!(
+        page.pixels("c-path", "isp") > 50,
+        "the line of the provider"
+    );
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn a_check_opens_with_its_curves() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("more");
+    page.choose("f-status", "Complete");
+    page.click("tab-checks");
+    page.click("row");
+    page.wait_visible("d-pings", true);
+    page.wait_text("details", "Example Fibre");
+    let drawn = |page: &mut Page, canvas: &str, color: &str| {
+        // The curves come with the next frame.
+        page.frame();
+        // A fast download takes less than half a second, so its line is short.
+        let seen = page.pixels(canvas, color);
+        assert!(seen > 10, "{color} in {canvas}: {seen}");
+    };
+    drawn(&mut page, "d-speed", "down");
+    drawn(&mut page, "d-speed", "up");
+    drawn(&mut page, "d-pings", "net");
+    page.click("details-close");
+    page.wait_visible("details", false);
+
+    // The same by keyboard, from the chart.
+    page.click("tab-overview");
+    page.click("range-day");
+    page.focus("charts");
+    page.press("ArrowRight", true);
+    page.wait_visible("tip", true);
+    page.key("Enter");
+    page.wait_visible("d-pings", true);
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn the_csv_holds_the_shown_checks() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.choose("f-conn", "Cable");
+    let rows = count(&mut page);
+    let checks = scsc.checks();
+    page.click("tab-checks");
+    page.click("csv");
+    let (name, text) = page.download();
+    assert!(
+        name.starts_with("scsc-") && name.ends_with(".csv"),
+        "{name}"
+    );
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    let head: Vec<&str> = lines.next().expect("a first line").split(',').collect();
+    let column = |name: &str| {
+        let at = head.iter().position(|h| *h == name);
+        at.unwrap_or_else(|| panic!("no column {name}"))
+    };
+    let (id, down, kind) = (column("id"), column("download_mbps"), column("conn_type"));
+    let lines: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+    assert_eq!(lines.len(), rows);
+    for line in lines {
+        assert_eq!(line[kind], "ethernet");
+        let check = checks.iter().find(|m| m.id.to_string() == line[id]);
+        let mbps = check.expect("a stored check").download_mbps;
+        assert_eq!(line[down].parse().ok(), mbps, "empty means not measured");
+    }
+    page.assert_clean();
+}
+
+/// Contrast of two colours such as "#4a5060", as defined by the WCAG.
+fn contrast(a: &str, b: &str) -> f64 {
+    let light = |hex: &str| {
+        let part = |i: usize| {
+            let v = u8::from_str_radix(&hex[i..i + 2], 16).expect("a colour");
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(1) + 0.7152 * part(3) + 0.0722 * part(5) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+fn color(page: &mut Page, name: &str) -> String {
+    let script =
+        format!("getComputedStyle(document.documentElement).getPropertyValue('--{name}').trim()");
+    page.eval(&script).as_str().expect("a colour").to_string()
+}
+
+// REQ-014
+#[test]
+fn light_and_dark_are_readable() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    let mut surfaces = Vec::new();
+    for scheme in ["light", "dark"] {
+        page.prefer(scheme);
+        for text in ["ink", "ink-2", "good-ink", "bad-ink"] {
+            let ink = color(&mut page, text);
+            for below in ["surface", "glass-solid", "bg"] {
+                let ground = color(&mut page, below);
+                let ratio = contrast(&ink, &ground);
+                assert!(ratio >= 4.5, "{scheme}: {text} on {below}: {ratio:.2}");
+            }
+        }
+        page.frame();
+        assert!(page.pixels("c-speed", "down") > 100, "{scheme}: the line");
+        surfaces.push(color(&mut page, "surface"));
+    }
+    assert_ne!(surfaces[0], surfaces[1]);
+
+    // The button wins over the system.
+    page.click("theme");
+    page.wait_text("theme", "light");
+    assert_eq!(color(&mut page, "surface"), surfaces[0]);
+    page.click("theme");
+    page.wait_text("theme", "dark");
+    page.prefer("light");
+    assert_eq!(color(&mut page, "surface"), surfaces[1]);
+    page.assert_clean();
+}
+
+fn assert_no_sideways(page: &mut Page, place: &str) {
+    page.frame();
+    let root = "document.documentElement";
+    let widths = page.eval(&format!("[{root}.scrollWidth, {root}.clientWidth]"));
+    assert_eq!(widths[0], widths[1], "{place}: wider than the window");
+}
+
+// REQ-014
+#[test]
+fn a_phone_needs_no_sideways_scrolling() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open_sized(&scsc.url(), 390, 844);
+    page.click("more");
+    for tab in ["tab-overview", "tab-jitter", "tab-checks"] {
+        page.click(tab);
+        assert_no_sideways(&mut page, tab);
+    }
+    page.click_at("row", 0.05);
+    page.wait_visible("d-pings", true);
+    let fits = "(() => { const d = document.querySelector('[data-testid=details]'); \
+                return d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().right <= 390; })()";
+    assert_eq!(page.eval(fits), true, "the details");
+    page.click("details-close");
+    page.click("settings-open");
+    assert_no_sideways(&mut page, "settings");
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn the_page_survives_a_stop_of_the_server() {
+    let mut scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.assert_clean();
+    let headline = page.text("headline");
+    scsc.stop();
+    // The page looks once a minute. Its clock goes ahead, so that the test need not wait.
+    page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
+    page.wait_visible("offline", true);
+    assert_eq!(page.text("headline"), headline, "the old data stays");
+    page.click("range-day");
+    page.wait_span("a day", |s| near(s.hours(), 24.0, 0.01));
+
+    assert!(scsc.start(), "the server starts again");
+    page.wait_visible("offline", false);
+    page.click("range-week");
+    page.wait_pulses();
+}
+
+// REQ-012
+#[test]
+fn an_empty_database_says_what_to_do() {
+    let scsc = Scsc::empty();
+    let mut page = Page::open(&scsc.url());
+    page.wait_visible("state-empty", true);
+    page.wait_text("state-empty", "scsc run");
+    assert!(!page.visible("headline"), "no verdict without data");
+    page.wait_text("storage", "0 checks");
+    page.assert_clean();
+}
+
+/// The other tests rely on this: a watch that sees nothing would always be content.
+#[test]
+fn the_watch_sees_errors_and_foreign_requests() {
+    let scsc = Scsc::empty();
+    let mut page = Page::open(&scsc.url());
+    page.assert_clean();
+    page.eval("console.error('a test')");
+    page.eval("document.body.setAttribute('style', 'color: red')");
+    page.eval("fetch('http://example.invalid/x').catch(() => 0)");
+    page.eval("fetch('/api/nothing').then(() => 0)");
+    let seen = page.problems().join("\n");
+    for part in ["a test", "style-src", "example.invalid", "404"] {
+        assert!(seen.contains(part), "{part}: {seen}");
+    }
+}

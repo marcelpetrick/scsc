@@ -3,7 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Metric, Spread, by_hour, median};
+use super::buckets::hour_of_day;
+use super::{Connection, Metric, References, Spread, like_with_like, median};
 use crate::{Measurement, Phase};
 
 /// Below this many checks there is no verdict.
@@ -84,32 +85,15 @@ pub enum Speed {
     Fast,
 }
 
-/// The contracted speed, or else the median of these checks if there are enough of them.
-pub fn reference(checks: &[&Measurement], phase: Phase, set: &Settings) -> Option<Reference> {
-    if let Some(mbps) = set.contract(phase) {
-        return Some(Reference {
-            mbps,
-            kind: ReferenceKind::Contract,
-        });
-    }
-    let spread = Spread::of(
-        checks
-            .iter()
-            .filter_map(|m| Metric::speed(phase).of_idle(m)),
-    )?;
-    (spread.count >= MIN_CHECKS).then_some(Reference {
-        mbps: spread.median,
-        kind: ReferenceKind::Median,
-    })
-}
-
-/// `None` if the speed was not measured or the computer was busy.
-pub fn judge(m: &Measurement, phase: Phase, base: &Reference, set: &Settings) -> Option<Speed> {
+/// `None` if the speed was not measured, the computer was busy, or there is nothing to compare
+/// with.
+pub fn judge(m: &Measurement, phase: Phase, usual: &References, set: &Settings) -> Option<Speed> {
     let mbps = Metric::speed(phase).of_idle(m)?;
+    let base = usual.base(m)?;
     let slow = set.slow_share();
-    Some(if mbps < base.mbps * slow {
+    Some(if mbps < base * slow {
         Speed::Slow
-    } else if mbps > base.mbps * (2.0 - slow) {
+    } else if mbps > base * (2.0 - slow) {
         Speed::Fast
     } else {
         Speed::Normal
@@ -132,12 +116,11 @@ impl Share {
 pub fn share_of_slow(
     checks: &[&Measurement],
     phase: Phase,
-    base: Option<&Reference>,
+    usual: &References,
     set: &Settings,
 ) -> Share {
     let mut share = Share::default();
-    let Some(base) = base else { return share };
-    for speed in checks.iter().filter_map(|m| judge(m, phase, base, set)) {
+    for speed in checks.iter().filter_map(|m| judge(m, phase, usual, set)) {
         share.judged += 1;
         share.slow += usize::from(speed == Speed::Slow);
     }
@@ -148,29 +131,35 @@ pub fn share_of_slow(
 pub struct HourStat {
     /// Local hour, 0 to 23.
     pub hour: usize,
-    pub spread: Spread,
+    /// Median share of the reference that the checks reached.
+    pub share: f64,
 }
 
-/// Up to three hours with the lowest medians that are clearly below the median of all.
-fn slowest_hours(checks: &[&Measurement], phase: Phase) -> Vec<HourStat> {
+/// Up to three hours that reach clearly less than the reference. The share is used and not the
+/// speed, or else the hours at a slower place would always be the slowest.
+fn slowest_hours(checks: &[&Measurement], phase: Phase, usual: &References) -> Vec<HourStat> {
     const SEEN: usize = 3;
     const SHOWN: usize = 3;
-    let metric = Metric::speed(phase);
-    let Some(all) = median(checks.iter().filter_map(|m| metric.of_idle(m))) else {
-        return Vec::new();
-    };
-    let mut hours: Vec<HourStat> = by_hour(checks, metric)
+    let mut hours: [Vec<f64>; 24] = Default::default();
+    for m in checks {
+        let mbps = Metric::speed(phase).of_idle(m);
+        if let Some((mbps, base)) = mbps.zip(usual.base(m)) {
+            hours[hour_of_day(m)].push(mbps / base);
+        }
+    }
+    let mut hours: Vec<HourStat> = hours
         .into_iter()
         .enumerate()
-        .filter_map(|(hour, spread)| {
+        .filter(|(_, shares)| shares.len() >= SEEN)
+        .filter_map(|(hour, shares)| {
             Some(HourStat {
                 hour,
-                spread: spread?,
+                share: median(shares)?,
             })
         })
-        .filter(|h| h.spread.count >= SEEN && h.spread.median < all * NEARLY_USUAL)
+        .filter(|h| h.share < NEARLY_USUAL)
         .collect();
-    hours.sort_by(|a, b| a.spread.median.total_cmp(&b.spread.median));
+    hours.sort_by(|a, b| a.share.total_cmp(&b.share));
     hours.truncate(SHOWN);
     hours
 }
@@ -187,14 +176,14 @@ pub struct SlowPeriod {
 fn longest_slow(
     checks: &[&Measurement],
     phase: Phase,
-    base: &Reference,
+    usual: &References,
     set: &Settings,
 ) -> Option<SlowPeriod> {
     const LONG_GAP: i64 = 3 * HOUR;
     let mut runs: Vec<SlowPeriod> = Vec::new();
     let mut open = false;
     for m in checks {
-        let Some(speed) = judge(m, phase, base, set) else {
+        let Some(speed) = judge(m, phase, usual, set) else {
             continue;
         };
         if speed != Speed::Slow {
@@ -222,20 +211,19 @@ fn longest_slow(
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhaseSummary {
-    pub reference: Option<Reference>,
+    pub usual: References,
     pub share: Share,
     pub slowest_hours: Vec<HourStat>,
     pub longest_slow: Option<SlowPeriod>,
 }
 
 pub fn summarize(checks: &[&Measurement], phase: Phase, set: &Settings) -> PhaseSummary {
-    let reference = reference(checks, phase, set);
-    let longest_slow = reference.and_then(|r| longest_slow(checks, phase, &r, set));
+    let usual = References::of(checks, phase, set);
     PhaseSummary {
-        reference,
-        share: share_of_slow(checks, phase, reference.as_ref(), set),
-        slowest_hours: slowest_hours(checks, phase),
-        longest_slow,
+        share: share_of_slow(checks, phase, &usual, set),
+        slowest_hours: slowest_hours(checks, phase, &usual),
+        longest_slow: longest_slow(checks, phase, &usual, set),
+        usual,
     }
 }
 
@@ -262,12 +250,15 @@ impl Trend {
     }
 }
 
-/// The 24 hours up to a point in time against the contract, or else the 30 days before.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The 24 hours up to a point in time against the contract, or else against the 30 days before
+/// on the same connection.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LastDay {
     pub recent: Spread,
     pub base: Reference,
     pub trend: Trend,
+    /// The connection that both sides share; `None` with a contracted speed.
+    pub connection: Option<Connection>,
 }
 
 /// `None` when either side has too few checks.
@@ -278,21 +269,26 @@ pub fn last_day(
     end_ms: i64,
 ) -> Option<LastDay> {
     let start = end_ms - DAY;
+    let metric = Metric::speed(phase);
     let between = |from: i64, to: i64| -> Vec<&Measurement> {
         let inside = |m: &&&Measurement| m.started_at_ms > from && m.started_at_ms <= to;
         checks.iter().filter(inside).copied().collect()
     };
-    let speeds = between(start, end_ms);
-    let recent = Spread::of(
-        speeds
-            .iter()
-            .filter_map(|m| Metric::speed(phase).of_idle(m)),
-    )
-    .filter(|s| s.count >= MIN_CHECKS)?;
-    let base = reference(&between(start - USUAL_DAYS * DAY, start), phase, set)?;
+    let last = between(start, end_ms);
+    let (recent, mbps, kind, connection) = if let Some(contract) = set.contract(phase) {
+        let recent = Spread::of(last.iter().filter_map(|m| metric.of_idle(m)))
+            .filter(|s| s.count >= MIN_CHECKS)?;
+        (recent, contract, ReferenceKind::Contract, None)
+    } else {
+        let earlier = between(start - USUAL_DAYS * DAY, start);
+        let pair = like_with_like(&last, &earlier, metric)?;
+        let median = ReferenceKind::Median;
+        (pair.now, pair.before.median, median, Some(pair.connection))
+    };
     Some(LastDay {
         recent,
-        base,
-        trend: Trend::of(recent.median, base.mbps, set),
+        base: Reference { mbps, kind },
+        trend: Trend::of(recent.median, mbps, set),
+        connection,
     })
 }

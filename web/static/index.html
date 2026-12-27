@@ -5,13 +5,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>SCSC - Internet speed</title>
+  <title>SCSC - Simple continuous speed check</title>
+  <!-- There is no icon yet. Without this line browsers ask for /favicon.ico and report an error;
+       the content policy forbids an empty data: address. -->
+  <link rel="icon" href="style.css">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="scsc_web.js"></script>
 </head>
 <body>
   <header class="top">
-    <h1>Internet speed</h1>
+    <div class="brand"><h1>SCSC</h1><p class="muted">Simple continuous speed check</p></div>
     <p id="updated" class="muted" data-testid="updated"></p>
     <div class="buttons">
       <button type="button" id="theme" data-testid="theme">Theme: system</button>
@@ -25,7 +28,8 @@
     <section id="state-loading" class="glass notice" role="status"><p>Loading the checks ...</p></section>
     <section id="state-empty" class="glass notice" data-testid="state-empty" hidden>
       <h2>No checks yet</h2>
-      <p>The first result appears here after the first check. This page looks again every minute.</p>
+      <p>The collector writes the checks. Start it in a terminal with <code>scsc run</code>, or do one check now with <code>scsc once</code>.</p>
+      <p class="muted">This page looks again every minute.</p>
     </section>
     <section id="state-error" class="glass notice" data-testid="state-error" role="alert" hidden>
       <h2>No answer from the server</h2>
@@ -40,6 +44,7 @@
         <span id="headline-icon" class="icon" aria-hidden="true"></span>
         <div>
           <p id="headline" class="headline" data-testid="headline" aria-live="polite"></p>
+          <p id="basis" class="muted" data-testid="basis"></p>
           <ul id="insights" class="insights" data-testid="insights"></ul>
         </div>
       </section>
@@ -54,8 +59,12 @@
         </div>
         <label class="field"><span>From</span><input type="date" id="from" data-testid="from"></label>
         <label class="field"><span>To</span><input type="date" id="to" data-testid="to"></label>
-          <label class="field" id="f-conn-field"><span>Connection</span><select id="f-conn" data-testid="f-conn"></select></label>
-          <label class="field" id="f-isp-field"><span>Provider</span><select id="f-isp" data-testid="f-isp"></select></label>
+        <label class="field" id="f-conn-field"><span>Connection</span><select id="f-conn" data-testid="f-conn"></select></label>
+        <label class="field" id="f-isp-field"><span>Provider</span><select id="f-isp" data-testid="f-isp"></select></label>
+        <label class="check"><input type="checkbox" id="f-busy" data-testid="f-busy"> Hide checks under load</label>
+        <button type="button" id="more" data-testid="more" aria-expanded="false" aria-controls="more-filters">More filters</button>
+        <button type="button" id="reset" data-testid="reset">Reset</button>
+        <div id="more-filters" class="filters more" data-testid="more-filters" hidden>
           <label class="field" id="f-net-field"><span>Network</span><select id="f-net" data-testid="f-net"></select></label>
           <label class="field" id="f-band-field"><span>Wifi band</span><select id="f-band" data-testid="f-band"></select></label>
           <label class="field" id="f-ap-field"><span>Access point</span><select id="f-ap" data-testid="f-ap"></select></label>
@@ -63,9 +72,7 @@
           <label class="field" id="f-up-field"><span>Upload server</span><select id="f-up" data-testid="f-up"></select></label>
           <label class="field" id="f-host-field"><span>Computer</span><select id="f-host" data-testid="f-host"></select></label>
           <label class="field" id="f-status-field"><span>Result</span><select id="f-status" data-testid="f-status"></select></label>
-        <label class="check"><input type="checkbox" id="f-busy" data-testid="f-busy"> Hide checks under load</label>
-        <button type="button" id="reset" data-testid="reset">Reset</button>
-        <p id="match-count" class="muted" data-testid="match-count" role="status"></p>
+        </div>
       </section>
 
       <section id="nomatch" class="glass notice" data-testid="nomatch" hidden>
@@ -80,6 +87,7 @@
         <section class="glass navigator" aria-label="Time axis">
           <div class="nav-row">
             <p id="readout" class="readout" data-testid="readout"></p>
+            <p id="match-count" class="muted" data-testid="match-count" role="status"></p>
             <div class="buttons">
               <button type="button" id="pan-left" data-testid="pan-left" aria-label="Earlier">←</button>
               <button type="button" id="pan-right" data-testid="pan-right" aria-label="Later">→</button>
@@ -102,7 +110,8 @@
         <section class="glass plots" tabindex="0" role="group" data-testid="charts" aria-label="Charts. Arrow keys move, plus and minus zoom, zero shows all. Shift and arrow keys go from check to check, Enter opens the details.">
           <div class="chart-tools"><label class="field"><span>Colour by server</span><select id="color-by" data-testid="color-by"><option value="">Off</option><option value="download">Download servers</option><option value="upload">Upload servers</option></select></label><ul id="server-legend" class="legend" data-testid="server-legend"></ul></div>
           <figure class="chart" id="c-speed-figure">
-            <figcaption><h3>Speed <small>Mbit/s</small></h3><ul class="legend"><li><i class="key k-down"></i>Download</li><li><i class="key k-up"></i>Upload</li><li><i class="mark m-slow">▼</i>slow</li><li><i class="mark m-busy"></i>computer busy</li><li><i class="key k-ref"></i>reference</li></ul></figcaption>
+            <figcaption><h3>Speed <small>Mbit/s</small></h3><ul class="legend"><li id="key-down"><i class="key k-down"></i>Download</li><li id="key-up"><i class="key k-up"></i>Upload</li><li><i class="mark m-slow">▼</i>slow</li><li><i class="mark m-busy"></i>computer busy</li></ul></figcaption>
+            <p id="reference" class="legend" data-testid="reference"><i class="key k-ref" id="reference-key"></i><span id="reference-text"></span></p>
             <canvas id="c-speed" class="plot tall" data-testid="c-speed" role="img" aria-label="Speed, Mbit/s. All values are in the table of checks."></canvas>
           </figure>
           <figure class="chart" id="c-ping-figure">
@@ -122,7 +131,7 @@
             <canvas id="c-pulse" class="plot " data-testid="c-pulse" role="img" aria-label="Every minute, ms. All values are in the table of checks."></canvas>
           </figure>
           <p class="muted hint" id="pulse-note" data-testid="pulse-note"></p>
-          <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %).</p>
+          <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %). A triangle at the top edge is a value above the axis; its tooltip shows the number.</p>
         </section>
 
         <div class="pair">
@@ -201,7 +210,7 @@
   <dialog id="settings" class="glass" data-testid="settings" aria-labelledby="settings-title">
     <form method="dialog" id="settings-form">
       <h2 id="settings-title">Settings</h2>
-      <p class="muted">Leave a speed empty to compare with the median of the checks.</p>
+      <p class="muted">Leave a speed empty to compare each check with the median of its own connection (type, network and provider).</p>
       <label class="field"><span>Contracted download, Mbit/s</span><input type="number" id="s-down" data-testid="s-down" min="0" step="any" inputmode="decimal"></label>
       <label class="field"><span>Contracted upload, Mbit/s</span><input type="number" id="s-up" data-testid="s-up" min="0" step="any" inputmode="decimal"></label>
       <label class="field"><span>Slow is below, % of the reference</span><input type="number" id="s-slow" data-testid="s-slow" min="5" max="100" step="1" required></label>

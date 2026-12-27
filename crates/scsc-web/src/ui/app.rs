@@ -168,8 +168,9 @@ impl App {
             .map_or(&[], |(_, p)| p)
     }
 
+    /// The dashed line of the chart.
     pub fn reference(&self, phase: Phase) -> Option<Reference> {
-        self.summary(phase).and_then(|s| s.reference)
+        self.summary(phase).and_then(|s| s.usual.line())
     }
 
     pub fn summary(&self, phase: Phase) -> Option<&PhaseSummary> {
@@ -177,8 +178,8 @@ impl App {
     }
 
     pub fn is_slow(&self, m: &Measurement, phase: Phase) -> bool {
-        self.reference(phase)
-            .is_some_and(|r| judge(m, phase, &r, &self.prefs.settings) == Some(Speed::Slow))
+        self.summary(phase)
+            .is_some_and(|s| judge(m, phase, &s.usual, &self.prefs.settings) == Some(Speed::Slow))
     }
 
     /// The chosen time as limits for checks.
@@ -228,19 +229,13 @@ impl App {
     fn derive(&mut self) {
         let set = self.prefs.settings;
         let checks = self.checks();
-        let summaries = [Phase::Download, Phase::Upload].map(|p| Some(summarize(&checks, p, &set)));
-        let base = |phase: Phase| {
-            summaries[usize::from(phase == Phase::Upload)]
-                .as_ref()
-                .and_then(|s| s.reference)
-        };
-        let speed = |m: &Measurement, phase| judge(m, phase, &base(phase)?, &set);
+        let [down, up] = [Phase::Download, Phase::Upload].map(|p| summarize(&checks, p, &set));
         let series = METRICS
             .into_iter()
             .map(|metric| {
                 let judged = |m: &Measurement| match metric {
-                    Metric::Download => speed(m, Phase::Download),
-                    Metric::Upload => speed(m, Phase::Upload),
+                    Metric::Download => judge(m, Phase::Download, &down.usual, &set),
+                    Metric::Upload => judge(m, Phase::Upload, &up.usual, &set),
                     _ => None,
                 };
                 (metric, points(&checks, metric, judged))
@@ -249,7 +244,7 @@ impl App {
         let gap = max_gap(checks.iter().map(|m| m.started_at_ms as f64));
         self.series = series;
         self.gap = gap;
-        self.summaries = summaries;
+        self.summaries = [Some(down), Some(up)];
     }
 
     /// After a changed filter or setting.

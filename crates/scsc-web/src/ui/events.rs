@@ -125,6 +125,15 @@ fn filters() {
             app.changed(false);
         });
     });
+    on_id("more", "click", |_: MouseEvent| {
+        dom::with_id("more-filters", |panel| {
+            let open = panel.has_attribute("hidden");
+            dom::show("more-filters", open);
+            dom::with_id("more", |button| {
+                dom::set_attr(button, "aria-expanded", if open { "true" } else { "false" });
+            });
+        });
+    });
     on_click("reset", reset);
     on_click("nomatch-reset", reset);
 }

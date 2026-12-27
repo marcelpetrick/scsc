@@ -9,9 +9,10 @@ use crate::format as f;
 use crate::pulses;
 use crate::scale::{axis_limit, heat_level, nice_axis, time_ticks};
 use crate::series::{
-    Mode, Point, bucket_at, count_visible, line_segments, max_gap, mode, nearest, points, visible,
+    Mode, Point, bucket_at, count_visible, line_segments, lines, max_gap, mode, nearest, points,
+    visible,
 };
-use crate::state::{Prefs, Range, Tab, Theme, assign_slots};
+use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters};
 use crate::table::{Column, Table, page_count};
 use crate::text;
 use crate::tiles::{Tone, tiles};
@@ -159,6 +160,8 @@ fn time_ticks_fit_the_zoom() {
         labels(window(0.0, 28.0), 500.0, &utc),
         ["1 Jan", "8 Jan", "15 Jan", "22 Jan", "29 Jan"]
     );
+    // A week on a phone.
+    assert!(labels(window(0.3, 7.3), 290.0, &utc).len() >= 3);
     let year = labels(window(-31.0, 334.0), 1200.0, &utc);
     assert_eq!(year[..3], ["Dec", "Jan 2024", "Feb"]);
     let long = labels(window(0.0, 3650.0), 1000.0, &utc);
@@ -234,19 +237,27 @@ fn numbers_are_short_and_missing_is_a_dash() {
     assert_eq!(f::signed_pct(0.2), "0 %");
 }
 
+/// The verdict against a contract of 100 Mbit/s.
+fn against_100(m: &Measurement) -> Option<Speed> {
+    let set = Settings {
+        contract_down_mbps: Some(100.0),
+        ..Settings::default()
+    };
+    judge(
+        m,
+        Phase::Download,
+        &References::of(&[], Phase::Download, &set),
+        &set,
+    )
+}
+
 fn series(values: &[(i64, Option<f64>)]) -> Vec<Point> {
     let checks: Vec<Measurement> = values
         .iter()
         .map(|(h, v)| check(*h, MONDAY + h * HOUR, *v))
         .collect();
-    let base = Reference {
-        mbps: 100.0,
-        kind: ReferenceKind::Contract,
-    };
     let all: Vec<&Measurement> = checks.iter().collect();
-    points(&all, Metric::Download, |m| {
-        judge(m, Phase::Download, &base, &Settings::default())
-    })
+    points(&all, Metric::Download, against_100)
 }
 
 #[test]
@@ -265,13 +276,7 @@ fn a_busy_computer_is_skipped_by_the_line_but_kept_as_a_point() {
     b.under_load = true;
     let c = check(3, MONDAY + 2 * HOUR, Some(90.0));
     a.download_mbps = Some(20.0);
-    let base = Reference {
-        mbps: 100.0,
-        kind: ReferenceKind::Contract,
-    };
-    let p = points(&[&a, &b, &c], Metric::Download, |m| {
-        judge(m, Phase::Download, &base, &Settings::default())
-    });
+    let p = points(&[&a, &b, &c], Metric::Download, against_100);
     assert_eq!((p[0].slow, p[1].slow, p[2].slow), (true, false, false));
     assert!(p[1].busy && p[1].v == Some(5.0));
     assert_eq!(
@@ -388,8 +393,17 @@ fn a_server_keeps_its_colour() {
     );
 }
 
+fn cable(isp: &str) -> Connection {
+    Connection {
+        conn_type: ConnType::Ethernet,
+        isp: Some(isp.into()),
+        network: None,
+    }
+}
+
 fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
     Some(LastDay {
+        connection: (kind == ReferenceKind::Median).then(|| cable("Net A")),
         recent: Spread {
             count: 24,
             median,
@@ -403,27 +417,45 @@ fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
 
 #[test]
 fn the_headline_answers_in_plain_words() {
+    let say = |down: Option<LastDay>, up: Option<LastDay>, now| {
+        let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), now);
+        (mood, format!("{line}|{basis}"))
+    };
     let usual = ReferenceKind::Median;
-    let (mood, line) = text::headline(last(61.0, 94.0, usual), last(41.0, 40.0, usual), true);
+    let (mood, line) = say(last(61.0, 94.0, usual), last(41.0, 40.0, usual), true);
     assert_eq!(mood, text::Mood::Bad);
     assert_eq!(
         line,
-        "Download is slower than usual: 61 of 94 Mbit/s in the last 24 h. Upload is as usual: 41 Mbit/s."
+        "Download is slower than usual: 61 of 94 Mbit/s in the last 24 h. Upload is as usual: 41 Mbit/s.|Compared with the 30 days before on the same connection (Cable, Net A)."
     );
-    let (mood, line) = text::headline(last(93.0, 94.0, usual), last(41.0, 40.0, usual), true);
+    let (mood, line) = say(last(93.0, 94.0, usual), last(41.0, 40.0, usual), true);
     assert_eq!(mood, text::Mood::Good);
     assert_eq!(
         line,
-        "Download and upload are as fast as usual: 93 and 41 Mbit/s in the last 24 h."
+        "Download and upload are as fast as usual: 93 and 41 Mbit/s in the last 24 h.|Compared with the 30 days before on the same connection (Cable, Net A)."
     );
-    let (_, line) = text::headline(last(61.0, 100.0, ReferenceKind::Contract), None, false);
+    let (_, line) = say(last(61.0, 100.0, ReferenceKind::Contract), None, false);
     assert_eq!(
         line,
-        "Download is below the contracted speed: 61 of 100 Mbit/s in the last 24 h of the chosen time. Upload: not enough data."
+        "Download is below the contracted speed: 61 of 100 Mbit/s in the last 24 h of the chosen time. Upload: not enough data.|"
     );
-    let (mood, line) = text::headline(None, None, true);
+    let (mood, line) = say(None, None, true);
     assert_eq!(mood, text::Mood::Unknown);
-    assert!(line.starts_with("Not enough data"), "{line}");
+    assert!(
+        line.starts_with("Not enough data") && line.contains("same connection"),
+        "{line}"
+    );
+    let mut other = last(41.0, 40.0, usual).unwrap();
+    other.connection = Some(Connection {
+        conn_type: ConnType::Wifi,
+        isp: None,
+        network: Some("Home".into()),
+    });
+    let (_, line) = say(last(93.0, 94.0, usual), Some(other), true);
+    assert!(
+        line.ends_with("(Cable, Net A; Wifi Home, provider not known)."),
+        "{line}"
+    );
 }
 
 #[test]
@@ -563,7 +595,41 @@ fn tiles_show_the_change_and_whether_it_is_good() {
     assert_eq!(t[4].value, "0 / ?");
     assert!(t[4].note.contains("0 / ? % in the time before"));
     let alone = tiles(&now, &[], None, &Settings::default());
-    assert!(alone[0].note.contains("no earlier data") && alone[4].note.contains("no earlier data"));
+    assert!(
+        alone[0].note.contains("too little earlier data")
+            && alone[4].note.contains("too little earlier data")
+    );
+    // The same speeds at two places, only the mixture changed.
+    let mixed = |home: i64, office: i64| -> Vec<Measurement> {
+        let mut all = hourly(MONDAY, home, 100.0, 2.0);
+        all.extend(
+            hourly(MONDAY + 24 * HOUR, office, 500.0, 2.0)
+                .into_iter()
+                .map(|mut m| {
+                    m.isp = Some("Office Net".into());
+                    m
+                }),
+        );
+        all
+    };
+    let (home, office) = (mixed(20, 5), mixed(5, 20));
+    let refs = |all: &'static [Measurement]| all.iter().collect::<Vec<_>>();
+    let moved = tiles(
+        &refs(office.leak()),
+        &refs(home.leak()),
+        None,
+        &Settings::default(),
+    );
+    assert_eq!(
+        (moved[0].value.as_str(), moved[0].tone),
+        ("500", Tone::Neutral)
+    );
+    assert!(
+        moved[0].note.contains("as in the time before"),
+        "{}",
+        moved[0].note
+    );
+    assert_eq!(moved[4].value, "0 / ?");
     let same = tiles(&now, &now, None, &Settings::default());
     assert!(same[0].note.contains("as in the time before"));
     assert_eq!(
@@ -834,15 +900,10 @@ fn presets_reach_back_the_right_time() {
 fn insights_name_hours_and_the_longest_period() {
     let hour = HourStat {
         hour: 20,
-        spread: Spread {
-            count: 4,
-            median: 40.0,
-            p10: 40.0,
-            p90: 40.0,
-        },
+        share: 0.42,
     };
     let down = PhaseSummary {
-        reference: None,
+        usual: References::default(),
         share: Share {
             judged: 50,
             slow: 5,
@@ -863,7 +924,7 @@ fn insights_name_hours_and_the_longest_period() {
     let lines = text::insights(&down, &up, &utc);
     assert_eq!(
         lines[0],
-        "Download: 5 of 50 checks were slow (10 %). Slowest hours: 20-21 h (40) Mbit/s. \
+        "Download: 5 of 50 checks were slow (10 %). Slowest hours: 20-21 h (42 %) of the reference. \
          Longest slow period: 4 h from 1 Jan 2024, 00:00 (5 checks)."
     );
     assert_eq!(lines[1], "Upload: not enough data in the chosen time.");
@@ -874,6 +935,7 @@ fn every_trend_has_words() {
     let set = Settings::default();
     let say = |median: f64, kind| {
         let day = LastDay {
+            connection: None,
             recent: Spread {
                 count: 9,
                 median,
@@ -883,7 +945,8 @@ fn every_trend_has_words() {
             base: Reference { mbps: 100.0, kind },
             trend: Trend::of(median, 100.0, &set),
         };
-        text::headline(None, Some(day), true)
+        let (mood, line, _) = text::headline(None, Some(&day), true);
+        (mood, line)
     };
     let usual = ReferenceKind::Median;
     let contract = ReferenceKind::Contract;
@@ -1141,11 +1204,12 @@ fn hints_for_the_line_and_for_a_missing_start() {
 #[test]
 fn both_directions_below_the_contract() {
     let contract = ReferenceKind::Contract;
-    let (mood, line) = text::headline(
-        last(95.0, 100.0, contract),
-        last(20.0, 40.0, contract),
+    let (mood, line, basis) = text::headline(
+        last(95.0, 100.0, contract).as_ref(),
+        last(20.0, 40.0, contract).as_ref(),
         true,
     );
+    assert_eq!(basis, "", "a contract holds for every connection");
     assert_eq!(mood, text::Mood::Bad);
     assert!(
         line.starts_with("Upload is below the contracted speed: 20 of 40"),
@@ -1162,4 +1226,98 @@ fn very_long_and_odd_times_have_ticks() {
     assert_eq!(short, ["1 Jan", "00:15", "00:30", "00:45", "01:00"]);
     assert_eq!(nice_axis(8.0, 1).0, 10.0);
     assert_eq!(f::number(-0.001), "0");
+}
+
+#[test]
+fn slow_groups_are_judged_by_their_checks() {
+    let mut p: Vec<Point> = (0..4)
+        .map(|i| Point {
+            t: (MONDAY + i * HOUR) as f64,
+            v: Some(100.0),
+            busy: false,
+            slow: i >= 1,
+        })
+        .collect();
+    let week = Mode::Buckets {
+        width_ms: 24 * HOUR,
+        offset_ms: 0,
+    };
+    let slow = |p: &[Point]| lines(p, &window(0.0, 1.0), week, HOUR as f64)[0][0].slow;
+    assert!(slow(&p), "3 of 4");
+    p[1].slow = false;
+    assert!(!slow(&p), "half is not most");
+    // A check without a value or under load has no say.
+    p[1].slow = true;
+    p[1].v = None;
+    p[2].busy = true;
+    assert!(!slow(&p), "1 of 2");
+}
+
+#[test]
+fn the_reference_line_names_each_connection() {
+    let mut checks = Vec::new();
+    for (i, mbps) in [200.0, 50.0, 90.0, 30.0].into_iter().enumerate() {
+        checks.extend(hourly(
+            MONDAY + i as i64 * 24 * HOUR,
+            9 - i as i64,
+            mbps,
+            2.0,
+        ));
+        for m in checks.iter_mut().filter(|m| m.isp.is_none()) {
+            m.isp = Some(format!("Net {i}"));
+            m.conn_type = ConnType::Ethernet;
+        }
+    }
+    for m in &mut checks[9..17] {
+        m.upload_mbps = Some(20.0);
+    }
+    let all: Vec<&Measurement> = checks.iter().collect();
+    let say = |checks: &[&Measurement], set: &Settings| {
+        let of = |phase| References::of(checks, phase, set);
+        text::usual_speeds(&of(Phase::Download), &of(Phase::Upload))
+    };
+    let set = Settings::default();
+    assert_eq!(say(&[], &set), None);
+    assert_eq!(say(&all[..9], &set).unwrap(), "Download median: 200");
+    assert_eq!(
+        say(&all, &set).unwrap(),
+        "Median download / upload: 200 / ? with Cable, Net 0; 50 / 20 with Cable, Net 1; \
+         90 / ? with Cable, Net 2; 1 more"
+    );
+    let contract = Settings {
+        contract_down_mbps: Some(250.0),
+        ..set
+    };
+    assert_eq!(
+        say(&all, &contract).unwrap(),
+        "Download contract: 250 \u{b7} Upload median: 20"
+    );
+    let upload = Settings {
+        contract_up_mbps: Some(40.0),
+        ..set
+    };
+    assert_eq!(
+        say(&all[..17], &upload).unwrap(),
+        "Download medians: 200 with Cable, Net 0; 50 with Cable, Net 1 \u{b7} Upload contract: 40"
+    );
+}
+
+#[test]
+fn hidden_filters_are_counted() {
+    let mut f = Filter {
+        hide_under_load: true,
+        isp: Some("A".into()),
+        ..Filter::default()
+    };
+    assert_eq!(more_filters(&f), 0, "these are always in sight");
+    f.network = Some("Home".into());
+    f.status = Some(Status::Failed);
+    assert_eq!(more_filters(&f), 2);
+}
+
+#[test]
+fn servers_without_a_colour_are_named() {
+    assert_eq!(text::other_servers(&[]), "not known");
+    let two = ["a".to_string(), "b".to_string()];
+    assert!(text::other_servers(&two).starts_with("a, b (grey"));
 }

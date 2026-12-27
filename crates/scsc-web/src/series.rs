@@ -130,6 +130,8 @@ pub struct Stop {
     pub v: f64,
     pub low: f64,
     pub high: f64,
+    /// More than half of the checks here were slow.
+    pub slow: bool,
 }
 
 /// The lines of one value in sight, with gaps between them.
@@ -144,6 +146,7 @@ pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop
             v,
             low: v,
             high: v,
+            slow: false,
         };
         return line_segments(&points[visible(points, w)], gap)
             .into_iter()
@@ -153,19 +156,31 @@ pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop
     // Whole buckets at the edges too, or else they would change while moving.
     let width = width_ms as f64;
     let wide = Window::new(w.from - width, w.to + width);
-    let idle = points[visible(points, &wide)]
-        .iter()
-        .filter(|p| !p.busy)
-        .filter_map(|p| Some((p.t as i64, p.v?)));
+    let idle = |value: fn(&Point) -> Option<f64>| {
+        points[visible(points, &wide)]
+            .iter()
+            .filter(|p| !p.busy && p.v.is_some())
+            .filter_map(move |p| Some((p.t as i64, value(p)?)))
+    };
+    // Each check was judged by its own connection, so the median of the speeds cannot say it.
+    let slow = time_buckets(
+        idle(|p| Some(f64::from(u8::from(p.slow)))),
+        width_ms,
+        offset_ms,
+    );
     let gap = gap.max(width * 1.5);
     let mut lines: Vec<Vec<Stop>> = Vec::new();
-    for b in time_buckets(idle, width_ms, offset_ms) {
+    for (b, slow) in time_buckets(idle(|p| p.v), width_ms, offset_ms)
+        .into_iter()
+        .zip(slow)
+    {
         let s = b.spread;
         let stop = Stop {
             t: b.start_ms as f64 + width / 2.0,
             v: s.median,
             low: s.p10,
             high: s.p90,
+            slow: slow.spread.median > 0.5,
         };
         match lines.last_mut() {
             Some(l) if l.last().is_some_and(|p| stop.t - p.t <= gap) => l.push(stop),

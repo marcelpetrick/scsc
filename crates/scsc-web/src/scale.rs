@@ -63,7 +63,7 @@ enum Step {
     Months(i64),
 }
 
-const STEPS: [Step; 20] = [
+const STEPS: [Step; 21] = [
     Step::Ms(5 * MINUTE),
     Step::Ms(10 * MINUTE),
     Step::Ms(15 * MINUTE),
@@ -75,6 +75,7 @@ const STEPS: [Step; 20] = [
     Step::Ms(12 * HOUR),
     Step::Ms(DAY),
     Step::Ms(2 * DAY),
+    Step::Ms(4 * DAY),
     Step::Ms(7 * DAY),
     Step::Ms(14 * DAY),
     Step::Months(1),
@@ -88,7 +89,7 @@ const STEPS: [Step; 20] = [
 
 /// Ticks at round local times, far enough apart for their labels.
 pub fn time_ticks(w: &Window, width: f64, off: Offset) -> Vec<Tick> {
-    const LABEL: f64 = 84.0;
+    const LABEL: f64 = 72.0;
     let smallest = w.span() / (width / LABEL).max(1.0);
     let fits = |s: &&Step| match s {
         Step::Ms(ms) => *ms as f64 >= smallest,
