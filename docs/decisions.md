@@ -19,4 +19,5 @@
 | D-015 | 2026-12-27 | coordinator | The dashboard says "not enough data" rather than something that may be wrong. | A review proved ten statements that the data did not support. |
 | D-016 | 2026-12-27 | coordinator | End-to-end tests in Rust over the DevTools protocol (tungstenite); ryl and rumdl lint YAML and Markdown. | No JavaScript, Python or Node is needed. |
 | D-017 | 2026-12-27 | coordinator | The license CDLA-Permissive-2.0 is allowed for `webpki-roots` only. | It covers the list of root certificates and is compatible. |
+| D-019 | 2026-12-27 | coordinator | The data limit of a check wins over a second try. | When a server hangs or refuses only some connections, data may already be on its way. Then the value is missing instead of the limit being exceeded. |
 | D-018 | 2026-12-27 | coordinator | CI builds the release archives on both kinds of processor on `main`, on `wip/v*` branches and on pull requests to `main`, with the same workflow file as the release. | Before, these builds ran for the first time after the tag was pushed. Other branches skip them to keep CI short. |
