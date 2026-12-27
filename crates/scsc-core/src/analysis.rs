@@ -1,3 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
 //! Filtering, statistics and verdicts over measurements.
+//!
+//! All functions are pure. Checks are expected oldest first, as the API returns them.
+//! A missing value is left out, never counted as zero. Checks made while the computer was
+//! busy are left out of speed medians and verdicts, because they say little about the line.
+//! Only the search for factors of jitter keeps them: there the load is one of the questions.
+
+mod buckets;
+mod factors;
+mod filter;
+mod jitter;
+mod servers;
+mod stats;
+#[cfg(test)]
+mod tests;
+mod verdict;
+
+pub use buckets::{Bucket, bucket_width_ms, by_hour, by_weekday_hour, time_buckets};
+pub use factors::{Factor, FactorReport, FactorResult, Side, holm, jitter_factors, spearman};
+pub use filter::{Band, Filter, Metric};
+pub use jitter::{
+    BloatGrade, BloatPlace, Bufferbloat, HIGH_LOSS_PCT, MainOrigin, Origin, OriginShares,
+    OutageSummary, Path, bufferbloat, jitter_origins, loss_origins, outage_length_ms,
+    outage_summary, pulse_origins,
+};
+pub use servers::{MIN_SERVER_CHECKS, ServerReport, ServerStat, ServerVerdict, by_server};
+pub use stats::{Spread, change_pct, chi_square_tail, kruskal_wallis, mean, median, percentile};
+pub use verdict::{
+    HourStat, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind, Settings, Share,
+    SlowPeriod, Speed, Trend, judge, last_day, reference, share_of_slow, summarize,
+};

@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The canvas charts. Everything is drawn again with each frame, from data that is ready.
+
+use std::f64::consts::TAU;
+
+use scsc_core::analysis::{Metric, ReferenceKind};
+use scsc_core::{ApiPulses, Measurement, Phase, PingPoint, PulseBucket, PulseStats};
+use wasm_bindgen::prelude::*;
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement};
+
+use super::app::{App, Samples};
+use super::dom;
+use crate::details::{Tip, bucket_tip, check_tip, pulse_tip};
+use crate::format::{duration, number};
+use crate::pulses;
+use crate::scale::{Tick, axis_limit, nice_axis, time_ticks};
+use crate::series::visible;
+use crate::series::{
+    Mode, Point, Stop, bucket_at, count_visible, extend_line, lines, mode, nearest,
+};
+use crate::time;
+use crate::view::Window;
+
+/// Space around each plot. All charts share it, so that their time axes line up.
+pub const LEFT: f64 = 46.0;
+pub const RIGHT: f64 = 14.0;
+const TOP: f64 = 16.0;
+const BOTTOM: f64 = 22.0;
+
+struct Chart {
+    id: &'static str,
+    lines: &'static [(Metric, &'static str)],
+    /// The axis reaches at least this high, so that small noise does not look large.
+    at_least: f64,
+}
+
+const CHARTS: [Chart; 5] = [
+    Chart {
+        id: "c-speed",
+        lines: &[(Metric::Upload, "up"), (Metric::Download, "down")],
+        at_least: 1.0,
+    },
+    Chart {
+        id: "c-ping",
+        lines: &[(Metric::LoadedPing, "loaded"), (Metric::Ping, "net")],
+        at_least: 10.0,
+    },
+    Chart {
+        id: "c-jitter",
+        lines: &[(Metric::Jitter, "net")],
+        at_least: 5.0,
+    },
+    Chart {
+        id: "c-loss",
+        lines: &[(Metric::Loss, "net")],
+        at_least: 5.0,
+    },
+    Chart {
+        id: "c-path",
+        lines: &[
+            (Metric::GatewayJitter, "gateway"),
+            (Metric::IspHopJitter, "isp"),
+            (Metric::Jitter, "net"),
+        ],
+        at_least: 5.0,
+    },
+];
+pub const PULSES: &str = "c-pulse";
+pub const OVERVIEW: &str = "c-overview";
+
+pub fn chart_ids() -> impl Iterator<Item = &'static str> {
+    CHARTS.iter().map(|c| c.id).chain([PULSES])
+}
+
+const COLORS: [&str; 13] = [
+    "ink", "ink-2", "surface", "grid", "axis", "down", "up", "net", "isp", "gateway", "loaded",
+    "other", "critical",
+];
+
+/// Colours come from the style sheet, so that light and dark have one source. They are read
+/// once per frame, because asking the browser for each dot would be slow.
+struct Colors(Vec<(&'static str, String)>);
+
+impl Colors {
+    fn load() -> Option<Self> {
+        let root = dom::document().document_element()?;
+        let style = dom::window().get_computed_style(&root).ok()??;
+        let read = |name| {
+            let value = style
+                .get_property_value(&format!("--{name}"))
+                .unwrap_or_default();
+            (name, value.trim().to_string())
+        };
+        Some(Self(COLORS.into_iter().map(read).collect()))
+    }
+
+    fn get(&self, name: &str) -> &str {
+        self.0
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or("", |(_, value)| value)
+    }
+}
+
+struct Plot<'a> {
+    ctx: CanvasRenderingContext2d,
+    colors: &'a Colors,
+    /// Size of the area inside the axes.
+    w: f64,
+    h: f64,
+}
+
+impl<'a> Plot<'a> {
+    /// Empty and in the resolution of the screen. `None` while the canvas is hidden.
+    fn open(id: &str, colors: &'a Colors) -> Option<Self> {
+        let canvas: HtmlCanvasElement = dom::by_id(id)?;
+        let (w, h) = (
+            f64::from(canvas.client_width()),
+            f64::from(canvas.client_height()),
+        );
+        if w <= LEFT + RIGHT || h <= TOP + BOTTOM {
+            return None;
+        }
+        let ratio = dom::window().device_pixel_ratio().max(1.0);
+        let (pixels_w, pixels_h) = ((w * ratio).round() as u32, (h * ratio).round() as u32);
+        if canvas.width() != pixels_w || canvas.height() != pixels_h {
+            canvas.set_width(pixels_w);
+            canvas.set_height(pixels_h);
+        }
+        let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+        ctx.set_transform(ratio, 0.0, 0.0, ratio, 0.0, 0.0).ok()?;
+        ctx.clear_rect(0.0, 0.0, w, h);
+        ctx.set_font("12px system-ui, sans-serif");
+        ctx.set_line_join("round");
+        ctx.set_line_cap("round");
+        Some(Self {
+            ctx,
+            colors,
+            w: w - LEFT - RIGHT,
+            h: h - TOP - BOTTOM,
+        })
+    }
+
+    fn fill(&self, color: &str) {
+        self.ctx.set_fill_style_str(self.colors.get(color));
+    }
+
+    fn stroke(&self, color: &str, width: f64) {
+        self.ctx.set_stroke_style_str(self.colors.get(color));
+        self.ctx.set_line_width(width);
+    }
+
+    fn x(&self, share: f64) -> f64 {
+        LEFT + share * self.w
+    }
+
+    fn y(&self, v: f64, top: f64) -> f64 {
+        TOP + self.h * (1.0 - v / top)
+    }
+
+    fn text(&self, text: &str, x: f64, y: f64, align: &str) {
+        self.ctx.set_text_align(align);
+        let _ = self.ctx.fill_text(text, x, y);
+    }
+
+    fn segment(&self, from: (f64, f64), to: (f64, f64)) {
+        self.ctx.begin_path();
+        self.ctx.move_to(from.0, from.1);
+        self.ctx.line_to(to.0, to.1);
+        self.ctx.stroke();
+    }
+
+    fn path(&self, points: impl Iterator<Item = (f64, f64)>) {
+        self.ctx.begin_path();
+        for (i, (x, y)) in points.enumerate() {
+            if i == 0 {
+                self.ctx.move_to(x, y)
+            } else {
+                self.ctx.line_to(x, y)
+            }
+        }
+    }
+
+    fn dot(&self, x: f64, y: f64, r: f64) {
+        self.ctx.begin_path();
+        let _ = self.ctx.arc(x, y, r, 0.0, TAU);
+    }
+
+    /// Full: a filled dot with a ring in the colour of the surface. Hollow: checks under load.
+    fn mark(&self, x: f64, y: f64, r: f64, color: &str, hollow: bool) {
+        if hollow {
+            self.dot(x, y, r.max(3.0));
+            self.fill("surface");
+            self.ctx.fill();
+            self.stroke(color, 1.6);
+            self.ctx.stroke();
+            return;
+        }
+        if r >= 4.0 {
+            self.dot(x, y, r + 2.0);
+            self.fill("surface");
+            self.ctx.fill();
+        }
+        self.dot(x, y, r);
+        self.fill(color);
+        self.ctx.fill();
+    }
+
+    /// Small triangle above a slow value: shape and colour say the same.
+    fn slow_mark(&self, x: f64, y: f64) {
+        let y = (y - 8.0).max(TOP);
+        self.path([(x - 5.0, y - 8.0), (x + 5.0, y - 8.0), (x, y)].into_iter());
+        self.ctx.close_path();
+        self.fill("critical");
+        self.ctx.fill();
+    }
+
+    /// The value is higher than the axis.
+    fn above_mark(&self, x: f64, color: &str) {
+        self.path([(x - 4.0, TOP + 7.0), (x + 4.0, TOP + 7.0), (x, TOP)].into_iter());
+        self.ctx.close_path();
+        self.fill(color);
+        self.ctx.fill();
+    }
+
+    fn cross(&self, x: f64, y: f64) {
+        self.stroke("critical", 2.0);
+        self.segment((x - 3.5, y - 3.5), (x + 3.5, y + 3.5));
+        self.segment((x - 3.5, y + 3.5), (x + 3.5, y - 3.5));
+    }
+
+    fn grid(&self, values: &[f64], top: f64) {
+        for v in values {
+            let y = self.y(*v, top).round() + 0.5;
+            self.stroke(if *v == 0.0 { "axis" } else { "grid" }, 1.0);
+            self.segment((LEFT, y), (LEFT + self.w, y));
+            self.fill("ink-2");
+            self.text(&number(*v), LEFT - 6.0, y + 4.0, "right");
+        }
+    }
+
+    fn time_axis(&self, ticks: &[Tick], w: &Window) {
+        for tick in ticks {
+            let x = self.x(w.x_of(tick.t, 1.0)).round() + 0.5;
+            self.stroke("grid", 1.0);
+            self.segment((x, TOP), (x, TOP + self.h));
+            self.fill("ink-2");
+            // Labels at the edges would be cut off in the middle.
+            let align = match x {
+                x if x < LEFT + 24.0 => "left",
+                x if x > LEFT + self.w - 24.0 => "right",
+                _ => "center",
+            };
+            self.text(&tick.label, x, TOP + self.h + 16.0, align);
+        }
+    }
+
+    /// Lines end at the edge of the plot. Marks may stand out a little.
+    fn clipped(&self, extra: f64, draw: impl FnOnce()) {
+        self.ctx.save();
+        self.ctx.begin_path();
+        self.ctx.rect(
+            LEFT - extra,
+            0.0,
+            self.w + 2.0 * extra,
+            TOP + self.h + extra,
+        );
+        self.ctx.clip();
+        draw();
+        self.ctx.restore();
+    }
+
+    fn band_and_line(&self, line: &[Stop], w: &Window, top: f64, color: &str, width: f64) {
+        let x = |t: f64| self.x(w.x_of(t, 1.0));
+        let y = |v: f64| self.y(v.min(top), top);
+        if line.iter().any(|s| s.high > s.low) {
+            let upper = line.iter().map(|s| (x(s.t), y(s.high)));
+            let lower = line.iter().rev().map(|s| (x(s.t), y(s.low)));
+            self.path(upper.chain(lower));
+            self.ctx.close_path();
+            self.ctx.set_global_alpha(0.16);
+            self.fill(color);
+            self.ctx.fill();
+            self.ctx.set_global_alpha(1.0);
+        }
+        self.path(line.iter().map(|s| (x(s.t), y(s.v))));
+        self.stroke(color, width);
+        self.ctx.stroke();
+        // A line of one point would be invisible.
+        if let [only] = line {
+            self.mark(x(only.t), y(only.v), 2.5, color, false);
+        }
+    }
+
+    fn crosshair(&self, x: f64) {
+        self.stroke("ink-2", 1.0);
+        self.segment((x, TOP), (x, TOP + self.h));
+    }
+
+    fn selection(&self, app: &App) {
+        let Some((from, to)) = app.selection else {
+            return;
+        };
+        let x = |t: f64| self.x(app.view.x_of(t, 1.0));
+        self.ctx.set_global_alpha(0.18);
+        self.fill("down");
+        self.ctx
+            .fill_rect(x(from.min(to)), TOP, (x(from) - x(to)).abs(), self.h);
+        self.ctx.set_global_alpha(1.0);
+    }
+}
+
+pub fn frame(app: &App) {
+    let Some(colors) = Colors::load() else { return };
+    let (from, to) = (app.view.from as i64, app.view.to as i64);
+    let readout = format!(
+        "{} ({})",
+        time::span(from, to, &dom::offset),
+        duration(to - from)
+    );
+    dom::set_text("readout", &readout);
+    overview(app, &colors);
+    let mut tip = None;
+    for chart in &CHARTS {
+        tip = checks_chart(app, &colors, chart).or(tip);
+    }
+    tip = pulse_chart(app, &colors).or(tip);
+    show_tip(app, tip);
+    detail_charts(app, &colors);
+}
+
+fn day_offset(app: &App) -> i64 {
+    i64::from(dom::offset(app.bounds.to)) * time::MINUTE
+}
+
+/// Draws one chart. Gives the tooltip if the pointer is on it.
+fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
+    let plot = Plot::open(chart.id, colors)?;
+    let view = &app.view;
+    let sight = count_visible(app.points(chart.lines[0].0), view);
+    let mode = mode(sight, view, plot.w, day_offset(app));
+    let drawn: Vec<(Metric, &str, Vec<Vec<Stop>>)> = chart
+        .lines
+        .iter()
+        .map(|(m, color)| (*m, *color, lines(app.points(*m), view, mode, app.gap)))
+        .collect();
+    let speed = chart.id == "c-speed";
+    let top = axis_top(app, chart, &drawn, mode, speed);
+    let (top, ticks) = nice_axis(top, 4);
+    plot.grid(&ticks, top);
+    plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
+    if speed {
+        reference_lines(app, &plot, top);
+    }
+    let by_server = app.prefs.color_by.filter(|_| speed);
+    plot.clipped(0.0, || {
+        for (_, color, segments) in &drawn {
+            // Colour means the server then, so the lines step back.
+            let (color, width) = if by_server.is_some() {
+                ("axis", 1.5)
+            } else {
+                (*color, 2.0)
+            };
+            for line in segments {
+                plot.band_and_line(line, view, top, color, width);
+            }
+        }
+    });
+    plot.clipped(6.0, || {
+        for (metric, color, segments) in &drawn {
+            let phase = phase_of(*metric);
+            match by_server {
+                Some(p) if phase == Some(p) => server_dots(app, &plot, p, top),
+                Some(_) => {}
+                None => dots(&plot, app.points(*metric), view, mode, top, color, sight),
+            }
+            if let (Mode::Buckets { .. }, Some(phase)) = (mode, phase) {
+                slow_buckets(app, &plot, phase, segments, top);
+            }
+        }
+    });
+    plot.selection(app);
+    hover(app, &plot, chart, mode, top)
+}
+
+fn phase_of(metric: Metric) -> Option<Phase> {
+    match metric {
+        Metric::Download => Some(Phase::Download),
+        Metric::Upload => Some(Phase::Upload),
+        _ => None,
+    }
+}
+
+fn axis_top(
+    app: &App,
+    chart: &Chart,
+    drawn: &[(Metric, &str, Vec<Vec<Stop>>)],
+    mode: Mode,
+    speed: bool,
+) -> f64 {
+    let mut values: Vec<f64> = Vec::new();
+    for (metric, _, segments) in drawn {
+        if mode == Mode::Single || app.prefs.color_by.is_some_and(|_| speed) {
+            let points = app.points(*metric);
+            let inside = points[visible(points, &app.view)].iter();
+            values.extend(
+                inside
+                    .filter(|p| app.view.contains(p.t))
+                    .filter_map(|p| p.v),
+            );
+        } else {
+            values.extend(segments.iter().flatten().map(|s| s.high));
+        }
+    }
+    let limit = axis_limit(&values, chart.at_least);
+    if !speed {
+        return limit;
+    }
+    [Phase::Download, Phase::Upload]
+        .into_iter()
+        .filter_map(|p| app.reference(p))
+        .fold(limit, |top, r| top.max(r.mbps))
+}
+
+fn reference_lines(app: &App, plot: &Plot, top: f64) {
+    let mut last: Option<f64> = None;
+    for (phase, name) in [(Phase::Download, "Download"), (Phase::Upload, "Upload")] {
+        let Some(base) = app.reference(phase) else {
+            continue;
+        };
+        let y = plot.y(base.mbps, top);
+        plot.stroke("ink-2", 1.5);
+        let _ = plot
+            .ctx
+            .set_line_dash(&js_sys::Array::of2(&6.into(), &4.into()));
+        plot.segment((LEFT, y), (LEFT + plot.w, y));
+        let _ = plot.ctx.set_line_dash(&js_sys::Array::new());
+        let kind = match base.kind {
+            ReferenceKind::Contract => "contract",
+            ReferenceKind::Median => "median",
+        };
+        // Two lines close together: the second label goes below its line.
+        let below = last.is_some_and(|l| (l - y).abs() < 16.0);
+        let label_y = if below { y + 14.0 } else { y - 5.0 };
+        last = Some(y);
+        let text = format!("{name} {kind} {}", number(base.mbps));
+        plot.ctx.set_line_width(4.0);
+        plot.ctx.set_stroke_style_str(plot.colors.get("surface"));
+        plot.ctx.set_text_align("right");
+        let _ = plot.ctx.stroke_text(&text, LEFT + plot.w - 4.0, label_y);
+        plot.fill("ink-2");
+        plot.text(&text, LEFT + plot.w - 4.0, label_y, "right");
+    }
+}
+
+/// Dots of single checks. With many checks only those under load are drawn one by one.
+fn dots(
+    plot: &Plot,
+    points: &[Point],
+    view: &Window,
+    mode: Mode,
+    top: f64,
+    color: &str,
+    sight: usize,
+) {
+    let r = if sight as f64 * 12.0 <= plot.w {
+        4.0
+    } else {
+        2.5
+    };
+    for p in points[visible(points, view)]
+        .iter()
+        .filter(|p| view.contains(p.t))
+    {
+        let Some(v) = p.v else { continue };
+        if mode != Mode::Single && !p.busy {
+            continue;
+        }
+        let x = plot.x(view.x_of(p.t, 1.0));
+        if v > top {
+            plot.above_mark(x, color);
+            continue;
+        }
+        plot.mark(x, plot.y(v, top), r, color, p.busy);
+        if p.slow {
+            plot.slow_mark(x, plot.y(v, top));
+        }
+    }
+}
+
+fn slow_buckets(app: &App, plot: &Plot, phase: Phase, segments: &[Vec<Stop>], top: f64) {
+    let Some(base) = app.reference(phase) else {
+        return;
+    };
+    let limit = base.mbps * app.prefs.settings.slow_share();
+    let inside = |s: &&Stop| app.view.contains(s.t) && s.v < limit;
+    for s in segments.iter().flatten().filter(inside) {
+        plot.slow_mark(plot.x(app.view.x_of(s.t, 1.0)), plot.y(s.v, top));
+    }
+}
+
+/// Colour variables of the three places for servers.
+const SERVER_COLORS: [&str; 3] = ["down", "up", "net"];
+
+fn server_of(m: &Measurement, phase: Phase) -> Option<&String> {
+    match phase {
+        Phase::Download => m.download_server.as_ref(),
+        Phase::Upload => m.upload_server.as_ref(),
+    }
+}
+
+fn server_dots(app: &App, plot: &Plot, phase: Phase, top: f64) {
+    let points = app.points(Metric::speed(phase));
+    let slots = app.prefs.slots(phase);
+    for i in visible(points, &app.view) {
+        let p = &points[i];
+        let check = app.shown.get(i).and_then(|n| app.all.get(*n));
+        let (Some(m), Some(v), true) = (check, p.v, app.view.contains(p.t)) else {
+            continue;
+        };
+        let slot = server_of(m, phase).and_then(|s| slots.iter().position(|n| n == s));
+        let color = slot.map_or("other", |n| SERVER_COLORS[n % SERVER_COLORS.len()]);
+        let x = plot.x(app.view.x_of(p.t, 1.0));
+        if v > top {
+            plot.above_mark(x, color);
+        } else {
+            plot.mark(x, plot.y(v, top), 3.5, color, p.busy);
+        }
+        if p.slow {
+            plot.slow_mark(x, plot.y(v, top));
+        }
+    }
+}
+
+/// Vertical line at the check or group nearest to the pointer, in all charts. The chart below
+/// the pointer also gives the text.
+fn hover(app: &App, plot: &Plot, chart: &Chart, mode: Mode, top: f64) -> Option<Tip> {
+    let h = app.hover.as_ref()?;
+    let own = h.canvas == chart.id;
+    let points = app.points(chart.lines[0].0);
+    let at = nearest(points, h.t, &app.view)?;
+    let check = app.shown.get(at).and_then(|i| app.all.get(*i))?;
+    if let Mode::Buckets {
+        width_ms,
+        offset_ms,
+    } = mode
+    {
+        let (from, to) = bucket_at(check.started_at_ms, width_ms, offset_ms);
+        let middle = (from + to) as f64 / 2.0;
+        plot.crosshair(plot.x(app.view.x_of(middle, 1.0).clamp(0.0, 1.0)));
+        let checks = app.checks();
+        let inside = |m: &&&Measurement| (from..to).contains(&m.started_at_ms);
+        let group: Vec<&Measurement> = checks.iter().filter(inside).copied().collect();
+        return own.then(|| bucket_tip(&group, from, to, &dom::offset));
+    }
+    let x = plot.x(app.view.x_of(points[at].t, 1.0));
+    plot.crosshair(x);
+    for (metric, color) in chart.lines {
+        let p = app.points(*metric)[at];
+        if let Some(v) = p.v.filter(|v| *v <= top) {
+            plot.mark(x, plot.y(v, top), 5.0, color, p.busy);
+        }
+    }
+    let slow = (
+        app.is_slow(check, Phase::Download),
+        app.is_slow(check, Phase::Upload),
+    );
+    own.then(|| check_tip(check, slow, &dom::offset))
+}
+
+type Pick = fn(&PulseBucket) -> &PulseStats;
+const PULSE_LINES: [(&str, Pick); 3] = [
+    ("gateway", |b| &b.gateway),
+    ("isp", |b| &b.isp_hop),
+    ("net", |b| &b.internet),
+];
+
+fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
+    let plot = Plot::open(PULSES, colors)?;
+    let view = &app.view;
+    let empty = ApiPulses {
+        bucket_ms: time::MINUTE,
+        buckets: Vec::new(),
+        outages: Vec::new(),
+    };
+    let pulses = app.pulses().unwrap_or(&empty);
+    let (top, ticks) = nice_axis(axis_limit(&pulses::heights(pulses, view), 10.0), 4);
+    plot.grid(&ticks, top);
+    plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
+    let x = |t: f64| plot.x(view.x_of(t, 1.0));
+    plot.clipped(0.0, || {
+        plot.ctx.set_global_alpha(0.28);
+        plot.fill("critical");
+        for o in &pulses.outages {
+            let (from, to) = pulses::outage_span(o);
+            // Short outages must not vanish when a month is shown.
+            plot.ctx
+                .fill_rect(x(from), TOP, (x(to) - x(from)).max(3.0), plot.h);
+        }
+        plot.ctx.set_global_alpha(1.0);
+        for (color, pick) in PULSE_LINES {
+            for line in pulses::lines(pulses, pick) {
+                let stops: Vec<Stop> = line
+                    .iter()
+                    .map(|(t, v, high)| Stop {
+                        t: *t,
+                        v: *v,
+                        low: *v,
+                        high: *high,
+                    })
+                    .collect();
+                plot.band_and_line(&stops, view, top, color, 2.0);
+            }
+        }
+        for b in pulses.buckets.iter().filter(|b| b.internet.lost > 0) {
+            plot.cross(x(pulses::middle(b, pulses.bucket_ms)), TOP + 5.0);
+        }
+    });
+    plot.selection(app);
+    if pulses.buckets.is_empty() {
+        plot.fill("ink-2");
+        plot.text(
+            "No every-minute pings in this time",
+            LEFT + plot.w / 2.0,
+            TOP + plot.h / 2.0,
+            "center",
+        );
+    }
+    let h = app.hover.as_ref()?;
+    let bucket = pulses::nearest(pulses, h.t, view);
+    let t = bucket.map_or(h.t, |b| pulses::middle(b, pulses.bucket_ms));
+    if view.contains(t) {
+        plot.crosshair(x(t));
+    }
+    let slack = view.span() / plot.w * 6.0;
+    let outage = pulses::outage_at(&pulses.outages, h.t, slack);
+    let known = bucket.is_some() || outage.is_some();
+    (known && h.canvas == PULSES).then(|| pulse_tip(bucket, pulses.bucket_ms, outage, &dom::offset))
+}
+
+/// Download over the whole chosen time, and which part of it the charts show.
+fn overview(app: &App, colors: &Colors) {
+    let Some(plot) = Plot::open(OVERVIEW, colors) else {
+        return;
+    };
+    let bounds = &app.bounds;
+    let points = app.points(Metric::Download);
+    let mode = mode(points.len(), bounds, plot.w, day_offset(app));
+    let segments = lines(points, bounds, mode, app.gap);
+    let values: Vec<f64> = segments.iter().flatten().map(|s| s.v).collect();
+    let top = axis_limit(&values, 1.0) * 1.1;
+    let floor = TOP + plot.h + BOTTOM;
+    // This strip has no axis labels and uses the full height.
+    let y = |v: f64| floor - 4.0 - (v.min(top) / top) * (floor - 10.0);
+    let x = |t: f64| plot.x(bounds.x_of(t, 1.0));
+    for line in &segments {
+        plot.path(line.iter().map(|s| (x(s.t), y(s.v))));
+        plot.stroke("down", 1.5);
+        plot.ctx.stroke();
+    }
+    let (from, to) = (x(app.view.from), x(app.view.to));
+    plot.ctx.set_global_alpha(0.55);
+    plot.fill("grid");
+    plot.ctx.fill_rect(LEFT, 0.0, from - LEFT, floor);
+    plot.ctx.fill_rect(to, 0.0, LEFT + plot.w - to, floor);
+    plot.ctx.set_global_alpha(1.0);
+    plot.stroke("ink-2", 1.5);
+    plot.ctx
+        .stroke_rect(from, 1.0, (to - from).max(2.0), floor - 2.0);
+    plot.fill("ink-2");
+    for edge in [from, to] {
+        plot.ctx.fill_rect(edge - 3.0, floor / 2.0 - 9.0, 6.0, 18.0);
+    }
+}
+
+fn show_tip(app: &App, tip: Option<Tip>) {
+    let Some(target) = dom::by_id::<HtmlElement>("tip") else {
+        return;
+    };
+    let (Some(tip), Some(h)) = (tip, app.hover.as_ref()) else {
+        target.set_hidden(true);
+        return;
+    };
+    dom::clear(&target);
+    dom::add(&target, &dom::make("div", "tip-title", &tip.title));
+    for line in &tip.lines {
+        let row = dom::make("div", "line", "");
+        dom::add(&row, &dom::make("i", &format!("key k-{}", line.key), ""));
+        dom::add(&row, &dom::make("strong", "", &line.value));
+        dom::add(&row, &dom::make("span", "", line.label));
+        dom::add(&target, &row);
+    }
+    for note in &tip.notes {
+        dom::add(&target, &dom::make("div", "note", note));
+    }
+    target.set_hidden(false);
+    let page = dom::document().document_element();
+    let (page_w, page_h) = page.map_or((0.0, 0.0), |p| {
+        (f64::from(p.client_width()), f64::from(p.client_height()))
+    });
+    let (w, height) = (
+        f64::from(target.offset_width()),
+        f64::from(target.offset_height()),
+    );
+    let right = h.x + 16.0;
+    let left = if right + w > page_w - 8.0 {
+        h.x - 16.0 - w
+    } else {
+        right
+    };
+    dom::set_style(&target, "left", &format!("{}px", left.max(8.0)));
+    let y = (h.y + 12.0).min(page_h - height - 8.0).max(8.0);
+    dom::set_style(&target, "top", &format!("{y}px"));
+}
+
+/// Milliseconds and value; without a value the ping was lost.
+type Timed = Vec<(i64, Option<f64>)>;
+
+/// The two charts in the details of a check. Their axis is the time since the start.
+fn detail_charts(app: &App, colors: &Colors) {
+    let Some(detail) = &app.detail else { return };
+    let Samples::Ready(data) = &detail.samples else {
+        return;
+    };
+    let speed = |phase: Phase| -> Timed {
+        let own = data.samples.iter().filter(|s| s.phase == phase);
+        own.map(|s| (s.t_ms, Some(s.mbps))).collect()
+    };
+    let ping = |point: PingPoint| -> Timed {
+        let own = data.pings.iter().filter(|p| p.point == point);
+        own.map(|p| (p.t_ms, p.rtt_ms)).collect()
+    };
+    let speeds = [
+        ("up", speed(Phase::Upload)),
+        ("down", speed(Phase::Download)),
+    ];
+    short_chart("d-speed", colors, &speeds);
+    let pings = [
+        ("gateway", ping(PingPoint::Gateway)),
+        ("isp", ping(PingPoint::IspHop)),
+        ("net", ping(PingPoint::Server)),
+    ];
+    short_chart("d-pings", colors, &pings);
+}
+
+fn short_chart(id: &str, colors: &Colors, series: &[(&str, Timed)]) {
+    let Some(plot) = Plot::open(id, colors) else {
+        return;
+    };
+    let all = || series.iter().flat_map(|(_, values)| values);
+    let end = all().map(|(t, _)| *t).max().unwrap_or(0).max(1) as f64 / 1000.0;
+    let highest = all().filter_map(|(_, v)| *v).fold(0.0, f64::max);
+    let (top, ticks) = nice_axis(highest, 4);
+    plot.grid(&ticks, top);
+    let (_, seconds) = nice_axis(end, 6);
+    let w = Window { from: 0.0, to: end };
+    let ticks: Vec<Tick> = seconds
+        .into_iter()
+        .filter(|s| *s <= end)
+        .map(|t| Tick {
+            t,
+            label: format!("{} s", number(t)),
+        })
+        .collect();
+    plot.time_axis(&ticks, &w);
+    for (color, values) in series {
+        let mut segments = Vec::new();
+        let mut broken = false;
+        for (t, v) in values {
+            let t = *t as f64 / 1000.0;
+            match v {
+                Some(v) => extend_line(&mut segments, t, *v, f64::INFINITY, broken),
+                None => plot.cross(plot.x(w.x_of(t, 1.0)), TOP + 5.0),
+            }
+            broken = v.is_none();
+        }
+        for line in segments {
+            let stops: Vec<Stop> = line
+                .into_iter()
+                .map(|(t, v)| Stop {
+                    t,
+                    v,
+                    low: v,
+                    high: v,
+                })
+                .collect();
+            plot.band_and_line(&stops, &w, top, color, 2.0);
+        }
+    }
+}

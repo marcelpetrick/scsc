@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the browser remembers between visits.
+
+use scsc_core::Phase;
+use scsc_core::analysis::{Filter, Settings};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::time::{DAY, Offset, day_start, parse_date};
+
+/// The chosen time. Presets move along with the clock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Range {
+    Day,
+    #[default]
+    Week,
+    Month,
+    Quarter,
+    All,
+    /// Local dates as in a date input, both days included. An empty side is open.
+    Custom {
+        from: Option<String>,
+        to: Option<String>,
+    },
+}
+
+impl Range {
+    pub fn resolve(&self, now: i64, off: Offset) -> (Option<i64>, Option<i64>) {
+        let last = |days: i64| (Some(now - days * DAY), Some(now));
+        match self {
+            Self::Day => last(1),
+            Self::Week => last(7),
+            Self::Month => last(30),
+            Self::Quarter => last(90),
+            Self::All => (None, None),
+            Self::Custom { from, to } => {
+                let days = |text: &Option<String>| text.as_deref().and_then(parse_date);
+                (
+                    days(from).map(|d| day_start(d, off)),
+                    days(to).map(|d| day_start(d + 1, off) - 1),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Theme: system",
+            Self::Light => "Theme: light",
+            Self::Dark => "Theme: dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tab {
+    #[default]
+    Overview,
+    Jitter,
+    Checks,
+}
+
+impl Tab {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::Jitter, Self::Checks];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Jitter => "jitter",
+            Self::Checks => "checks",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub range: Range,
+    /// Without times: those come from `range`.
+    pub filter: Filter,
+    pub settings: Settings,
+    pub theme: Theme,
+    pub tab: Tab,
+    pub heat: Phase,
+    pub servers: Phase,
+    pub color_by: Option<Phase>,
+    /// Which server has which colour, so that colours never move.
+    pub down_slots: Vec<String>,
+    pub up_slots: Vec<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            range: Range::default(),
+            filter: Filter::default(),
+            settings: Settings::default(),
+            theme: Theme::default(),
+            tab: Tab::default(),
+            heat: Phase::Download,
+            servers: Phase::Download,
+            color_by: None,
+            down_slots: Vec::new(),
+            up_slots: Vec::new(),
+        }
+    }
+}
+
+impl Prefs {
+    /// Anything unreadable gives the defaults.
+    pub fn parse(json: Option<&str>) -> Self {
+        json.and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn slots(&self, phase: Phase) -> &[String] {
+        match phase {
+            Phase::Download => &self.down_slots,
+            Phase::Upload => &self.up_slots,
+        }
+    }
+}
+
+/// More colours than this cannot be told apart safely by everyone.
+pub const SLOTS: usize = 3;
+
+/// Servers keep their colour. Only the place of a server that is gone, or a free place, goes
+/// to the most used server without one.
+pub fn assign_slots(before: &[String], counts: &[(String, usize)]) -> Vec<String> {
+    let mut waiting: Vec<&(String, usize)> = counts
+        .iter()
+        .filter(|(name, _)| !before.contains(name))
+        .collect();
+    waiting.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut waiting = waiting.into_iter().map(|(name, _)| name.clone());
+    let known = |name: &String| counts.iter().any(|(n, _)| n == name);
+    (0..SLOTS)
+        .filter_map(|i| {
+            before
+                .get(i)
+                .filter(|n| known(n))
+                .cloned()
+                .or_else(|| waiting.next())
+        })
+        .collect()
+}
+
+/// Name of a simple enum value as in the JSON, for the values of form controls.
+pub fn name_of<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+pub fn by_name<T: DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(Value::String(name.to_string())).ok()
+}
+
+/// Number from an input. Empty or not above zero means: no value.
+pub fn positive(text: &str) -> Option<f64> {
+    text.trim()
+        .replace(',', ".")
+        .parse()
+        .ok()
+        .filter(|v: &f64| v.is_finite() && *v > 0.0)
+}

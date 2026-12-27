@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Texts for tooltips and for the details of one check.
+
+use scsc_core::analysis::{
+    Band, HIGH_LOSS_PCT, Metric, Origin, Path, Settings, Spread, outage_length_ms,
+};
+use scsc_core::{Measurement, Outage, PulseBucket, PulseStats};
+
+use crate::format::{duration, number, value};
+use crate::table::connection;
+use crate::text;
+use crate::time::{Offset, date_time, span};
+
+/// One value in a tooltip. `key` names the colour of the line it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub key: &'static str,
+    pub value: String,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tip {
+    pub title: String,
+    pub lines: Vec<Line>,
+    pub notes: Vec<String>,
+}
+
+const TIP_LINES: [(&str, &str, Metric, &str); 8] = [
+    ("down", "Download", Metric::Download, "Mbit/s"),
+    ("up", "Upload", Metric::Upload, "Mbit/s"),
+    ("net", "Ping", Metric::Ping, "ms"),
+    ("loaded", "Ping while downloading", Metric::LoadedPing, "ms"),
+    ("net", "Jitter", Metric::Jitter, "ms"),
+    (
+        "gateway",
+        "Jitter to the router",
+        Metric::GatewayJitter,
+        "ms",
+    ),
+    ("isp", "Jitter to the provider", Metric::IspHopJitter, "ms"),
+    ("net", "Loss", Metric::Loss, "%"),
+];
+
+fn servers(m: &Measurement) -> String {
+    let name = |s: &Option<String>| s.clone().unwrap_or_else(|| "not known".into());
+    format!(
+        "Servers: {} (down), {} (up)",
+        name(&m.download_server),
+        name(&m.upload_server)
+    )
+}
+
+/// `slow`: download, upload.
+pub fn check_tip(m: &Measurement, slow: (bool, bool), off: Offset) -> Tip {
+    let lines = TIP_LINES
+        .iter()
+        .map(|(key, label, metric, unit)| Line {
+            key,
+            value: value(metric.of(m), unit),
+            label,
+        })
+        .collect();
+    let mut notes = Vec::new();
+    match slow {
+        (true, true) => notes.push("\u{25bc} Download and upload were slow".into()),
+        (true, false) => notes.push("\u{25bc} Download was slow".into()),
+        (false, true) => notes.push("\u{25bc} Upload was slow".into()),
+        (false, false) => {}
+    }
+    if m.under_load {
+        let why = m.load_reason.as_deref().unwrap_or("no reason stored");
+        notes.push(format!("\u{25cb} Computer was busy: {why}"));
+    }
+    notes.extend(m.error.clone());
+    notes.push(connection(m));
+    notes.push(servers(m));
+    Tip {
+        title: date_time(m.started_at_ms, off),
+        lines,
+        notes,
+    }
+}
+
+/// Several checks that the chart shows as one. Medians without checks under load.
+pub fn bucket_tip(checks: &[&Measurement], from: i64, to: i64, off: Offset) -> Tip {
+    let lines = TIP_LINES
+        .iter()
+        .filter_map(|(key, label, metric, unit)| {
+            let s = Spread::of(checks.iter().filter_map(|m| metric.of_idle(m)))?;
+            let value = format!(
+                "{} {unit} ({} to {})",
+                number(s.median),
+                number(s.p10),
+                number(s.p90)
+            );
+            Some(Line { key, value, label })
+        })
+        .collect();
+    let busy = checks.iter().filter(|m| m.under_load).count();
+    let mut notes = vec![format!(
+        "Median (10 % to 90 %) of {} checks",
+        checks.len() - busy
+    )];
+    if busy > 0 {
+        notes.push(format!("{busy} more while the computer was busy"));
+    }
+    notes.push("Zoom in to see single checks".into());
+    Tip {
+        title: span(from, to, off),
+        lines,
+        notes,
+    }
+}
+
+fn pulse_value(s: &PulseStats) -> String {
+    if s.sent == 0 {
+        return "not tried".into();
+    }
+    let lost = if s.lost > 0 {
+        format!(", {} of {} lost", s.lost, s.sent)
+    } else {
+        String::new()
+    };
+    match (s.median_ms, s.p95_ms) {
+        (Some(m), Some(p)) if s.sent > 1 => {
+            format!("{} ms (95 % below {}){lost}", number(m), number(p))
+        }
+        (Some(m), _) => format!("{} ms{lost}", number(m)),
+        (None, _) => format!("no reply{lost}"),
+    }
+}
+
+pub fn outage_note(o: &Outage, off: Offset) -> String {
+    let place = match o.gateway_lost {
+        Some(true) => "home network",
+        Some(false) => "provider or internet",
+        None => "place not known",
+    };
+    format!(
+        "Outage from {}, about {} ({place})",
+        date_time(o.first_lost_ms, off),
+        duration(outage_length_ms(o))
+    )
+}
+
+pub fn pulse_tip(b: Option<&PulseBucket>, width_ms: i64, o: Option<&Outage>, off: Offset) -> Tip {
+    let mut tip = Tip::default();
+    if let Some(b) = b {
+        tip.title = if width_ms <= 60_000 {
+            date_time(b.start_ms, off)
+        } else {
+            span(b.start_ms, b.start_ms + width_ms, off)
+        };
+        tip.lines = vec![
+            Line {
+                key: "net",
+                value: pulse_value(&b.internet),
+                label: "Internet",
+            },
+            Line {
+                key: "isp",
+                value: pulse_value(&b.isp_hop),
+                label: "Provider",
+            },
+            Line {
+                key: "gateway",
+                value: pulse_value(&b.gateway),
+                label: "Own router",
+            },
+        ];
+    }
+    tip.notes.extend(o.map(|o| outage_note(o, off)));
+    tip
+}
+
+pub struct Group {
+    pub title: &'static str,
+    pub rows: Vec<(&'static str, String)>,
+}
+
+fn known(v: Option<impl ToString>) -> String {
+    v.map_or_else(|| "not known".into(), |v| v.to_string())
+}
+
+fn yes_no(v: Option<bool>) -> String {
+    known(v.map(|b| if b { "yes" } else { "no" }))
+}
+
+/// "12.4 MB in 3.2 s", or what of it is known.
+fn amount(bytes: Option<i64>, ms: Option<i64>) -> String {
+    if bytes.is_none() && ms.is_none() {
+        return value(None, "");
+    }
+    let megabytes = value(bytes.map(|b| b as f64 / 1e6), "MB");
+    let seconds = value(ms.map(|t| t as f64 / 1e3), "s");
+    format!("{megabytes} in {seconds}")
+}
+
+pub fn groups(m: &Measurement, set: &Settings, off: Offset) -> Vec<Group> {
+    let place = |o: Origin| text::origin(o).to_string();
+    vec![
+        Group {
+            title: "Result",
+            rows: result_rows(m, off),
+        },
+        Group {
+            title: "Speed",
+            rows: vec![
+                ("Download", value(m.download_mbps, "Mbit/s")),
+                ("Download scatter", value(m.download_jitter_mbps, "Mbit/s")),
+                ("Download amount", amount(m.download_bytes, m.download_ms)),
+                ("Download server", known(m.download_server.clone())),
+                ("Upload", value(m.upload_mbps, "Mbit/s")),
+                ("Upload scatter", value(m.upload_jitter_mbps, "Mbit/s")),
+                ("Upload amount", amount(m.upload_bytes, m.upload_ms)),
+                ("Upload server", known(m.upload_server.clone())),
+            ],
+        },
+        Group {
+            title: "Ping and jitter",
+            rows: ping_rows(m),
+        },
+        Group {
+            title: "Where it starts",
+            rows: vec![
+                ("Jitter", place(Path::jitter(m).origin(set.jitter_limit()))),
+                ("Loss", place(Path::loss(m).origin(HIGH_LOSS_PCT))),
+                ("Lost TCP segments", value(m.tcp_retrans_pct, "%")),
+                ("Interface errors", known(m.interface_errors)),
+                ("Name lookup", value(m.dns_ms, "ms")),
+                ("Connection setup", value(m.tcp_connect_ms, "ms")),
+                ("IP version", known(m.ip_version)),
+            ],
+        },
+        Group {
+            title: "Connection",
+            rows: connection_rows(m),
+        },
+        Group {
+            title: "Computer",
+            rows: computer_rows(m),
+        },
+    ]
+}
+
+fn result_rows(m: &Measurement, off: Offset) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
+        ("Time", date_time(m.started_at_ms, off)),
+        ("Status", text::status(m.status).to_string()),
+    ];
+    rows.extend(m.error.clone().map(|e| ("Problem", e)));
+    rows
+}
+
+fn ping_rows(m: &Measurement) -> Vec<(&'static str, String)> {
+    vec![
+        ("Ping to", known(m.ping_target.clone())),
+        ("Ping", value(m.ping_ms, "ms")),
+        (
+            "Lowest and highest",
+            format!(
+                "{} / {}",
+                value(m.ping_min_ms, "ms"),
+                value(m.ping_max_ms, "ms")
+            ),
+        ),
+        ("While downloading", value(m.loaded_ping_ms, "ms")),
+        ("While uploading", value(m.loaded_ping_up_ms, "ms")),
+        ("Jitter", value(m.ping_jitter_ms, "ms")),
+        ("Loss", value(m.packet_loss_pct, "%")),
+        ("Router ping", value(m.gateway_ping_ms, "ms")),
+        (
+            "Router ping under load",
+            value(m.gateway_loaded_ping_ms, "ms"),
+        ),
+        ("Router jitter", value(m.gateway_jitter_ms, "ms")),
+        ("Router loss", value(m.gateway_loss_pct, "%")),
+        ("Provider ping", value(m.isp_hop_ping_ms, "ms")),
+        ("Provider jitter", value(m.isp_hop_jitter_ms, "ms")),
+        ("Provider loss", value(m.isp_hop_loss_pct, "%")),
+    ]
+}
+
+fn connection_rows(m: &Measurement) -> Vec<(&'static str, String)> {
+    vec![
+        ("Type", connection(m)),
+        ("Interface", known(m.interface.clone())),
+        ("VPN", yes_no(Some(m.vpn_active))),
+        ("Provider", known(m.isp.clone())),
+        ("Provider number (ASN)", known(m.asn)),
+        ("Country", known(m.country.clone())),
+        (
+            "Link rate to the router",
+            value(m.link_speed_mbps, "Mbit/s"),
+        ),
+        ("Signal", value(m.wifi_signal_dbm, "dBm")),
+        (
+            "Wifi band",
+            known(m.wifi_freq_mhz.and_then(Band::of).map(Band::label)),
+        ),
+        ("Frequency", value(m.wifi_freq_mhz.map(f64::from), "MHz")),
+        (
+            "Channel width",
+            value(m.wifi_width_mhz.map(f64::from), "MHz"),
+        ),
+        ("Access point", known(m.wifi_ap.clone())),
+        ("Changed access point", yes_no(m.wifi_roamed)),
+        ("Wifi power saving", yes_no(m.wifi_power_save)),
+        ("Repeated frames", value(m.wifi_retry_pct, "%")),
+        ("Channel busy", value(m.wifi_channel_busy_pct, "%")),
+    ]
+}
+
+fn computer_rows(m: &Measurement) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
+        ("Name", m.hostname.clone()),
+        ("System", m.os.clone()),
+        ("Processor use", value(m.cpu_pct, "%")),
+        ("Load", known(m.load1.map(number))),
+        ("Processors", known(m.cpu_count)),
+        ("Memory used", value(m.mem_used_pct, "%")),
+        ("Other downloads", value(m.background_rx_mbps, "Mbit/s")),
+        ("Other uploads", value(m.background_tx_mbps, "Mbit/s")),
+        ("On battery", yes_no(m.on_battery)),
+        ("Busy", yes_no(Some(m.under_load))),
+    ];
+    rows.extend(m.load_reason.clone().map(|r| ("Reason", r)));
+    rows
+}

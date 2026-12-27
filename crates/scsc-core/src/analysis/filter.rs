@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Which checks to look at, and which of their values.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ConnType, Measurement, Phase, Status};
+
+/// Wifi frequency band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Band {
+    Ghz2,
+    Ghz5,
+    Ghz6,
+}
+
+impl Band {
+    pub fn of(mhz: u32) -> Option<Self> {
+        match mhz {
+            2400..=2500 => Some(Self::Ghz2),
+            4900..=5924 => Some(Self::Ghz5),
+            5925..=7125 => Some(Self::Ghz6),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ghz2 => "2.4 GHz",
+            Self::Ghz5 => "5 GHz",
+            Self::Ghz6 => "6 GHz",
+        }
+    }
+}
+
+/// Empty fields let everything through. Both time limits are inclusive.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub conn_type: Option<ConnType>,
+    pub isp: Option<String>,
+    /// Wifi name.
+    pub network: Option<String>,
+    pub wifi_band: Option<Band>,
+    pub access_point: Option<String>,
+    pub download_server: Option<String>,
+    pub upload_server: Option<String>,
+    pub hostname: Option<String>,
+    pub status: Option<Status>,
+    pub hide_under_load: bool,
+}
+
+fn same(wanted: Option<&String>, value: Option<&String>) -> bool {
+    wanted.is_none() || wanted == value
+}
+
+impl Filter {
+    pub fn matches(&self, m: &Measurement) -> bool {
+        self.from_ms.is_none_or(|t| m.started_at_ms >= t)
+            && self.to_ms.is_none_or(|t| m.started_at_ms <= t)
+            && self.conn_type.is_none_or(|c| m.conn_type == c)
+            && self.status.is_none_or(|s| m.status == s)
+            && !(self.hide_under_load && m.under_load)
+            && self
+                .wifi_band
+                .is_none_or(|b| m.wifi_freq_mhz.and_then(Band::of) == Some(b))
+            && same(self.isp.as_ref(), m.isp.as_ref())
+            && same(self.network.as_ref(), m.ssid.as_ref())
+            && same(self.access_point.as_ref(), m.wifi_ap.as_ref())
+            && same(self.download_server.as_ref(), m.download_server.as_ref())
+            && same(self.upload_server.as_ref(), m.upload_server.as_ref())
+            && same(self.hostname.as_ref(), Some(&m.hostname))
+    }
+
+    /// The same filter without its time limits.
+    pub fn any_time(&self) -> Self {
+        Self {
+            from_ms: None,
+            to_ms: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// One of the measured values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Metric {
+    Download,
+    Upload,
+    Ping,
+    LoadedPing,
+    Jitter,
+    Loss,
+    GatewayJitter,
+    IspHopJitter,
+}
+
+impl Metric {
+    pub fn speed(phase: Phase) -> Self {
+        match phase {
+            Phase::Download => Self::Download,
+            Phase::Upload => Self::Upload,
+        }
+    }
+
+    pub fn of(self, m: &Measurement) -> Option<f64> {
+        let value = match self {
+            Self::Download => m.download_mbps,
+            Self::Upload => m.upload_mbps,
+            Self::Ping => m.ping_ms,
+            Self::LoadedPing => m.loaded_ping_ms,
+            Self::Jitter => m.ping_jitter_ms,
+            Self::Loss => m.packet_loss_pct,
+            Self::GatewayJitter => m.gateway_jitter_ms,
+            Self::IspHopJitter => m.isp_hop_jitter_ms,
+        };
+        value.filter(|v| v.is_finite())
+    }
+
+    /// The value, unless the computer was busy.
+    pub fn of_idle(self, m: &Measurement) -> Option<f64> {
+        if m.under_load { None } else { self.of(m) }
+    }
+}

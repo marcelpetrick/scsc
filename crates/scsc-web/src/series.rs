@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Checks as points and lines for the charts.
+
+use std::ops::Range;
+
+use scsc_core::Measurement;
+use scsc_core::analysis::{Metric, Speed, bucket_width_ms, median, time_buckets};
+
+use crate::time::HOUR;
+use crate::view::Window;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub t: f64,
+    /// `None`: not measured. The line has a gap there.
+    pub v: Option<f64>,
+    pub busy: bool,
+    pub slow: bool,
+}
+
+pub fn points(
+    checks: &[&Measurement],
+    metric: Metric,
+    judge: impl Fn(&Measurement) -> Option<Speed>,
+) -> Vec<Point> {
+    checks
+        .iter()
+        .map(|m| Point {
+            t: m.started_at_ms as f64,
+            v: metric.of(m),
+            busy: m.under_load,
+            slow: judge(m) == Some(Speed::Slow),
+        })
+        .collect()
+}
+
+/// Longest time between two checks that a line may cross. Checks come at a random minute of
+/// each hour, so up to two hours are normal; other intervals are learned from the data.
+pub fn max_gap(times: impl Iterator<Item = f64>) -> f64 {
+    let times: Vec<f64> = times.collect();
+    let usual = median(times.windows(2).map(|p| p[1] - p[0])).unwrap_or(0.0);
+    (usual * 2.5).max(2.5 * HOUR as f64)
+}
+
+/// Adds a point to the last line or starts a new one after a long gap.
+pub fn extend_line(lines: &mut Vec<Vec<(f64, f64)>>, t: f64, v: f64, gap: f64, broken: bool) {
+    match lines.last_mut() {
+        Some(line) if !broken && line.last().is_some_and(|p| t - p.0 <= gap) => line.push((t, v)),
+        _ => lines.push(vec![(t, v)]),
+    }
+}
+
+/// Lines through the idle checks. Checks under load are left out without breaking the line.
+pub fn line_segments(points: &[Point], gap: f64) -> Vec<Vec<(f64, f64)>> {
+    let mut lines = Vec::new();
+    let mut broken = false;
+    for p in points.iter().filter(|p| !p.busy) {
+        let Some(v) = p.v else {
+            broken = true;
+            continue;
+        };
+        extend_line(&mut lines, p.t, v, gap, broken);
+        broken = false;
+    }
+    lines
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Single,
+    /// Too many checks for the width: median and band per bucket.
+    Buckets {
+        width_ms: i64,
+        offset_ms: i64,
+    },
+}
+
+pub fn mode(checks_in_sight: usize, w: &Window, plot_width: f64, offset_ms: i64) -> Mode {
+    const PER_CHECK: f64 = 5.0;
+    const PER_BUCKET: f64 = 7.0;
+    if checks_in_sight as f64 * PER_CHECK <= plot_width {
+        return Mode::Single;
+    }
+    let max = (plot_width / PER_BUCKET).max(1.0) as usize;
+    Mode::Buckets {
+        width_ms: bucket_width_ms(w.span() as i64, max),
+        offset_ms,
+    }
+}
+
+/// Points in the window plus one neighbour on each side, so that lines run to the edge.
+pub fn visible(points: &[Point], w: &Window) -> Range<usize> {
+    let start = points.partition_point(|p| p.t < w.from);
+    let end = points.partition_point(|p| p.t <= w.to);
+    start.saturating_sub(1)..(end + 1).min(points.len())
+}
+
+pub fn count_visible(points: &[Point], w: &Window) -> usize {
+    let start = points.partition_point(|p| p.t < w.from);
+    points
+        .partition_point(|p| p.t <= w.to)
+        .saturating_sub(start)
+}
+
+/// Index of the point in the window that is closest in time.
+pub fn nearest(points: &[Point], t: f64, w: &Window) -> Option<usize> {
+    let after = points.partition_point(|p| p.t < t);
+    [after.checked_sub(1), Some(after)]
+        .into_iter()
+        .flatten()
+        .filter(|i| points.get(*i).is_some_and(|p| w.contains(p.t)))
+        .min_by(|a, b| {
+            (points[*a].t - t)
+                .abs()
+                .total_cmp(&(points[*b].t - t).abs())
+        })
+}
+
+/// Start and end of the bucket that holds a time.
+pub fn bucket_at(t: i64, width_ms: i64, offset_ms: i64) -> (i64, i64) {
+    let width = width_ms.max(1);
+    let start = (t + offset_ms).div_euclid(width) * width - offset_ms;
+    (start, start + width)
+}
+
+/// One place on a drawn line, with the band around it. A single check has no band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stop {
+    pub t: f64,
+    pub v: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+/// The lines of one value in sight, with gaps between them.
+pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop>> {
+    let Mode::Buckets {
+        width_ms,
+        offset_ms,
+    } = mode
+    else {
+        let single = |(t, v)| Stop {
+            t,
+            v,
+            low: v,
+            high: v,
+        };
+        return line_segments(&points[visible(points, w)], gap)
+            .into_iter()
+            .map(|line| line.into_iter().map(single).collect())
+            .collect();
+    };
+    // Whole buckets at the edges too, or else they would change while moving.
+    let width = width_ms as f64;
+    let wide = Window::new(w.from - width, w.to + width);
+    let idle = points[visible(points, &wide)]
+        .iter()
+        .filter(|p| !p.busy)
+        .filter_map(|p| Some((p.t as i64, p.v?)));
+    let gap = gap.max(width * 1.5);
+    let mut lines: Vec<Vec<Stop>> = Vec::new();
+    for b in time_buckets(idle, width_ms, offset_ms) {
+        let s = b.spread;
+        let stop = Stop {
+            t: b.start_ms as f64 + width / 2.0,
+            v: s.median,
+            low: s.p10,
+            high: s.p90,
+        };
+        match lines.last_mut() {
+            Some(l) if l.last().is_some_and(|p| stop.t - p.t <= gap) => l.push(stop),
+            _ => lines.push(vec![stop]),
+        }
+    }
+    lines
+}

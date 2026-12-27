@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The checks held in the browser.
+
+use std::collections::BTreeMap;
+
+use scsc_core::Measurement;
+
+/// Adds new checks to the known ones, oldest first and each only once. Checks from before
+/// `first_ms` were deleted by the collector and go away here too.
+pub fn merge(
+    known: Vec<Measurement>,
+    new: Vec<Measurement>,
+    first_ms: Option<i64>,
+) -> Vec<Measurement> {
+    let mut by_id: BTreeMap<(i64, i64), Measurement> = BTreeMap::new();
+    for m in known.into_iter().chain(new) {
+        if first_ms.is_none_or(|first| m.started_at_ms >= first) {
+            by_id.insert((m.started_at_ms, m.id), m);
+        }
+    }
+    by_id.into_values().collect()
+}
+
+/// All values of a field with their number of checks, in the order of the names.
+pub fn choices<'a>(
+    checks: impl IntoIterator<Item = &'a Measurement>,
+    field: impl Fn(&'a Measurement) -> Option<&'a str>,
+) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in checks.into_iter().filter_map(field) {
+        *counts.entry(name).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, n)| (name.to_string(), n))
+        .collect()
+}
+
+/// The value that more than half of the known answers have.
+pub fn mostly<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Option<T> {
+    // Votes: a value with a majority survives when different values cancel each other.
+    let all: Vec<T> = values.collect();
+    let mut lead = 0_usize;
+    let mut candidate = None;
+    for v in &all {
+        if lead == 0 {
+            candidate = Some(*v);
+        }
+        if candidate == Some(*v) {
+            lead += 1
+        } else {
+            lead -= 1
+        }
+    }
+    candidate.filter(|c| all.iter().filter(|v| *v == c).count() * 2 > all.len())
+}
+
+/// Is a full reload needed because checks are missing or the file is another one? One more
+/// than counted is fine: a check can finish between the two requests.
+pub fn incomplete(held: usize, counted: u64) -> bool {
+    let held = held as u64;
+    held < counted || held > counted + 1
+}
+
+/// What the page shows as a whole.
+pub fn page_state(has_checks: bool, answered: bool, failed: bool) -> &'static str {
+    match (has_checks, answered, failed) {
+        (true, _, _) => "ready",
+        (_, _, true) => "error",
+        (_, true, _) => "empty",
+        _ => "loading",
+    }
+}

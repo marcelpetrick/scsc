@@ -1,0 +1,213 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>SCSC - Internet speed</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="scsc_web.js"></script>
+</head>
+<body>
+  <header class="top">
+    <h1>Internet speed</h1>
+    <p id="updated" class="muted" data-testid="updated"></p>
+    <div class="buttons">
+      <button type="button" id="theme" data-testid="theme">Theme: system</button>
+      <button type="button" id="settings-open" data-testid="settings-open">Settings</button>
+    </div>
+  </header>
+
+  <main id="app" data-testid="app" data-state="loading">
+    <noscript><p class="glass notice">This page needs JavaScript and WebAssembly.</p></noscript>
+    <p id="fatal" class="glass notice" role="alert" hidden>The dashboard could not start. Your browser may be too old; the console shows the reason.</p>
+    <section id="state-loading" class="glass notice" role="status"><p>Loading the checks ...</p></section>
+    <section id="state-empty" class="glass notice" data-testid="state-empty" hidden>
+      <h2>No checks yet</h2>
+      <p>The first result appears here after the first check. This page looks again every minute.</p>
+    </section>
+    <section id="state-error" class="glass notice" data-testid="state-error" role="alert" hidden>
+      <h2>No answer from the server</h2>
+      <p id="error-text"></p>
+      <button type="button" id="retry" data-testid="retry">Try again</button>
+    </section>
+
+    <div id="content" hidden>
+      <p id="offline" class="glass banner" data-testid="offline" role="status" hidden></p>
+
+      <section class="glass answer" aria-label="Answer">
+        <span id="headline-icon" class="icon" aria-hidden="true"></span>
+        <div>
+          <p id="headline" class="headline" data-testid="headline" aria-live="polite"></p>
+          <ul id="insights" class="insights" data-testid="insights"></ul>
+        </div>
+      </section>
+
+      <section class="glass filters" id="filters" data-testid="filters" aria-label="Filters">
+        <div class="presets" id="presets" role="group" aria-label="Time">
+          <button type="button" data-range="day" data-testid="range-day">24 h</button>
+          <button type="button" data-range="week" data-testid="range-week">7 d</button>
+          <button type="button" data-range="month" data-testid="range-month">30 d</button>
+          <button type="button" data-range="quarter" data-testid="range-quarter">90 d</button>
+          <button type="button" data-range="all" data-testid="range-all">All</button>
+        </div>
+        <label class="field"><span>From</span><input type="date" id="from" data-testid="from"></label>
+        <label class="field"><span>To</span><input type="date" id="to" data-testid="to"></label>
+          <label class="field" id="f-conn-field"><span>Connection</span><select id="f-conn" data-testid="f-conn"></select></label>
+          <label class="field" id="f-isp-field"><span>Provider</span><select id="f-isp" data-testid="f-isp"></select></label>
+          <label class="field" id="f-net-field"><span>Network</span><select id="f-net" data-testid="f-net"></select></label>
+          <label class="field" id="f-band-field"><span>Wifi band</span><select id="f-band" data-testid="f-band"></select></label>
+          <label class="field" id="f-ap-field"><span>Access point</span><select id="f-ap" data-testid="f-ap"></select></label>
+          <label class="field" id="f-down-field"><span>Download server</span><select id="f-down" data-testid="f-down"></select></label>
+          <label class="field" id="f-up-field"><span>Upload server</span><select id="f-up" data-testid="f-up"></select></label>
+          <label class="field" id="f-host-field"><span>Computer</span><select id="f-host" data-testid="f-host"></select></label>
+          <label class="field" id="f-status-field"><span>Result</span><select id="f-status" data-testid="f-status"></select></label>
+        <label class="check"><input type="checkbox" id="f-busy" data-testid="f-busy"> Hide checks under load</label>
+        <button type="button" id="reset" data-testid="reset">Reset</button>
+        <p id="match-count" class="muted" data-testid="match-count" role="status"></p>
+      </section>
+
+      <section id="nomatch" class="glass notice" data-testid="nomatch" hidden>
+        <h2>Nothing matches</h2>
+        <p>No check fits these filters and this time.</p>
+        <button type="button" id="nomatch-reset" data-testid="nomatch-reset">Reset the filters</button>
+      </section>
+
+      <div id="results">
+        <section id="tiles" class="tiles" data-testid="tiles" aria-label="Key numbers"></section>
+
+        <section class="glass navigator" aria-label="Time axis">
+          <div class="nav-row">
+            <p id="readout" class="readout" data-testid="readout"></p>
+            <div class="buttons">
+              <button type="button" id="pan-left" data-testid="pan-left" aria-label="Earlier">←</button>
+              <button type="button" id="pan-right" data-testid="pan-right" aria-label="Later">→</button>
+              <button type="button" id="zoom-out" data-testid="zoom-out" aria-label="Zoom out">−</button>
+              <button type="button" id="zoom-in" data-testid="zoom-in" aria-label="Zoom in">+</button>
+              <button type="button" id="zoom-reset" data-testid="zoom-reset">Show all</button>
+            </div>
+          </div>
+          <canvas id="c-overview" class="overview" data-testid="c-overview" role="img" aria-label="Overview of the download speed with the visible part. Use the buttons to move and zoom."></canvas>
+          <p class="muted hint">Wheel or pinch to zoom, drag to move, Shift and drag to select, double click to see all. The visible part holds for all charts.</p>
+        </section>
+
+        <div class="tabs" id="tabs" role="tablist" aria-label="Views">
+          <button type="button" role="tab" id="tab-overview" data-testid="tab-overview" data-tab="overview" aria-controls="panel-overview">Overview</button>
+          <button type="button" role="tab" id="tab-jitter" data-testid="tab-jitter" data-tab="jitter" aria-controls="panel-jitter">Why does it jitter?</button>
+          <button type="button" role="tab" id="tab-checks" data-testid="tab-checks" data-tab="checks" aria-controls="panel-checks">All checks</button>
+        </div>
+
+        <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+        <section class="glass plots" tabindex="0" role="group" data-testid="charts" aria-label="Charts. Arrow keys move, plus and minus zoom, zero shows all. Shift and arrow keys go from check to check, Enter opens the details.">
+          <div class="chart-tools"><label class="field"><span>Colour by server</span><select id="color-by" data-testid="color-by"><option value="">Off</option><option value="download">Download servers</option><option value="upload">Upload servers</option></select></label><ul id="server-legend" class="legend" data-testid="server-legend"></ul></div>
+          <figure class="chart" id="c-speed-figure">
+            <figcaption><h3>Speed <small>Mbit/s</small></h3><ul class="legend"><li><i class="key k-down"></i>Download</li><li><i class="key k-up"></i>Upload</li><li><i class="mark m-slow">▼</i>slow</li><li><i class="mark m-busy"></i>computer busy</li><li><i class="key k-ref"></i>reference</li></ul></figcaption>
+            <canvas id="c-speed" class="plot tall" data-testid="c-speed" role="img" aria-label="Speed, Mbit/s. All values are in the table of checks."></canvas>
+          </figure>
+          <figure class="chart" id="c-ping-figure">
+            <figcaption><h3>Ping <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>idle</li><li><i class="key k-loaded"></i>while downloading</li></ul></figcaption>
+            <canvas id="c-ping" class="plot " data-testid="c-ping" role="img" aria-label="Ping, ms. All values are in the table of checks."></canvas>
+          </figure>
+          <figure class="chart" id="c-jitter-figure">
+            <figcaption><h3>Jitter <small>ms</small></h3><ul class="legend"></ul></figcaption>
+            <canvas id="c-jitter" class="plot " data-testid="c-jitter" role="img" aria-label="Jitter, ms. All values are in the table of checks."></canvas>
+          </figure>
+          <figure class="chart" id="c-loss-figure">
+            <figcaption><h3>Loss <small>%</small></h3><ul class="legend"></ul></figcaption>
+            <canvas id="c-loss" class="plot " data-testid="c-loss" role="img" aria-label="Loss, %. All values are in the table of checks."></canvas>
+          </figure>
+          <figure class="chart" id="c-pulse-figure">
+            <figcaption><h3>Every minute <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>internet</li><li><i class="key k-isp"></i>provider</li><li><i class="key k-gateway"></i>own router</li><li><i class="mark m-lost">×</i>lost</li><li><i class="key k-outage"></i>outage</li></ul></figcaption>
+            <canvas id="c-pulse" class="plot " data-testid="c-pulse" role="img" aria-label="Every minute, ms. All values are in the table of checks."></canvas>
+          </figure>
+          <p class="muted hint" id="pulse-note" data-testid="pulse-note"></p>
+          <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %).</p>
+        </section>
+
+        <div class="pair">
+          <section class="glass" id="heat-panel" data-testid="heat-panel">
+            <div class="panel-head"><h2>By weekday and hour</h2>
+              <div class="switch" id="heat-switch" role="group" aria-label="Direction"><button type="button" data-phase="download" data-testid="heat-download">Download</button><button type="button" data-phase="upload" data-testid="heat-upload">Upload</button></div></div>
+            <table id="heat" class="heat" tabindex="0" aria-describedby="heat-readout"></table>
+            <div class="scale"><span id="heat-min"></span><i class="h0"></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><i class="h6"></i><span id="heat-max"></span></div>
+            <p id="heat-readout" class="muted hint" aria-live="polite"></p>
+          </section>
+
+          <section class="glass" id="servers" data-testid="servers">
+            <div class="panel-head"><h2>By server</h2>
+              <div class="switch" id="server-switch" role="group" aria-label="Direction"><button type="button" data-phase="download" data-testid="servers-download">Download</button><button type="button" data-phase="upload" data-testid="servers-upload">Upload</button></div></div>
+            <p id="server-verdict" data-testid="server-verdict"></p>
+            <ul id="server-list" class="servers" data-testid="server-list"></ul>
+            <p class="muted hint">Dot: median. Line: 10 % to 90 %. Mark: median of all servers. A click filters by the server; this panel keeps showing all of them.</p>
+          </section>
+        </div>
+        </div>
+
+        <div id="panel-jitter" role="tabpanel" aria-labelledby="tab-jitter" data-testid="jitter-panel" hidden>
+          <section class="glass">
+            <h2>Where does the jitter start?</h2>
+            <p id="jitter-verdict" class="lead" data-testid="jitter-verdict"></p>
+            <p id="jitter-hint" data-testid="jitter-hint"></p>
+            <ul id="origins" class="bars" data-testid="origins"></ul>
+          </section>
+          <section class="glass plots" tabindex="0" role="group" aria-label="Jitter chart. Arrow keys move, plus and minus zoom, zero shows all.">
+          <figure class="chart" id="c-path-figure">
+            <figcaption><h3>Jitter on the way <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>test server</li><li><i class="key k-isp"></i>provider</li><li><i class="key k-gateway"></i>own router</li></ul></figcaption>
+            <canvas id="c-path" class="plot tall" data-testid="c-path" role="img" aria-label="Jitter on the way, ms. All values are in the table of checks."></canvas>
+          </figure>
+            <p class="muted hint">Jitter that already shows at the own router comes from the wifi or the home network. A router that is worse than the server behind it only answers pings late and is not the cause.</p>
+          </section>
+          <div class="pair">
+            <section class="glass">
+              <h2>What goes together with jitter</h2>
+              <ul id="factors" class="bars" data-testid="factors"></ul>
+              <p id="factors-note" class="muted hint"></p>
+            </section>
+            <section class="glass">
+              <h2>Ping under load</h2>
+              <ul id="bloat" class="plain" data-testid="bloat"></ul>
+              <h2>Loss</h2>
+              <p id="loss-origin" data-testid="loss-origin"></p>
+            </section>
+          </div>
+        </div>
+
+        <div id="panel-checks" role="tabpanel" aria-labelledby="tab-checks" hidden>
+          <section class="glass">
+            <div class="panel-head"><h2>All checks</h2><button type="button" id="csv" data-testid="csv">Export as CSV</button></div>
+            <div class="scroll"><table id="table" class="checks" data-testid="table"><thead><tr id="table-head"></tr></thead><tbody id="rows" data-testid="rows"></tbody></table></div>
+            <div class="pager"><button type="button" id="page-back" data-testid="page-back">Back</button><span id="page" data-testid="page"></span><button type="button" id="page-next" data-testid="page-next">Next</button></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="muted"><p id="storage" data-testid="storage"></p></footer>
+
+  <div id="tip" class="tip" data-testid="tip" role="status" hidden></div>
+
+  <dialog id="details" class="glass" data-testid="details" aria-labelledby="details-title">
+    <div class="panel-head"><h2 id="details-title"></h2><button type="button" id="details-close" data-testid="details-close">Close</button></div>
+    <p id="samples-state" class="muted" role="status"></p>
+    <div id="samples">
+      <figure class="chart"><figcaption><h3>Speed during the check <small>Mbit/s</small></h3><ul class="legend"><li><i class="key k-down"></i>Download</li><li><i class="key k-up"></i>Upload</li></ul></figcaption><canvas id="d-speed" class="plot" role="img" aria-label="Speed during the check"></canvas></figure>
+      <figure class="chart"><figcaption><h3>Single pings <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>test server</li><li><i class="key k-isp"></i>provider</li><li><i class="key k-gateway"></i>own router</li><li><i class="mark m-lost">×</i>lost</li></ul></figcaption><canvas id="d-pings" class="plot" data-testid="d-pings" role="img" aria-label="Single pings to the three points"></canvas></figure>
+    </div>
+    <div id="details-body" class="groups"></div>
+  </dialog>
+
+  <dialog id="settings" class="glass" data-testid="settings" aria-labelledby="settings-title">
+    <form method="dialog" id="settings-form">
+      <h2 id="settings-title">Settings</h2>
+      <p class="muted">Leave a speed empty to compare with the median of the checks.</p>
+      <label class="field"><span>Contracted download, Mbit/s</span><input type="number" id="s-down" data-testid="s-down" min="0" step="any" inputmode="decimal"></label>
+      <label class="field"><span>Contracted upload, Mbit/s</span><input type="number" id="s-up" data-testid="s-up" min="0" step="any" inputmode="decimal"></label>
+      <label class="field"><span>Slow is below, % of the reference</span><input type="number" id="s-slow" data-testid="s-slow" min="5" max="100" step="1" required></label>
+      <label class="field"><span>High jitter is above, ms</span><input type="number" id="s-jitter" data-testid="s-jitter" min="0.1" max="1000" step="any" required></label>
+      <div class="buttons"><button type="submit" value="save" id="settings-save" data-testid="settings-save">Save</button><button type="submit" value="cancel" formnovalidate>Cancel</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
