@@ -329,6 +329,21 @@ impl Page {
         self.wait("the every-minute pings", &script);
     }
 
+    /// Waits until the outage tile counts the pings of this many days. Until their answer comes,
+    /// it shows those of the time chosen before; then its size may change, which moves
+    /// everything below it. Only for a longer time than before: the tile cuts longer ones.
+    #[track_caller]
+    pub fn wait_watched(&mut self, days: u32) {
+        // The hour that is not over yet has no pings, so nearly a day can be missing.
+        let script = format!(
+            "(() => {{ const seen = {}.textContent.match(/in (\\d+) d.* watched/); \
+             return seen !== null && [{}, {days}].includes(Number(seen[1])); }})()",
+            element("tile-outages"),
+            days - 1
+        );
+        self.wait(&format!("the pings of {days} days"), &script);
+    }
+
     /// Moves the page until this element is at the top.
     pub fn scroll_to(&mut self, id: &str) {
         self.eval(&format!(

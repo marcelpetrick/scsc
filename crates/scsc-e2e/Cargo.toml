@@ -15,5 +15,10 @@ tempfile = "3"
 # Only the WebSocket itself: the browser listens on 127.0.0.1, so no TLS.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
+[dev-dependencies]
+scsc = { path = "../scsc" }
+# Only for the time zone that the demo data asks for; the same version as in `scsc`.
+jiff = "0.2"
+
 [lints]
 workspace = true

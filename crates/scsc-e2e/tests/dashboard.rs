@@ -105,6 +105,16 @@ fn near(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() <= tolerance
 }
 
+/// Waits for the last 7 days with all their checks. The week ends now, so the number of checks
+/// can differ from the one when the page was opened.
+fn wait_week(page: &mut Page, checks: &[Measurement]) {
+    let week = page.wait_span("a week", |s| near(s.hours(), 7.0 * 24.0, 0.01));
+    wait_count(
+        page,
+        within(checks, week.from as i64 - 1, week.to as i64).len(),
+    );
+}
+
 // REQ-013
 #[test]
 fn headline_and_tiles_match_the_numbers_of_the_api() {
@@ -173,10 +183,13 @@ fn slow_checks_are_measured_by_the_time_before() {
     let mut page = Page::open(&scsc.url());
     page.wait_text("reference", "of the time before");
     page.wait_text("insights", "at these hours usually");
-    page.wait_text("insights", "Slowest hours: ");
     page.wait_text("tile-slow", "at these hours usually");
     page.wait_pulses();
     page.wait_text("tile-outages", "watched of 7 d");
+    // A week has too few checks to show slow hours at every time of the week, a month has enough.
+    page.click("range-month");
+    page.wait_span("a month", |s| near(s.hours(), 30.0 * 24.0, 0.01));
+    page.wait_text("insights", "Slowest hours: ");
     page.click("range-all");
     page.wait_text("reference", "of the whole time");
     page.wait_text("tile-download", "median of the whole time");
@@ -252,7 +265,8 @@ fn presets_wheel_drag_keys_and_buttons_change_the_time() {
     assert!(part.from > dragged.from && part.to < dragged.to, "{part:?}");
 
     page.click("zoom-reset");
-    page.wait_span("show all", |s| *s == all);
+    // The page follows the clock, so the same limits need not come back.
+    page.wait_span("show all", |s| near(s.hours(), all.hours(), 0.01));
     page.click("zoom-in");
     let half = page.wait_span("plus button", |s| near(s.hours(), all.hours() / 2.0, 0.01));
     page.click("pan-left");
@@ -273,7 +287,7 @@ fn presets_wheel_drag_keys_and_buttons_change_the_time() {
     page.wait_span("minus key", |s| s.hours() > near_by.hours());
     page.key("+");
     page.key("0");
-    page.wait_span("zero key", |s| *s == all);
+    page.wait_span("zero key", |s| near(s.hours(), all.hours(), 0.01));
     page.assert_clean();
 }
 
@@ -283,7 +297,6 @@ fn filters_change_the_count_and_reset_brings_all_back() {
     let scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
     let checks = scsc.checks();
-    let start = count(&mut page);
     page.click("range-all");
     wait_count(&mut page, checks.len());
 
@@ -311,13 +324,13 @@ fn filters_change_the_count_and_reset_brings_all_back() {
     page.choose("f-status", "Failed");
     page.wait_visible("nomatch", true);
     page.click("nomatch-reset");
-    wait_count(&mut page, start);
+    wait_week(&mut page, &checks);
     page.click("range-all");
     page.choose("f-isp", "Example Fibre");
     let fibre = |m: &Measurement| m.isp.as_deref() == Some("Example Fibre");
     wait_count(&mut page, number(&fibre));
     page.click("reset");
-    wait_count(&mut page, start);
+    wait_week(&mut page, &checks);
     assert_eq!(page.text("more"), "More filters");
     page.assert_clean();
 }
@@ -329,6 +342,7 @@ fn the_server_matters_for_download_and_not_for_upload() {
     let mut page = Page::open(&scsc.url());
     // Two providers with different speeds do not matter: each is compared with itself.
     page.click("range-all");
+    page.wait_watched(60);
     page.wait_text("server-verdict", "Yes, the server matters");
     page.choose("f-isp", "Example Fibre");
     page.wait_text("server-verdict", "Yes, the server matters");
@@ -380,9 +394,9 @@ fn the_jitter_view_names_the_built_in_causes() {
     let scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
     page.click("range-all");
+    page.wait_watched(60);
     page.click("tab-jitter");
     page.wait_visible("jitter-panel", true);
-    page.wait_pulses();
     for cause in ["Wifi signal", "Repeated wifi frames", "Time of day"] {
         page.wait_text("factors", cause);
     }
@@ -538,6 +552,16 @@ fn assert_no_sideways(page: &mut Page, place: &str) {
     assert_eq!(widths[0], widths[1], "{place}: wider than the window");
 }
 
+/// An open dialog lies over the page and never widens it, so it is measured itself.
+fn assert_dialog_fits(page: &mut Page, id: &str) {
+    let fits = format!(
+        "(() => {{ const d = document.querySelector('[data-testid={id}]'); \
+         const r = d.getBoundingClientRect(); \
+         return d.scrollWidth <= d.clientWidth && r.left >= 0 && r.right <= 390; }})()"
+    );
+    assert_eq!(page.eval(&fits), true, "{id}: wider than the window");
+}
+
 // REQ-014
 #[test]
 fn a_phone_needs_no_sideways_scrolling() {
@@ -550,12 +574,11 @@ fn a_phone_needs_no_sideways_scrolling() {
     }
     page.click_at("row", 0.05);
     page.wait_visible("d-pings", true);
-    let fits = "(() => { const d = document.querySelector('[data-testid=details]'); \
-                return d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().right <= 390; })()";
-    assert_eq!(page.eval(fits), true, "the details");
+    assert_dialog_fits(&mut page, "details");
     page.click("details-close");
     page.click("settings-open");
-    assert_no_sideways(&mut page, "settings");
+    page.wait_visible("settings", true);
+    assert_dialog_fits(&mut page, "settings");
     page.assert_clean();
 }
 
@@ -565,12 +588,19 @@ fn the_page_survives_a_stop_of_the_server() {
     let mut scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
     page.assert_clean();
-    let headline = page.text("headline");
+    // The other texts are about the last hours, which move with the clock.
+    let total = |page: &mut Page| {
+        let text = page.text("match-count");
+        text.split_once(" of ").map(|(_, total)| total.to_string())
+    };
+    let before = total(&mut page);
+    assert_eq!(before, Some(format!("{} checks", scsc.checks().len())));
     scsc.stop();
     // The page looks once a minute. Its clock goes ahead, so that the test need not wait.
     page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
     page.wait_visible("offline", true);
-    assert_eq!(page.text("headline"), headline, "the old data stays");
+    assert_eq!(total(&mut page), before, "the old data stays");
+    assert!(page.visible("headline"), "and so does the verdict");
     page.click("range-day");
     page.wait_span("a day", |s| near(s.hours(), 24.0, 0.01));
 

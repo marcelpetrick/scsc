@@ -1152,6 +1152,8 @@ name = "scsc-e2e"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "jiff",
+ "scsc",
  "scsc-core",
  "serde_json",
  "tempfile",
