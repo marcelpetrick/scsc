@@ -4,6 +4,7 @@
 
 use std::any::Any;
 use std::fs::{File, TryLockError};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,29 +71,65 @@ impl Stop {
 }
 
 /// Held as long as the collector runs. The system frees it even after a crash.
-pub struct CollectorLock(#[expect(dead_code, reason = "keeps the lock")] File);
+pub struct CollectorLock(#[expect(dead_code, reason = "keeps the lock")] Held);
 
 impl CollectorLock {
     /// `None` when another collector has it.
-    pub fn acquire(db: &Path) -> std::io::Result<Option<Self>> {
-        // One database can have several names, for example through a link.
-        let mut path = db.canonicalize()?.into_os_string();
-        path.push(".lock");
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+    pub fn acquire(db: &Path) -> io::Result<Option<Self>> {
         // `scsc status` takes the lock for a moment, so one failure means little.
-        for _ in 0..5 {
-            match file.try_lock() {
-                Ok(()) => return Ok(Some(Self(file))),
-                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
-                Err(TryLockError::Error(e)) => return Err(e),
-            }
-        }
-        Ok(None)
+        Ok(lock(db, ".lock", 5)?.map(Self))
     }
+}
+
+/// Held during each check, by `run` and `once`: two at the same time would measure each
+/// other.
+pub struct CheckLock(#[expect(dead_code, reason = "keeps the lock")] Held);
+
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Closing is not enough: a program that is just being started, such as ping, has a
+        // copy of the open file for a moment.
+        let _ = self.0.unlock();
+    }
+}
+
+impl CheckLock {
+    /// `None` when another check is running.
+    pub fn acquire(db: &Path) -> io::Result<Option<Self>> {
+        // The collector takes the lock for a moment to see whether it is free.
+        Ok(lock(db, ".check.lock", 5)?.map(Self))
+    }
+
+    /// The same without waiting.
+    pub fn try_acquire(db: &Path) -> io::Result<Option<Self>> {
+        Ok(lock(db, ".check.lock", 1)?.map(Self))
+    }
+}
+
+fn check_runs(db: &Path) -> bool {
+    matches!(CheckLock::try_acquire(db), Ok(None))
+}
+
+fn lock(db: &Path, ending: &str, tries: u32) -> io::Result<Option<Held>> {
+    // One database can have several names, for example through a link.
+    let mut path = db.canonicalize()?.into_os_string();
+    path.push(ending);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    for left in (0..tries).rev() {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(Held(file))),
+            Err(TryLockError::WouldBlock) if left > 0 => thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// The world around the loop. Tests replace it to simulate weeks.
@@ -126,6 +163,9 @@ pub struct Collector<H> {
     /// The last database problem, so that it is told once and not every minute.
     trouble: Option<String>,
     announced: bool,
+    /// Start marks from before this belong to others.
+    began_ms: i64,
+    recovered: bool,
     checks: usize,
 }
 
@@ -146,6 +186,8 @@ impl<H: Host> Collector<H> {
             retry_at: i64::MIN,
             trouble: None,
             announced: false,
+            began_ms: now,
+            recovered: false,
             checks: 0,
         }
     }
@@ -155,7 +197,6 @@ impl<H: Host> Collector<H> {
     pub fn run(&mut self) -> usize {
         let patience = self.store.set_patience(DATABASE_PATIENCE);
         self.note_database("prepare the database", patience);
-        self.recover();
         while !self.step() {}
         self.receive_pulses();
         self.retry_at = i64::MIN;
@@ -171,10 +212,12 @@ impl<H: Host> Collector<H> {
     /// not missing ones.
     fn recover(&mut self) {
         let interrupted = self.store.interrupted();
-        for began in self
-            .note_database("look for interrupted checks", interrupted)
-            .unwrap_or_default()
-        {
+        let Some(interrupted) = self.note_database("look for interrupted checks", interrupted)
+        else {
+            return;
+        };
+        self.recovered = true;
+        for began in interrupted.into_iter().filter(|&b| b <= self.began_ms) {
             let time = report::local_time(began);
             self.host.log(&format!(
                 "The check of {time} was interrupted; it counts as failed."
@@ -182,12 +225,15 @@ impl<H: Host> Collector<H> {
             let outcome = failed::outcome(began, began, "interrupted".into());
             self.unstored.push((began, outcome));
         }
-        self.store_waiting();
     }
 
     /// True when the program should end.
     fn step(&mut self) -> bool {
         self.receive_pulses();
+        // The mark of a check that still runs somewhere is not an interrupted one.
+        if !self.recovered && !check_runs(self.store.path()) {
+            self.recover();
+        }
         self.store_waiting();
         let now = self.host.now_ms();
         let action = self.scheduler.tick(now);
@@ -195,6 +241,18 @@ impl<H: Host> Collector<H> {
             let time = self.watch(now, until_check);
             return self.host.wait(time);
         }
+        let _lock = if action == Action::Check {
+            let lock = CheckLock::acquire(self.store.path())
+                .map_err(|e| StoreError::Io(self.store.path().into(), e));
+            match self.note_database("lock the check", lock) {
+                // Then this moment has passed, and the next step plans again.
+                Some(None) => return self.host.wait(RETRY),
+                // Without a lock file, measuring is still better than not measuring.
+                lock => lock.flatten(),
+            }
+        } else {
+            None
+        };
         let starts = self.store.starts_since(relevant_since(now));
         let Some(starts) = self.note_database("plan the next check", starts) else {
             return self.host.wait(RETRY);
@@ -219,7 +277,7 @@ impl<H: Host> Collector<H> {
         match watch.tick(now) {
             Some(until_pulse) => until_pulse.min(until_check),
             None => {
-                if until_check >= QUIET_BEFORE_CHECK {
+                if until_check >= QUIET_BEFORE_CHECK && !check_runs(self.store.path()) {
                     self.host.start_pulse();
                 }
                 // Come back soon for the answer.
@@ -294,11 +352,8 @@ impl<H: Host> Collector<H> {
         let Some(cleanup) = self.note_database(task, result) else {
             return false;
         };
-        if cleanup.deleted + cleanup.deleted_pulses > 0 {
-            self.host.log(&format!(
-                "Size limit reached: deleted the oldest {} checks and {} pings",
-                cleanup.deleted, cleanup.deleted_pulses
-            ));
+        if let Some(line) = report::cleanup(&cleanup) {
+            self.host.log(&line);
         }
         if let Some(warning) = &cleanup.warning {
             self.host.warn(warning);
@@ -533,7 +588,7 @@ mod tests {
     }
 
     fn collector(dir: &Path, host: Fake, watch: bool) -> Collector<Fake> {
-        let store = Store::open(&dir.join("t.db"), 100_000_000).unwrap();
+        let store = Store::open(&dir.join("t.db"), None).unwrap();
         let rng = fastrand::Rng::with_seed(11);
         Collector::new(host, store, Limits::default(), watch, rng)
     }
@@ -644,7 +699,7 @@ mod tests {
         host.disturb = Some(Box::new(move |now| {
             if !done && now >= T0 + 2 * HOUR {
                 done = true;
-                let mut store = Store::open(&path, 100_000_000).unwrap();
+                let mut store = Store::open(&path, None).unwrap();
                 store.insert(&full(now)).unwrap();
             }
         }));
@@ -755,12 +810,18 @@ mod tests {
     #[test]
     fn failed_clean_up_is_told_and_the_check_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("t.db"), 1).unwrap();
+        let mut store = Store::open(&dir.path().join("t.db"), None).unwrap();
+        let old: Vec<_> = (0..30).map(full).collect();
+        store.insert_all(&old).unwrap();
+        drop(store);
+        let mut store = Store::open(&dir.path().join("t.db"), Some(1)).unwrap();
         store.break_compaction();
         let rng = fastrand::Rng::with_seed(1);
-        let mut c = Collector::new(fake(2), store, Limits::default(), false, rng);
+        let mut c = Collector::new(fake(1), store, Limits::default(), false, rng);
         c.run();
-        assert_eq!(c.store.info().unwrap().count, 1);
+        // The oldest 4 of 31 are gone, the new one is there.
+        assert_eq!(c.store.info().unwrap().count, 27);
+        assert_eq!(c.store.starts_since(T0).unwrap(), c.host.checks);
         let warnings = &c.host.warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("could not reduce the database size"));
@@ -769,7 +830,7 @@ mod tests {
     #[test]
     fn reached_size_limit_is_told() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("t.db"), 1).unwrap();
+        let store = Store::open(&dir.path().join("t.db"), Some(1)).unwrap();
         let rng = fastrand::Rng::with_seed(1);
         let mut c = Collector::new(fake(2), store, Limits::default(), false, rng);
         c.run();
@@ -872,5 +933,79 @@ mod tests {
         drop(first);
         assert!(CollectorLock::acquire(&a).unwrap().is_some());
         assert!(Db::open_read_only(&a).unwrap().is_none());
+    }
+
+    #[test]
+    fn collector_waits_for_a_check_by_hand() {
+        const MINUTE: i64 = 60_000;
+        for seed in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db");
+            let began = T0 - MINUTE;
+            let end = T0 + HOUR + 20 * MINUTE;
+            let mut host = fake(4);
+            let mut c = collector(dir.path(), fake(0), true);
+            c.store.begin_check(began).unwrap();
+            drop(c);
+            let mut running = Some(File::create(dir.path().join("t.db.check.lock")).unwrap());
+            running.as_ref().unwrap().lock().unwrap();
+            host.disturb = Some(Box::new(move |now| {
+                if now >= end && running.is_some() {
+                    let mut store = Store::open(&path, None).unwrap();
+                    store.finish_check(began, &full(began)).unwrap();
+                    running = None;
+                }
+            }));
+            c = collector(dir.path(), host, true);
+            c.scheduler = Scheduler::new(fastrand::Rng::with_seed(seed));
+            c.run();
+            let hours: Vec<i64> = c.host.checks.iter().map(|s| (s - T0) / HOUR).collect();
+            assert_eq!(hours, [1, 2, 3]);
+            assert!(c.host.checks[0] >= end && c.host.pulses[0] >= end);
+            // The mark belonged to a living process.
+            let text = c.host.logs.join("\n");
+            assert!(!text.contains("interrupted"), "{text}");
+            assert_eq!(c.store.info().unwrap().count, 4);
+        }
+    }
+
+    #[test]
+    fn check_runs_even_without_a_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in its place cannot be locked.
+        std::fs::create_dir(dir.path().join("t.db.check.lock")).unwrap();
+        let mut c = collector(dir.path(), fake(2), false);
+        c.run();
+        assert_eq!(c.store.info().unwrap().count, 2);
+        let told = |w: &&String| w.contains("could not lock the check");
+        assert_eq!(c.host.warnings.iter().filter(told).count(), 1);
+    }
+
+    #[test]
+    fn check_lock_is_waited_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        std::fs::write(&db, "").unwrap();
+        let held = CheckLock::try_acquire(&db).unwrap().unwrap();
+        assert!(CheckLock::try_acquire(&db).unwrap().is_none());
+        assert!(CheckLock::acquire(&db).unwrap().is_none());
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        assert!(CheckLock::acquire(&db).unwrap().is_some());
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn dropped_lock_is_free_even_if_a_copy_of_the_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        std::fs::write(&db, "").unwrap();
+        let held = lock(&db, ".check.lock", 1).unwrap().unwrap();
+        // What a child process has between its start and its own program.
+        let _copy = held.0.try_clone().unwrap();
+        drop(held);
+        assert!(CheckLock::try_acquire(&db).unwrap().is_some());
     }
 }

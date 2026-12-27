@@ -16,7 +16,6 @@ ctrlc = { version = "3", features = ["termination"] }
 fastrand = "2"
 jiff = "0.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
-tiny_http = "0.12"
 ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]

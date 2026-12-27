@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
-use scsc_core::pulse::PulseSummary;
+use scsc_core::pulse::{MAX_GAP_MS, PulseSummary};
 use scsc_core::{
     ApiPulses, ApiSamples, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply,
     ThroughputSample,
@@ -25,10 +25,17 @@ const APPLICATION_ID: i64 = 0x5343_5343;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// So many pulses are stored between two looks at the size of the file.
 const PULSES_PER_SIZE_CHECK: usize = 60;
+/// Size limit of a database for which nobody has chosen one.
+pub const DEFAULT_MAX_BYTES: u64 = 100_000_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Entry N brings a file from version N to N + 1. Only ever append here.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+/// The first version with the table `settings`.
+const WITH_SETTINGS: i64 = 2;
+
+const SCHEMA_V2: &str =
+    "CREATE TABLE settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;";
 
 const SCHEMA_V1: &str = "
 CREATE TABLE measurements (
@@ -138,7 +145,6 @@ pub enum StoreError {
         path: PathBuf,
         found: i64,
     },
-    OlderVersion(PathBuf),
 }
 
 impl fmt::Display for StoreError {
@@ -163,11 +169,6 @@ impl fmt::Display for StoreError {
                 "{} was written by a newer scsc (format {found}, this program knows up to {}); please update scsc",
                 path.display(),
                 MIGRATIONS.len()
-            ),
-            Self::OlderVersion(path) => write!(
-                f,
-                "{} has an older format; run `scsc run` or `scsc once` to update it",
-                path.display()
             ),
         }
     }
@@ -201,12 +202,14 @@ pub struct Info {
     pub count: u64,
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
+    pub max_bytes: u64,
 }
 
 /// Read access.
 pub struct Db {
     conn: Connection,
     path: PathBuf,
+    version: i64,
 }
 
 impl Db {
@@ -218,12 +221,31 @@ impl Db {
         let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         match schema_version(&conn, path)? {
             0 => Ok(None),
-            v if v < MIGRATIONS.len() as i64 => Err(StoreError::OlderVersion(path.into())),
-            _ => Ok(Some(Self {
+            // Older versions lack nothing that reading needs.
+            version => Ok(Some(Self {
                 conn,
                 path: path.into(),
+                version,
             })),
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The largest size this database may have.
+    pub fn limit(&self) -> Result<u64> {
+        if self.version < WITH_SETTINGS {
+            return Ok(DEFAULT_MAX_BYTES);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM settings WHERE name = 'max_bytes'")?;
+        let stored = stmt.query_map([], |r| r.get::<_, i64>(0))?.next();
+        Ok(stored
+            .transpose()?
+            .map_or(DEFAULT_MAX_BYTES, i64::unsigned_abs))
     }
 
     /// Checks that started in the given range, both ends included, oldest first.
@@ -292,20 +314,67 @@ impl Db {
             return Ok(no_pulses());
         };
         let mut summary = PulseSummary::new(first, last, self.gateway_answers(first, last)?);
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT at_ms, gateway, isp_hop, internet FROM pulses
-             WHERE at_ms BETWEEN ?1 AND ?2 ORDER BY at_ms",
-        )?;
-        let mut rows = stmt.query([first, last])?;
+        for pulse in self.lost_before(first)?.iter().rev() {
+            summary.push_outside(pulse);
+        }
+        self.each_pulse("BETWEEN ?1 AND ?2 ORDER BY at_ms", [first, last], |pulse| {
+            summary.push(&pulse);
+            true
+        })?;
+        if summary.ends_lost() {
+            self.each_pulse(
+                "> ?1 AND at_ms <= ?2 ORDER BY at_ms",
+                [last, i64::MAX],
+                |pulse| summary.push_outside(&pulse),
+            )?;
+        }
+        Ok(summary.finish())
+    }
+
+    /// The pulses right before this one, newest first, as long as they can belong to the
+    /// same outage.
+    fn lost_before(&self, first_ms: i64) -> Result<Vec<Pulse>> {
+        let mut found = Vec::new();
+        let mut next_ms = first_ms;
+        let range = "< ?1 AND at_ms >= ?2 ORDER BY at_ms DESC";
+        self.each_pulse(range, [first_ms, i64::MIN], |pulse| {
+            let near = next_ms - pulse.at_ms <= MAX_GAP_MS;
+            let lost = pulse.internet == PulseReply::Lost;
+            if lost {
+                next_ms = pulse.at_ms;
+            }
+            let goes_on = near && (lost || pulse.internet == PulseReply::NotTried);
+            if goes_on {
+                found.push(pulse);
+            }
+            goes_on
+        })?;
+        Ok(found)
+    }
+
+    /// Reads the pulses one by one until `take` returns false.
+    fn each_pulse(
+        &self,
+        at_ms: &str,
+        bounds: [i64; 2],
+        mut take: impl FnMut(Pulse) -> bool,
+    ) -> Result<()> {
+        let sql =
+            format!("SELECT at_ms, gateway, isp_hop, internet FROM pulses WHERE at_ms {at_ms}");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(bounds)?;
         while let Some(r) = rows.next()? {
-            summary.push(&Pulse {
+            let pulse = Pulse {
                 at_ms: r.get(0)?,
                 gateway: reply(r.get(1)?),
                 isp_hop: reply(r.get(2)?),
                 internet: reply(r.get(3)?),
-            });
+            };
+            if !take(pulse) {
+                break;
+            }
         }
-        Ok(summary.finish())
+        Ok(())
     }
 
     /// Whether the router answered any ping in this time or up to a day around it.
@@ -347,6 +416,7 @@ impl Db {
             count: count.unsigned_abs(),
             first_ms,
             last_ms,
+            max_bytes: self.limit()?,
         })
     }
 
@@ -389,7 +459,6 @@ pub struct Cleanup {
 /// Read and write access.
 pub struct Store {
     db: Db,
-    max_bytes: u64,
     pulses_since_size_check: usize,
     /// Replaced in tests to simulate a full disk.
     compact: fn(&Connection) -> rusqlite::Result<()>,
@@ -403,8 +472,9 @@ impl Deref for Store {
 }
 
 impl Store {
-    /// Opens the database, creates it if there is none, or updates its format.
-    pub fn open(path: &Path, max_bytes: u64) -> Result<Self> {
+    /// Opens the database, creates it if there is none, or updates its format. A given
+    /// size limit is stored in it; without one, the stored limit stays.
+    pub fn open(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
         Self::open_checked(path, max_bytes).map_err(|e| match e {
             StoreError::Damaged { detail, .. } => StoreError::Damaged {
                 path: Some(path.into()),
@@ -414,7 +484,7 @@ impl Store {
         })
     }
 
-    fn open_checked(path: &Path, max_bytes: u64) -> Result<Self> {
+    fn open_checked(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
         if path.exists() {
             // Look first without write access: a foreign file must stay untouched.
             let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -435,15 +505,26 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn, path)?;
-        Ok(Self {
+        let store = Self {
             db: Db {
                 conn,
                 path: path.into(),
+                version: MIGRATIONS.len() as i64,
             },
-            max_bytes,
             pulses_since_size_check: 0,
             compact: |conn| conn.execute_batch("VACUUM"),
-        })
+        };
+        if let Some(max_bytes) = max_bytes {
+            store.set_limit(max_bytes)?;
+        }
+        Ok(store)
+    }
+
+    fn set_limit(&self, max_bytes: u64) -> Result<()> {
+        let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let sql = "INSERT OR REPLACE INTO settings (name, value) VALUES ('max_bytes', ?1)";
+        self.conn.execute(sql, [max_bytes])?;
+        Ok(())
     }
 
     /// Stores one check, then keeps the file below the size limit.
@@ -524,23 +605,28 @@ impl Store {
         cleanup
     }
 
+    /// Deletes at most one tenth. If that is not enough, the next insert goes on.
     fn enforce_limit(&mut self, cleanup: &mut Cleanup) -> Result<()> {
-        loop {
-            // With the log only partly in the main file, the size would say nothing.
-            if !self.checkpoint()? {
-                return Ok(());
-            }
-            let size = self.size()?;
-            if size < self.max_bytes {
-                return Ok(());
-            }
-            // Free space is left when an earlier compaction failed. Then try only that again.
-            let free = self.pragma("freelist_count")? * self.pragma("page_size")?;
-            if size.saturating_sub(free) >= self.max_bytes && !self.delete_oldest(cleanup)? {
-                return Ok(());
-            }
-            (self.compact)(&self.conn)?;
+        // Read it each time: another process may have changed it.
+        let max_bytes = self.limit()?;
+        // With the log only partly in the main file, the size would say nothing.
+        if !self.checkpoint()? {
+            return Ok(());
         }
+        let size = self.size()?;
+        if size < max_bytes {
+            return Ok(());
+        }
+        // Free space is left when an earlier compaction failed. Then try only that again.
+        let free = self.pragma("freelist_count")? * self.pragma("page_size")?;
+        if size.saturating_sub(free) >= max_bytes {
+            self.delete_oldest(cleanup)?;
+        }
+        if self.pragma("freelist_count")? > 0 {
+            (self.compact)(&self.conn)?;
+            self.checkpoint()?;
+        }
+        Ok(())
     }
 
     /// Makes compacting fail.
@@ -575,7 +661,7 @@ impl Store {
 
     /// Deletes the oldest tenth of the checks, rounded up, and the pulses from before the
     /// rest. The newest check always stays; without others, the oldest pulses go.
-    fn delete_oldest(&mut self, cleanup: &mut Cleanup) -> Result<bool> {
+    fn delete_oldest(&mut self, cleanup: &mut Cleanup) -> Result<()> {
         let tx = self
             .db
             .conn
@@ -602,7 +688,7 @@ impl Store {
         tx.commit()?;
         cleanup.deleted += checks;
         cleanup.deleted_pulses += pulses;
-        Ok(checks + pulses > 0)
+        Ok(())
     }
 }
 
@@ -870,7 +956,8 @@ mod tests {
     use super::*;
     use crate::testutil::{empty, full};
 
-    const NO_LIMIT: u64 = u64::MAX;
+    const NO_LIMIT: Option<u64> = Some(u64::MAX);
+    const SMALL: Option<u64> = Some(1);
 
     fn temp() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -986,7 +1073,7 @@ mod tests {
     fn size_limit_deletes_the_oldest_tenth_and_only_when_reached() {
         const LIMIT: u64 = 300_000;
         let (_dir, path) = temp();
-        let mut store = Store::open(&path, LIMIT).unwrap();
+        let mut store = Store::open(&path, Some(LIMIT)).unwrap();
         let mut cleanups = 0;
         for i in 0..400_i64 {
             // Store out of order: the start time decides what is old, not the id.
@@ -1022,10 +1109,10 @@ mod tests {
         assert!(store.checkpoint().unwrap());
         let size = store.size().unwrap();
         let mut cleanup = Cleanup::default();
-        store.max_bytes = size + 1;
+        store.set_limit(size + 1).unwrap();
         store.enforce_limit(&mut cleanup).unwrap();
         assert_eq!(cleanup.deleted, 0);
-        store.max_bytes = size;
+        store.set_limit(size).unwrap();
         store.enforce_limit(&mut cleanup).unwrap();
         assert_eq!(cleanup.deleted, 3);
         assert_eq!(store.starts_since(0).unwrap()[0], 3);
@@ -1034,7 +1121,7 @@ mod tests {
     #[test]
     fn newest_check_survives_a_limit_that_is_too_small() {
         let (_dir, path) = temp();
-        let mut store = Store::open(&path, 1).unwrap();
+        let mut store = Store::open(&path, SMALL).unwrap();
         for i in 0..5 {
             assert_eq!(store.insert(&full(i)).unwrap().warning, None);
             assert_eq!(store.starts_since(0).unwrap(), [i]);
@@ -1048,7 +1135,7 @@ mod tests {
         let checks: Vec<_> = (0..100).map(full).collect();
         store.insert_all(&checks).unwrap();
         assert!(store.checkpoint().unwrap());
-        store.max_bytes = store.size().unwrap();
+        store.set_limit(store.size().unwrap()).unwrap();
         let works = store.compact;
         store.break_compaction();
         let first = store.insert(&full(100)).unwrap();
@@ -1061,7 +1148,7 @@ mod tests {
         store.compact = works;
         let third = store.insert(&full(102)).unwrap();
         assert_eq!(third, Cleanup::default());
-        assert!(store.size().unwrap() < store.max_bytes);
+        assert!(store.size().unwrap() < store.limit().unwrap());
         assert_eq!(
             store.starts_since(0).unwrap(),
             (11..=102).collect::<Vec<_>>()
@@ -1079,7 +1166,7 @@ mod tests {
             .execute_batch("BEGIN; SELECT * FROM measurements")
             .unwrap();
         store.conn.busy_timeout(Duration::from_millis(10)).unwrap();
-        store.max_bytes = 1;
+        store.set_limit(1).unwrap();
         assert_eq!(store.insert(&full(3)).unwrap().deleted, 0);
         reader.conn.execute_batch("COMMIT").unwrap();
         assert!(store.insert(&full(4)).unwrap().deleted > 0);
@@ -1184,7 +1271,7 @@ mod tests {
         store.insert_pulses(&pulses).unwrap();
         assert_eq!(rows(&store, "pulses"), 200);
         assert!(store.checkpoint().unwrap());
-        store.max_bytes = store.size().unwrap();
+        store.set_limit(store.size().unwrap()).unwrap();
         // One pulse is too few to look at the size, sixty are enough.
         assert_eq!(store.insert_pulses(&pulses[..1]).unwrap().deleted, 0);
         let cleanup = store.insert_pulses(&pulses[..60]).unwrap();
@@ -1203,7 +1290,7 @@ mod tests {
         let pulses: Vec<_> = (0..9_995).map(pulse).collect();
         store.insert_pulses(&pulses).unwrap();
         assert!(store.checkpoint().unwrap());
-        store.max_bytes = store.size().unwrap();
+        store.set_limit(store.size().unwrap()).unwrap();
         let cleanup = store.insert_pulses(&pulses[9_900..]).unwrap();
         assert_eq!((cleanup.deleted, cleanup.deleted_pulses), (0, 1_000));
         let first: i64 = store
@@ -1286,7 +1373,7 @@ mod tests {
 
     fn write_checks(path: &Path, count: i64) {
         // A small limit, so that the kill also hits deleting and compacting.
-        let mut store = Store::open(path, 300_000).unwrap();
+        let mut store = Store::open(path, Some(300_000)).unwrap();
         let first = store.last().unwrap().map_or(0, |m| m.started_at_ms + 1);
         for i in first..first.saturating_add(count) {
             store.begin_check(i).unwrap();
@@ -1313,8 +1400,6 @@ mod tests {
         let error = Store::open(&file.join("sub/a.db"), NO_LIMIT).err().unwrap();
         assert!(matches!(error, StoreError::Io(..)));
         assert!(error.to_string().contains("sub: "), "{error}");
-        let error = StoreError::OlderVersion(file).to_string();
-        assert!(error.contains("older format"));
 
         let path = dir.path().join("a.db");
         let mut store = Store::open(&path, NO_LIMIT).unwrap();
@@ -1369,5 +1454,90 @@ mod tests {
             assert_eq!(rows(&store, "samples"), all.len() * 80);
             newest = all.last().unwrap().started_at_ms;
         }
+    }
+
+    #[test]
+    fn outages_at_the_edge_of_the_range_keep_their_true_limits() {
+        const MINUTE: i64 = 60_000;
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let pulses: Vec<Pulse> = (0..100)
+            .map(|m| {
+                let mut p = pulse(m * MINUTE);
+                // Outages: 1 to 3, 10 to 30, and 50 to 60 with a gap in the data after it.
+                if (1..=3).contains(&m) || (10..=30).contains(&m) || (50..=70).contains(&m) {
+                    p.internet = PulseReply::Lost;
+                }
+                p
+            })
+            .filter(|p| !(61..=69).contains(&(p.at_ms / MINUTE)))
+            .collect();
+        store.insert_pulses(&pulses).unwrap();
+        let outages = |from: i64, to: i64| -> Vec<(i64, i64, u32)> {
+            let found = store
+                .pulses(Some(from * MINUTE), Some(to * MINUTE))
+                .unwrap();
+            assert_eq!(found.buckets[0].start_ms, from * MINUTE);
+            assert_eq!(found.buckets.last().unwrap().start_ms, to * MINUTE);
+            let limits = |o: &scsc_core::Outage| {
+                (
+                    o.first_lost_ms / MINUTE,
+                    o.last_lost_ms / MINUTE,
+                    o.lost_pings,
+                )
+            };
+            found.outages.iter().map(limits).collect()
+        };
+        assert_eq!(outages(20, 25), [(10, 30, 21)]);
+        assert_eq!(outages(30, 40), [(10, 30, 21)]);
+        assert_eq!(outages(5, 10), [(10, 30, 21)]);
+        assert_eq!(outages(55, 57), [(50, 60, 11)]);
+        // Neighbours that do not touch the range are left out.
+        assert_eq!(outages(4, 9), []);
+        assert_eq!(outages(31, 49), []);
+        assert_eq!(outages(0, 60), [(1, 3, 3), (10, 30, 21), (50, 60, 11)]);
+    }
+
+    #[test]
+    fn one_insert_deletes_one_tenth_even_far_above_the_limit() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let checks: Vec<_> = (0..99).map(full).collect();
+        store.insert_all(&checks).unwrap();
+        drop(store);
+        let mut store = Store::open(&path, SMALL).unwrap();
+        assert_eq!(store.insert(&full(99)).unwrap().deleted, 10);
+        assert_eq!(store.insert(&full(100)).unwrap().deleted, 10);
+        assert_eq!(store.info().unwrap().count, 81);
+        assert!(store.checkpoint().unwrap());
+        assert_eq!(store.pragma("freelist_count").unwrap(), 0);
+    }
+
+    #[test]
+    fn database_without_settings_is_readable_and_gets_them_when_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        insert_one(&conn, &full(5)).unwrap();
+        drop(conn);
+        let old = Db::open_read_only(&path).unwrap().unwrap().info().unwrap();
+        assert_eq!((old.count, old.max_bytes), (1, DEFAULT_MAX_BYTES));
+        drop(Store::open(&path, Some(123_456_789)).unwrap());
+        let store = Store::open(&path, None).unwrap();
+        assert_eq!(store.limit().unwrap(), 123_456_789);
+        assert_eq!(store.starts_since(0).unwrap(), [5]);
+    }
+
+    #[test]
+    fn limit_changed_by_another_process_counts_at_once() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, SMALL).unwrap();
+        store.insert(&full(1)).unwrap();
+        drop(Store::open(&path, NO_LIMIT).unwrap());
+        assert_eq!(store.insert(&full(2)).unwrap().deleted, 0);
     }
 }

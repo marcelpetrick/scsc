@@ -15,16 +15,17 @@ use std::thread;
 use clap::{Args, Parser, Subcommand};
 use jiff::tz::TimeZone;
 
-use crate::collector::{Collector, CollectorLock, Engine, Stop, System, guarded, now_ms};
+use crate::collector::{
+    CheckLock, Collector, CollectorLock, Engine, Stop, System, guarded, now_ms,
+};
 use crate::demo;
 use crate::plan::{Limits, MAX_CAP_MIB, MIB, Plan};
 use crate::report::{self, Terminal};
-use crate::server::{Config, DEFAULT_PORT, Dashboard};
+use crate::server::{DEFAULT_PORT, Dashboard};
 use crate::store::{Db, Store};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
-const DEFAULT_MAX_MB: u64 = 100;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEMO_SEED: u64 = 1;
 const BROWSER_OPENER: &str = if cfg!(target_os = "macos") {
@@ -43,10 +44,6 @@ struct Cli {
     /// Database file [default: scsc/scsc.db in the user's data directory]
     #[arg(long, global = true, value_name = "FILE")]
     db: Option<PathBuf>,
-    /// Largest size of the database in MB; when reached, the oldest 10 % are deleted
-    #[arg(long, global = true, value_name = "MB", default_value_t = DEFAULT_MAX_MB,
-          value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
-    max_mb: u64,
     #[command(subcommand)]
     command: Task,
 }
@@ -59,7 +56,7 @@ enum Task {
     /// Do one check now and print the result
     Once {
         /// Only print the result
-        #[arg(long)]
+        #[arg(long, conflicts_with = "max_mb")]
         no_store: bool,
         #[command(flatten)]
         check: CheckArgs,
@@ -102,12 +99,29 @@ struct CheckArgs {
     #[arg(long, value_name = "MIB", default_value_t = 20,
           value_parser = clap::value_parser!(u64).range(1..=MAX_CAP_MIB))]
     max_up_mib: u64,
+    /// Largest size of the database in MB, at first 100. The database remembers it. Over
+    /// it, each stored check deletes the oldest 10 %
+    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+    max_mb: Option<u64>,
     /// Do not ask a public service for the name of the provider
     #[arg(long)]
     no_isp_lookup: bool,
 }
 
 impl CheckArgs {
+    /// Opens the database for writing. Tells when the wanted limit will cost data.
+    fn open(&self, db: &Path) -> Result<Store, Box<dyn Error>> {
+        let store = Store::open(db, self.max_mb.map(|mb| mb * 1_000_000))?;
+        let info = store.info()?;
+        if self.max_mb.is_some() && info.size_bytes >= info.max_bytes {
+            print(&format!(
+                "The database has {}. Each stored check deletes the oldest 10 % until it fits.\n",
+                report::size(&info)
+            ));
+        }
+        Ok(store)
+    }
+
     fn limits(&self) -> Limits {
         Limits {
             max_down_bytes: self.max_down_mib * MIB,
@@ -128,21 +142,19 @@ pub fn main(engine: Engine) -> ExitCode {
 }
 
 fn run(cli: Cli, engine: Engine) -> Outcome {
-    let max_bytes = cli.max_mb * 1_000_000;
     // Only on demand: a demo needs no home directory.
-    let config = || -> Result<Config, Box<dyn Error>> {
-        let db = match cli.db {
+    let db = || -> Result<PathBuf, Box<dyn Error>> {
+        Ok(match cli.db {
             Some(db) => std::path::absolute(db)?,
             None => default_db(std::env::var_os("XDG_DATA_HOME"), std::env::home_dir())
                 .ok_or("no home directory found; choose a file with --db")?,
-        };
-        Ok(Config { db, max_bytes })
+        })
     };
     match cli.command {
-        Task::Run(args) => collect(&config()?, &args, engine),
-        Task::Once { no_store, check } => once(&config()?, !no_store, &check.limits(), engine),
-        Task::Serve { port, open } => serve(config()?, port, open),
-        Task::Status => status(&config()?),
+        Task::Run(args) => collect(&db()?, &args, engine),
+        Task::Once { no_store, check } => once(&db()?, !no_store, &check, engine),
+        Task::Serve { port, open } => serve(db()?, port, open),
+        Task::Status => status(&db()?),
         Task::Demo { file } => write_demo(&file),
     }
 }
@@ -155,24 +167,22 @@ fn default_db(xdg_data: Option<OsString>, home: Option<PathBuf>) -> Option<PathB
     Some(data.join("scsc/scsc.db"))
 }
 
-fn collect(config: &Config, args: &RunArgs, engine: Engine) -> Outcome {
+fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
     let stop = stop_on_signal()?;
-    let store = Store::open(&config.db, config.max_bytes)?;
-    let _lock = CollectorLock::acquire(&config.db)?.ok_or_else(|| {
-        let db = config.db.display();
-        format!("another collector is running for {db}")
-    })?;
+    let store = args.check.open(db)?;
+    let _lock = CollectorLock::acquire(db)?
+        .ok_or_else(|| format!("another collector is running for {}", db.display()))?;
     let limits = args.check.limits();
     print(&format!(
         "SCSC collects into {}\n\
          Limits: {} MB for the database, {} MiB down and {} MiB up per check\n",
-        config.db.display(),
-        config.max_bytes / 1_000_000,
+        db.display(),
+        store.limit()? / 1_000_000,
         args.check.max_down_mib,
         args.check.max_up_mib,
     ));
     let dashboard = match args.serve {
-        true => Some(start_dashboard(config.clone(), args.port)?),
+        true => Some(start_dashboard(db.into(), args.port)?),
         false => None,
     };
     print("Ctrl-C ends the program.\n");
@@ -186,29 +196,42 @@ fn collect(config: &Config, args: &RunArgs, engine: Engine) -> Outcome {
     Ok(())
 }
 
-fn once(config: &Config, keep: bool, limits: &Limits, engine: Engine) -> Outcome {
+fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
     // Open first: better no check than one whose result is lost.
     let mut store = match keep {
-        true => Some(Store::open(&config.db, config.max_bytes)?),
+        true => Some(args.open(db)?),
         false => None,
     };
+    // Without a database there is no collector either.
+    let _lock = match db.exists() {
+        true => Some(CheckLock::acquire(db)?.ok_or("a check is running; try again in a minute")?),
+        false => None,
+    };
+    let began = now_ms();
+    if let Some(store) = &mut store {
+        store.begin_check(began)?;
+    }
     note("checking, this takes up to a minute");
-    let plan = Plan::random(&mut fastrand::Rng::new(), limits);
+    let plan = Plan::random(&mut fastrand::Rng::new(), &args.limits());
     let Some(outcome) = guarded(engine.measure, &plan, &AtomicBool::new(false)) else {
         return Err("the check ended without a result".into());
     };
     print(&report::summary(&outcome.measurement));
-    if let Some(store) = &mut store
-        && let Some(warning) = store.insert(&outcome)?.warning
-    {
-        note(&warning);
+    if let Some(store) = &mut store {
+        let cleanup = store.finish_check(began, &outcome)?;
+        if let Some(line) = report::cleanup(&cleanup) {
+            print(&format!("{line}\n"));
+        }
+        if let Some(warning) = cleanup.warning {
+            note(&warning);
+        }
     }
     Ok(())
 }
 
-fn serve(config: Config, port: u16, open: bool) -> Outcome {
+fn serve(db: PathBuf, port: u16, open: bool) -> Outcome {
     let stop = stop_on_signal()?;
-    let dashboard = start_dashboard(config, port)?;
+    let dashboard = start_dashboard(db, port)?;
     if open {
         open_browser(dashboard.url());
     }
@@ -217,15 +240,15 @@ fn serve(config: Config, port: u16, open: bool) -> Outcome {
     Ok(())
 }
 
-fn start_dashboard(config: Config, port: u16) -> Result<Dashboard, String> {
-    let dashboard = Dashboard::start(config, port)?;
+fn start_dashboard(db: PathBuf, port: u16) -> Result<Dashboard, String> {
+    let dashboard = Dashboard::start(db, port)?;
     print(&format!("Dashboard: {}\n", dashboard.url()));
     Ok(dashboard)
 }
 
-fn status(config: &Config) -> Outcome {
-    let path = config.db.display();
-    let Some(db) = Db::open_read_only(&config.db)? else {
+fn status(db_path: &Path) -> Outcome {
+    let path = db_path.display();
+    let Some(db) = Db::open_read_only(db_path)? else {
         print(&format!(
             "No data yet ({path}).\n\nNext steps:\n{}",
             next_steps(false)
@@ -233,10 +256,7 @@ fn status(config: &Config) -> Outcome {
         return Ok(());
     };
     let info = db.info()?;
-    let mut text = format!(
-        "Database: {path}\nSize:     {}\n",
-        report::size(&info, config.max_bytes)
-    );
+    let mut text = format!("Database: {path}\nSize:     {}\n", report::size(&info));
     text += &format!("Checks:   {}\n", info.count);
     if let Some(first) = info.first_ms {
         text += &format!("Since:    {}\n", report::local_time(first));
@@ -254,7 +274,7 @@ fn status(config: &Config) -> Outcome {
     for outage in &watch.outages {
         text += &format!("  {}\n", report::outage(outage));
     }
-    let running = CollectorLock::acquire(&config.db)?.is_none();
+    let running = CollectorLock::acquire(db_path)?.is_none();
     text += match running {
         true => "\nThe collector is running.\n",
         false => "\nThe collector is not running.\n",
@@ -283,7 +303,7 @@ fn write_demo(file: &Path) -> Outcome {
         .into());
     }
     let demo = demo::generate(now_ms(), &TimeZone::system(), DEMO_SEED);
-    let mut store = Store::open(file, u64::MAX)?;
+    let mut store = Store::open(file, None)?;
     store.insert_all(&demo.checks)?;
     store.insert_pulses(&demo.pulses)?;
     print(&format!(
@@ -351,10 +371,9 @@ mod tests {
     #[test]
     fn defaults_are_those_of_the_limits() {
         let cli = parse("scsc run").unwrap();
-        assert_eq!(cli.max_mb, 100);
         assert!(matches!(
             cli.command,
-            Task::Run(args) if args.check.limits() == Limits::default() && !args.no_watch && !args.serve
+            Task::Run(args) if args.check.limits() == Limits::default() && args.check.max_mb.is_none() && !args.no_watch && !args.serve
         ));
     }
 
@@ -375,8 +394,11 @@ mod tests {
         for line in [
             "scsc",
             "scsc fly",
-            "scsc status --max-mb 0",
-            "scsc status --max-mb -5",
+            "scsc run --max-mb 0",
+            "scsc run --max-mb -5",
+            "scsc status --max-mb 5",
+            "scsc serve --max-mb 5",
+            "scsc once --no-store --max-mb 5",
             "scsc run --max-down-mib 0",
             "scsc run --max-up-mib 1001",
             "scsc run --max-down-mib ten",
@@ -422,5 +444,44 @@ mod tests {
         let last = Db::open_read_only(&db).unwrap().unwrap().last().unwrap();
         let bytes = last.unwrap().download_bytes.unwrap();
         assert!((786_432..=1_048_576).contains(&bytes));
+    }
+
+    #[test]
+    fn size_limit_is_kept_in_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        write_demo(&db).unwrap();
+        // One check more each time; returns the number of checks after it.
+        let once = |options: &str| {
+            let line = format!("scsc once --db {}{options}", db.display());
+            run(parse(&line).unwrap(), engine()).unwrap();
+            let db = Db::open_read_only(&db).unwrap().unwrap();
+            db.info().unwrap().count
+        };
+        assert_eq!(once(""), 1_441);
+        // Far above the new limit, but one check deletes one tenth only.
+        assert_eq!(once(" --max-mb 1"), 1_442 - 145);
+        // Without the option the limit stays as it is.
+        assert_eq!(once(""), 1_298 - 130);
+        assert_eq!(once(" --max-mb 500"), 1_169);
+        assert_eq!(once(""), 1_170);
+    }
+
+    #[test]
+    fn once_does_not_measure_beside_another_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let line = format!("scsc once --db {}", db.display());
+        run(parse(&line).unwrap(), engine()).unwrap();
+        let running = fs::File::create(dir.path().join("a.db.check.lock")).unwrap();
+        running.lock().unwrap();
+        for line in [line.clone(), format!("{line} --no-store")] {
+            let error = run(parse(&line).unwrap(), engine()).unwrap_err();
+            assert!(error.to_string().contains("is running"), "{error}");
+        }
+        drop(running);
+        run(parse(&line).unwrap(), engine()).unwrap();
+        let count = |db: Db| db.info().unwrap().count;
+        assert_eq!(Db::open_read_only(&db).unwrap().map(count), Some(2));
     }
 }

@@ -15,7 +15,9 @@ SCSC (simple continuous speed check) measures the internet connection about once
 - Times are Unix milliseconds in UTC. Rates are megabit per second (1 Mbit = 1 000 000 bit).
 - Data stays on the computer. The public IP address, city and coordinates that the provider lookup returns are never stored or logged.
 - The server listens on 127.0.0.1 only and is read-only. It rejects requests whose `Host` header is not a loopback name (protection against DNS rebinding).
-- The database holds at most 100 MB by default. When it reaches the limit, the oldest 10 % of the checks are deleted, with their samples, and the file is compacted.
+- The server is a small one of our own on the standard library. It answers one request per connection, never reads a body, and limits the size and time of a request and the number of connections, so that no other local program or web page can block or crash the collector.
+- The database holds at most 100 MB by default. `run` and `once` change the limit with `--max-mb`, and the database remembers it. When it reaches the limit, one insert deletes the oldest 10 % of the checks once, with their samples, and the file is compacted.
+- Lock files next to the database allow one collector (`.lock`) and one check at a time (`.check.lock`). The system frees them after a crash.
 
 ## Varying the checks
 

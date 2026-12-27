@@ -6,6 +6,7 @@ pub mod cli;
 pub mod collector;
 pub mod demo;
 pub mod failed;
+pub mod http;
 pub mod measure;
 pub mod plan;
 pub mod report;

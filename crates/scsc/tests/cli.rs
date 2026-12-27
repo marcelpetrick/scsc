@@ -81,7 +81,7 @@ fn database_of_this_hour(path: &Path) {
         .checks
         .remove(0);
     check.measurement.started_at_ms = now_ms();
-    let mut store = Store::open(path, u64::MAX).unwrap();
+    let mut store = Store::open(path, Some(u64::MAX)).unwrap();
     store.insert(&check).unwrap();
 }
 
@@ -126,7 +126,7 @@ fn default_database_is_in_the_data_directory() {
 fn status_shows_the_outages_of_the_last_day() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a.db");
-    let mut store = Store::open(&db, u64::MAX).unwrap();
+    let mut store = Store::open(&db, Some(u64::MAX)).unwrap();
     let pulse = |minutes_ago: i64, internet| Pulse {
         at_ms: now_ms() - minutes_ago * 60_000,
         gateway: PulseReply::Ms(1.0),

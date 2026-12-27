@@ -4,94 +4,52 @@
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::path::{Path, PathBuf};
 
 use scsc_core::{ApiInfo, ApiMeasurements};
 use serde::Serialize;
-use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::store::{Db, StoreError, no_pulses};
+use crate::http::{Refusal, Request, Response, Server, Timing};
+use crate::store::{DEFAULT_MAX_BYTES, Db, StoreError, no_pulses};
 
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 pub const DEFAULT_PORT: u16 = 8737;
-const WORKERS: usize = 4;
 const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'";
 const JSON: &str = "application/json";
 
-#[derive(Debug, Clone)]
-pub struct Config {
-    pub db: PathBuf,
-    pub max_bytes: u64,
-}
-
-/// A running server.
+/// A running dashboard.
 pub struct Dashboard {
-    pub address: SocketAddr,
-    server: Arc<Server>,
-    workers: Vec<JoinHandle<()>>,
+    server: Server,
 }
 
 impl Dashboard {
     /// Port 0 takes any free port.
-    pub fn start(config: Config, port: u16) -> Result<Self, String> {
-        Self::start_with(port, move |request| answer(request, &config))
-    }
-
-    fn start_with(
-        port: u16,
-        handler: impl Fn(&Request) -> Reply + Clone + Send + 'static,
-    ) -> Result<Self, String> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+    pub fn start(db: PathBuf, port: u16) -> Result<Self, String> {
+        let handler = move |request: Result<Request, Refusal>| {
+            let reply = match request {
+                Ok(request) => answer(&request, &db),
+                Err(Refusal(status, reason)) => Reply::error(status, reason),
+            };
+            reply.into_response()
+        };
+        let server = Server::start(port, Timing::default(), handler).map_err(|e| {
             if e.kind() == ErrorKind::AddrInUse {
                 format!("port {port} is in use, maybe by another scsc; choose one with --port")
             } else {
                 format!("cannot listen on 127.0.0.1:{port}: {e}")
             }
         })?;
-        let address = listener.local_addr().map_err(|e| e.to_string())?;
-        let server = Server::from_listener(listener, None).map_err(|e| e.to_string())?;
-        let server = Arc::new(server);
-        let workers = (0..WORKERS)
-            .map(|_| {
-                let (server, handler) = (server.clone(), handler.clone());
-                thread::spawn(move || serve(&server, &handler))
-            })
-            .collect();
-        Ok(Self {
-            address,
-            server,
-            workers,
-        })
+        Ok(Self { server })
     }
 
     pub fn url(&self) -> String {
-        format!("http://{}/", self.address)
+        format!("http://{}/", self.server.address)
     }
 
-    /// Finishes the requests that are under way.
+    /// Frees the port; waits only a moment for requests that are under way.
     pub fn stop(self) {
-        for _ in &self.workers {
-            self.server.unblock();
-        }
-        for worker in self.workers {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn serve(server: &Server, handler: &impl Fn(&Request) -> Reply) {
-    // An error means that the server was stopped.
-    while let Ok(request) = server.recv() {
-        // One bad request must not take a worker away.
-        let reply = catch_unwind(AssertUnwindSafe(|| handler(&request)))
-            .unwrap_or_else(|_| Reply::error(500, "the request crashed; see the terminal"));
-        // The browser may have gone away; that is not our problem.
-        let _ = request.respond(reply.into_response());
+        self.server.stop();
     }
 }
 
@@ -122,46 +80,43 @@ impl Reply {
         }
     }
 
-    fn into_response(self) -> Response<std::io::Cursor<Vec<u8>>> {
+    fn into_response(self) -> Response {
         // Files: ask again each time, so that a new version shows at once.
         let cache = if self.content_type == JSON {
             "no-store"
         } else {
             "no-cache"
         };
-        let headers = [
+        let mut headers = vec![
             ("Content-Type", self.content_type),
             ("Content-Security-Policy", CSP),
             ("X-Content-Type-Options", "nosniff"),
             ("Cache-Control", cache),
         ];
-        let allow = (self.status == 405).then_some(("Allow", "GET, HEAD"));
-        let headers = headers.into_iter().chain(allow);
-        let mut response = Response::from_data(self.body).with_status_code(self.status);
-        for header in headers.flat_map(|(name, value)| Header::from_bytes(name, value)) {
-            response.add_header(header);
+        if self.status == 405 {
+            headers.push(("Allow", "GET, HEAD"));
         }
-        response
+        Response {
+            status: self.status,
+            headers,
+            body: self.body,
+        }
     }
 }
 
-fn answer(request: &Request, config: &Config) -> Reply {
-    let mut hosts = request.headers().iter().filter(|h| h.field.equiv("Host"));
-    let host = match (hosts.next(), hosts.next()) {
-        (Some(host), None) => host.value.as_str(),
-        _ => "",
-    };
-    if !is_loopback(host) {
+fn answer(request: &Request, db: &Path) -> Reply {
+    if !request.host().is_some_and(is_loopback) {
         return Reply::error(
             403,
             "open the dashboard as http://localhost or http://127.0.0.1",
         );
     }
-    if !matches!(request.method(), Method::Get | Method::Head) {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return Reply::error(405, "only GET and HEAD are possible");
     }
-    let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
-    route(path, query, config).unwrap_or_else(|e| Reply::error(500, &e.to_string()))
+    let target = request.target.as_str();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    route(path, query, db).unwrap_or_else(|e| Reply::error(500, &e.to_string()))
 }
 
 /// Another web page can point its own name at 127.0.0.1 and then read our answers. The
@@ -174,7 +129,7 @@ fn is_loopback(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || matches!(name, "127.0.0.1" | "[::1]")
 }
 
-fn route(path: &str, query: &str, config: &Config) -> Result<Reply, StoreError> {
+fn route(path: &str, query: &str, db_path: &Path) -> Result<Reply, StoreError> {
     let Some(api) = path.strip_prefix("/api/") else {
         return Ok(static_file(path));
     };
@@ -184,9 +139,9 @@ fn route(path: &str, query: &str, config: &Config) -> Result<Reply, StoreError> 
         Err(message) if ranged => return Ok(Reply::error(400, &message)),
         Err(_) => (None, None),
     };
-    let db = Db::open_read_only(&config.db)?;
+    let db = Db::open_read_only(db_path)?;
     match api {
-        "info" => Ok(Reply::json(&info(db.as_ref(), config)?)),
+        "info" => Ok(Reply::json(&info(db.as_ref(), db_path)?)),
         "measurements" => {
             let measurements = db.map_or(Ok(Vec::new()), |db| db.range(from, to))?;
             Ok(Reply::json(&ApiMeasurements { measurements }))
@@ -216,13 +171,13 @@ fn samples(api: &str, db: Option<&Db>) -> Result<Reply, StoreError> {
     ))
 }
 
-fn info(db: Option<&Db>, config: &Config) -> Result<ApiInfo, StoreError> {
+fn info(db: Option<&Db>, path: &Path) -> Result<ApiInfo, StoreError> {
     let info = db.map(Db::info).transpose()?;
     Ok(ApiInfo {
         version: env!("CARGO_PKG_VERSION").into(),
-        db_path: config.db.display().to_string(),
+        db_path: path.display().to_string(),
         db_size_bytes: info.as_ref().map_or(0, |i| i.size_bytes),
-        db_max_bytes: config.max_bytes,
+        db_max_bytes: info.as_ref().map_or(DEFAULT_MAX_BYTES, |i| i.max_bytes),
         measurement_count: info.as_ref().map_or(0, |i| i.count),
         first_ms: info.as_ref().and_then(|i| i.first_ms),
         last_ms: info.as_ref().and_then(|i| i.last_ms),
@@ -278,7 +233,8 @@ mod tests {
     use crate::testutil::full;
     use scsc_core::{ApiPulses, ApiSamples, Pulse, PulseReply};
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
     use std::time::Duration;
 
     struct Answer {
@@ -308,20 +264,16 @@ mod tests {
     impl Site {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let config = Config {
-                db: dir.path().join("t.db"),
-                max_bytes: 100_000_000,
-            };
-            let dashboard = Dashboard::start(config, 0).unwrap();
+            let dashboard = Dashboard::start(dir.path().join("t.db"), 0).unwrap();
             Self { dir, dashboard }
         }
 
         fn store(&self) -> Store {
-            Store::open(&self.dir.path().join("t.db"), u64::MAX).unwrap()
+            Store::open(&self.dir.path().join("t.db"), Some(7_000_000)).unwrap()
         }
 
         fn send(&self, method: &str, path: &str, host_lines: &str) -> Answer {
-            let mut stream = TcpStream::connect(self.dashboard.address).unwrap();
+            let mut stream = TcpStream::connect(self.dashboard.server.address).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
@@ -387,11 +339,14 @@ mod tests {
             (full(20).samples, full(20).pings)
         );
         let pulses: ApiPulses = site.get("/api/pulses?to=20").json();
-        assert_eq!(pulses.outages[0].lost_pings, 2);
+        assert_eq!(pulses.buckets[0].internet.lost, 2);
+        // The outage goes on after the range.
+        assert_eq!(pulses.outages[0].lost_pings, 3);
         assert_eq!(pulses.outages[0].gateway_lost, Some(false));
         let info: ApiInfo = site.get("/api/info").json();
         assert_eq!((info.measurement_count, info.last_ms), (3, Some(30)));
         assert!(info.db_size_bytes > 0);
+        assert_eq!(info.db_max_bytes, 7_000_000);
     }
 
     #[test]
@@ -492,31 +447,12 @@ mod tests {
             b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\nshort",
             b"GET / HT",
         ] {
-            // More of them than there are workers.
-            for _ in 0..WORKERS + 1 {
-                let mut stream = TcpStream::connect(site.dashboard.address).unwrap();
+            for _ in 0..5 {
+                let mut stream = TcpStream::connect(site.dashboard.server.address).unwrap();
                 stream.write_all(garbage).unwrap();
             }
         }
         assert_eq!(site.get("/api/info").status, 200);
-    }
-
-    #[test]
-    fn panic_in_a_worker_is_an_error_answer_and_nothing_more() {
-        let dashboard = Dashboard::start_with(0, |request| {
-            assert!(request.url() != "/panic", "on purpose");
-            Reply::error(404, "alive")
-        });
-        let site = Site {
-            dir: tempfile::tempdir().unwrap(),
-            dashboard: dashboard.unwrap(),
-        };
-        for _ in 0..WORKERS * 2 {
-            let answer = site.get("/panic");
-            assert_eq!(answer.status, 500);
-            assert!(answer.error().contains("crashed"));
-        }
-        assert_eq!(site.get("/").error(), "alive");
     }
 
     #[test]
@@ -529,19 +465,77 @@ mod tests {
     }
 
     #[test]
-    fn busy_port_is_explained_and_stop_frees_it() {
+    fn busy_port_is_explained() {
         let site = Site::new();
-        let address = site.dashboard.address;
+        let address = site.dashboard.server.address;
         assert!(address.ip().is_loopback());
-        let config = Config {
-            db: site.dir.path().join("t.db"),
-            max_bytes: 1,
-        };
-        let error = Dashboard::start(config, address.port()).err().unwrap();
+        let error = Dashboard::start(PathBuf::new(), address.port())
+            .err()
+            .unwrap();
         assert!(
             error.contains("is in use") && error.contains("--port"),
             "{error}"
         );
-        site.dashboard.stop();
+    }
+
+    /// Ends the server in a thread, so that a hanging stop fails the test.
+    fn stop_in_time(dashboard: Dashboard) {
+        let (done, wait) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            dashboard.stop();
+            done.send(()).unwrap();
+        });
+        assert!(
+            wait.recv_timeout(Duration::from_millis(900)).is_ok(),
+            "stop() hangs"
+        );
+    }
+
+    #[test]
+    fn announced_body_of_any_size_is_ignored() {
+        let site = Site::new();
+        let huge = "Host: localhost\r\nContent-Length: 1000000000000000\r\n";
+        assert_eq!(site.send("GET", "/api/info", huge).status, 200);
+        assert_eq!(site.send("POST", "/api/info", huge).status, 405);
+        assert_eq!(site.get("/api/info").status, 200);
+    }
+
+    #[test]
+    fn endless_request_is_cut_off() {
+        let site = Site::new();
+        let mut stream = TcpStream::connect(site.dashboard.server.address).unwrap();
+        let time = Some(Duration::from_secs(5));
+        stream.set_write_timeout(time).unwrap();
+        stream.write_all(b"GET /").unwrap();
+        let part = vec![b'a'; 1 << 20];
+        let sent = (0..64)
+            .take_while(|_| stream.write_all(&part).is_ok())
+            .count();
+        assert!(sent < 64, "all of it was accepted");
+        assert_eq!(site.get("/api/info").status, 200);
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_slow_clients_and_frees_the_port() {
+        let site = Site::new();
+        let address = site.dashboard.server.address;
+        let clients: Vec<TcpStream> = [
+            &b""[..],
+            b"GET / HT",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99\r\n\r\nshort",
+        ]
+        .into_iter()
+        .cycle()
+        .take(45)
+        .map(|text| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.write_all(text).unwrap();
+            stream
+        })
+        .collect();
+        thread::sleep(Duration::from_millis(100));
+        stop_in_time(site.dashboard);
+        TcpListener::bind(address).unwrap();
+        drop(clients);
     }
 }

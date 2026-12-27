@@ -55,6 +55,8 @@ pub struct PulseSummary {
     outages: Vec<Outage>,
     finder: OutageFinder,
     open: Option<OpenBucket>,
+    first_ms: i64,
+    last_ms: i64,
 }
 
 impl PulseSummary {
@@ -67,13 +69,27 @@ impl PulseSummary {
             outages: Vec::new(),
             finder: OutageFinder::new(gateway_answers),
             open: None,
+            first_ms,
+            last_ms,
         }
     }
 
-    pub fn push(&mut self, pulse: &Pulse) {
+    /// A pulse before or after the range. It only shows how long an outage at the edge
+    /// really was. Returns whether the pings are lost up to here.
+    pub fn push_outside(&mut self, pulse: &Pulse) -> bool {
         if let Some(OutageEvent::Ended(outage)) = self.finder.push(pulse) {
             self.outages.push(outage);
         }
+        self.finder.lost.is_some()
+    }
+
+    /// Whether the last pings were lost, so that later ones matter for the outage.
+    pub fn ends_lost(&self) -> bool {
+        self.finder.lost.is_some()
+    }
+
+    pub fn push(&mut self, pulse: &Pulse) {
+        self.push_outside(pulse);
         let start_ms = pulse.at_ms - pulse.at_ms.rem_euclid(self.bucket_ms);
         if self.open.as_ref().is_some_and(|b| b.start_ms != start_ms) {
             self.close_bucket();
@@ -90,6 +106,8 @@ impl PulseSummary {
     pub fn finish(mut self) -> ApiPulses {
         self.close_bucket();
         self.outages.extend(self.finder.finish());
+        self.outages
+            .retain(|o| o.last_lost_ms >= self.first_ms && o.first_lost_ms <= self.last_ms);
         ApiPulses {
             bucket_ms: self.bucket_ms,
             buckets: self.buckets,
@@ -195,7 +213,8 @@ impl OutageFinder {
         let gap = self
             .last_tried_ms
             .replace(pulse.at_ms)
-            .is_some_and(|last| pulse.at_ms - last > MAX_GAP_MS);
+            // Before the last one: the clock was set back.
+            .is_some_and(|last| pulse.at_ms < last || pulse.at_ms - last > MAX_GAP_MS);
         let answered = pulse.internet != PulseReply::Lost;
         let ended = if gap || answered {
             self.take_outage().map(OutageEvent::Ended)
@@ -411,5 +430,20 @@ mod tests {
                 (5, OutageEvent::Ended(outage(1, 4, 4, Some(false)))),
             ]
         );
+    }
+
+    #[test]
+    fn clock_set_back_ends_an_outage_like_a_gap() {
+        let mut finder = OutageFinder::new(true);
+        let mut events = Vec::new();
+        for m in [100, 101, 40, 41, 42] {
+            events.extend(finder.push(&pulse(m, Ms(1.0), Lost)));
+        }
+        let start = |m| OutageEvent::Started {
+            first_lost_ms: m * MINUTE,
+        };
+        let first = OutageEvent::Ended(outage(100, 101, 2, Some(false)));
+        assert_eq!(events, [start(100), first, start(40)]);
+        assert_eq!(finder.finish(), Some(outage(40, 42, 3, Some(false))));
     }
 }

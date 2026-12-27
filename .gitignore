@@ -5,3 +5,5 @@
 *.db
 *.db-wal
 *.db-shm
+*.db.lock
+*.db.check.lock

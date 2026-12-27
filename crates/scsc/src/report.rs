@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use scsc_core::{Measurement, Outage, Status};
 
-use crate::store::Info;
+use crate::store::{Cleanup, Info};
 
 pub fn local_time(ms: i64) -> String {
     match Timestamp::from_millisecond(ms) {
@@ -146,12 +146,20 @@ pub fn outage(o: &Outage) -> String {
     )
 }
 
-pub fn size(info: &Info, max_bytes: u64) -> String {
+/// `None` when nothing was deleted.
+pub fn cleanup(cleanup: &Cleanup) -> Option<String> {
+    let (checks, pings) = (cleanup.deleted, cleanup.deleted_pulses);
+    (checks + pings > 0).then(|| {
+        format!("Size limit reached: deleted the oldest {checks} checks and {pings} pings")
+    })
+}
+
+pub fn size(info: &Info) -> String {
     let mb = |bytes: u64| bytes as f64 / 1e6;
     format!(
         "{:.1} MB of at most {:.0} MB",
         mb(info.size_bytes),
-        mb(max_bytes)
+        mb(info.max_bytes)
     )
 }
 
