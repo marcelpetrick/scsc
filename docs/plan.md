@@ -12,6 +12,7 @@
 | 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | done with the tag `v0.1.0` |
 | 6 | v0.2.0: safe take-over of older databases, `scsc demo` can be stopped, clean paths in the terminal, updated crates, new pictures | REQ-017, 018, 019, 020 | done with the tag `v0.2.0` |
 | 7 | v0.3.0: state of the computer in every minute, waiting tasks, memory and swap; two new charts; service for the background | REQ-005, 020, 021, 022 | done with the tag `v0.3.0` |
+| 8 | v0.4.0: all-time totals, about screen, theme "Neon", lines over gaps, clear errors for files without write permission | REQ-018, 023, 024, 025, 026 | in work |
 
 ## Risks
 
@@ -25,7 +26,6 @@
 |---|---|
 | No test notices when `run` or `once` forget to look at the file format again under the lock | The file would have to change between two steps of the running program, and nothing outside can hit that moment reliably. |
 | If the system fails to sync the folder of a copy, the copy stays, and each new try adds one | Only with a defective disk; the database is unchanged and no data is lost. |
-| When a file or folder is not writable, the error does not name it; `status` then shows nothing in a read-only folder | The file stays as it was, and the program ends with an error. Clearer texts can come later. |
 
 ## Feedback log
 
@@ -48,3 +48,7 @@
 | 2026-12-28 | Run in the background and start by itself (systemd) | step 7, D-022, REQ-022 |
 | 2026-12-28 | More data; record whether memory is tight, processors are used up, and how many processes wait | step 7, D-023, REQ-005, REQ-021 |
 | 2026-12-28 | New release, README refreshed | step 7 |
+| 2026-12-28 | All-time totals: megabytes down and up, pings and more | step 8, REQ-023 |
+| 2026-12-28 | About screen with the project page, who made it and why | step 8, REQ-024 |
+| 2026-12-28 | A theme with transparency, neon lines and smooth curves | step 8, REQ-025 |
+| 2026-12-28 | Why are the points not connected any more? | step 8, REQ-026 |
