@@ -134,6 +134,12 @@ pub struct Measurement {
     pub load1: Option<f64>,
     pub cpu_count: Option<u32>,
     pub mem_used_pct: Option<f64>,
+    /// See `Computer`.
+    pub swap_used_mb: Option<u32>,
+    pub tasks_waiting: Option<u32>,
+    pub tasks_blocked: Option<u32>,
+    pub cpu_wait_pct: Option<f64>,
+    pub mem_wait_pct: Option<f64>,
     /// Traffic of other programs on the interface just before the test.
     pub background_rx_mbps: Option<f64>,
     pub background_tx_mbps: Option<f64>,
@@ -207,6 +213,23 @@ pub enum PulseReply {
     Ms(f64),
 }
 
+/// How busy the computer is. "Task" is the word of the kernel for a process or a thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Computer {
+    /// All processors together, mean since the reading before.
+    pub cpu_pct: Option<f64>,
+    pub mem_used_pct: Option<f64>,
+    pub swap_used_mb: Option<u32>,
+    /// Ready to run at this moment, but without a free processor.
+    pub tasks_waiting: Option<u32>,
+    /// Waiting for the disk at this moment.
+    pub tasks_blocked: Option<u32>,
+    /// Share of the time in which at least one task waited for a processor.
+    pub cpu_wait_pct: Option<f64>,
+    /// The same for memory. Above zero means that memory is tight.
+    pub mem_wait_pct: Option<f64>,
+}
+
 /// The every-minute watch between the checks: one ping to each point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pulse {
@@ -216,6 +239,7 @@ pub struct Pulse {
     pub isp_hop: PulseReply,
     /// A fixed, well-known address, so that values stay comparable.
     pub internet: PulseReply,
+    pub computer: Computer,
 }
 
 /// One point within one time bucket.
@@ -229,12 +253,28 @@ pub struct PulseStats {
     pub max_ms: Option<f64>,
 }
 
+/// Median and 95 % value. No names, because each bucket has seven of them.
+pub type Level = Option<(f64, f64)>;
+
+/// `Computer` within one time bucket.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComputerStats {
+    pub cpu_pct: Level,
+    pub mem_used_pct: Level,
+    pub swap_used_mb: Level,
+    pub tasks_waiting: Level,
+    pub tasks_blocked: Level,
+    pub cpu_wait_pct: Level,
+    pub mem_wait_pct: Level,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PulseBucket {
     pub start_ms: i64,
     pub gateway: PulseStats,
     pub isp_hop: PulseStats,
     pub internet: PulseStats,
+    pub computer: ComputerStats,
 }
 
 /// At least two lost pings to the internet in a row.

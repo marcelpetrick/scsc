@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The every-minute pings, ready to draw.
 
-use scsc_core::{ApiPulses, Outage, PulseBucket, PulseStats};
+use scsc_core::{ApiPulses, ComputerStats, Level, Outage, PulseBucket, PulseStats};
 
 use crate::time::MINUTE;
 use crate::view::Window;
@@ -15,13 +15,21 @@ pub fn middle(b: &PulseBucket, bucket_ms: i64) -> f64 {
 
 /// Lines of one point. They end where pings are missing or all were lost.
 pub fn lines(p: &ApiPulses, pick: impl Fn(&PulseBucket) -> &PulseStats) -> Vec<Vec<Triple>> {
+    level_lines(p, |b| pick(b).median_ms.zip(pick(b).p95_ms))
+}
+
+/// The same for the state of the computer. They end where it is not known.
+pub fn computer_lines(p: &ApiPulses, pick: impl Fn(&ComputerStats) -> Level) -> Vec<Vec<Triple>> {
+    level_lines(p, |b| pick(&b.computer))
+}
+
+fn level_lines(p: &ApiPulses, pick: impl Fn(&PulseBucket) -> Level) -> Vec<Vec<Triple>> {
     // The minute between two pings varies, and the watch pauses during a check.
     let gap = (p.bucket_ms as f64 * 1.5).max(3.5 * MINUTE as f64);
     let mut lines: Vec<Vec<Triple>> = Vec::new();
     let mut open = false;
     for b in &p.buckets {
-        let stats = pick(b);
-        let (Some(median), Some(p95)) = (stats.median_ms, stats.p95_ms) else {
+        let Some((median, p95)) = pick(b) else {
             open = false;
             continue;
         };
@@ -44,6 +52,17 @@ pub fn heights(p: &ApiPulses, w: &Window) -> Vec<f64> {
         .filter(|b| w.contains(middle(b, p.bucket_ms)))
         .flat_map(|b| [b.gateway.p95_ms, b.isp_hop.p95_ms, b.internet.p95_ms])
         .flatten()
+        .collect()
+}
+
+/// The most waiting tasks in sight, for the height of the axis.
+pub fn most_waiting(p: &ApiPulses, w: &Window) -> Vec<f64> {
+    p.buckets
+        .iter()
+        .filter(|b| w.contains(middle(b, p.bucket_ms)))
+        .flat_map(|b| [b.computer.tasks_waiting, b.computer.tasks_blocked])
+        .flatten()
+        .map(|(_, p95)| p95)
         .collect()
 }
 

@@ -139,6 +139,7 @@ fn status_shows_the_outages_of_the_last_day() {
         gateway: PulseReply::Ms(1.0),
         isp_hop: PulseReply::Lost,
         internet,
+        computer: scsc_core::Computer::default(),
     };
     let status = || text(&output(&["status", "--db", db.to_str().unwrap()]).stdout);
     assert!(status().contains("unknown, the every-minute watch did not run"));
@@ -238,13 +239,29 @@ fn an_update_of_the_database_is_told_with_a_clean_path() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("my\x1b[2J.db");
     database_of_this_hour(&db);
-    // Back to format 2, which lacks this column.
+    // Back to format 3, which lacks these columns.
     let old = rusqlite::Connection::open(&db).unwrap();
-    old.execute_batch(
-        "ALTER TABLE measurements DROP COLUMN gateway_loaded_ping_up_ms;
-         PRAGMA user_version = 2;",
-    )
-    .unwrap();
+    let both = ["swap_used_mb", "tasks_waiting", "tasks_blocked"];
+    let shares = [
+        "cpu_tenths",
+        "mem_used_tenths",
+        "cpu_wait_tenths",
+        "mem_wait_tenths",
+    ];
+    let new = [
+        (
+            "measurements",
+            [&both[..], &["cpu_wait_pct", "mem_wait_pct"]].concat(),
+        ),
+        ("pulses", [&both[..], &shares].concat()),
+    ];
+    for (table, columns) in new {
+        for column in columns {
+            let sql = format!("ALTER TABLE {table} DROP COLUMN {column}");
+            old.execute_batch(&sql).unwrap();
+        }
+    }
+    old.execute_batch("PRAGMA user_version = 3").unwrap();
     drop(old);
     let mut child = scsc(&["run", "--no-watch", "--db", db.to_str().unwrap()])
         .stdout(Stdio::piped())
@@ -266,7 +283,7 @@ fn an_update_of_the_database_is_told_with_a_clean_path() {
         "{line:?}"
     );
     assert!(
-        told.contains("my [2J.db.format-2.") && !told.contains('\x1b'),
+        told.contains("my [2J.db.format-3.") && !told.contains('\x1b'),
         "{told:?}"
     );
 }

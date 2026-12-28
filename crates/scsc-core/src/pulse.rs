@@ -5,7 +5,10 @@
 //! Everything takes the pulses one by one in order of time, so that a year of them
 //! never has to be in memory at once.
 
-use crate::model::{ApiPulses, Outage, Pulse, PulseBucket, PulseJitter, PulseReply, PulseStats};
+use crate::model::{
+    ApiPulses, Computer, ComputerStats, Level, Outage, Pulse, PulseBucket, PulseJitter, PulseReply,
+    PulseStats,
+};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -109,6 +112,7 @@ impl PulseSummary {
         bucket.gateway.push(pulse.gateway);
         bucket.isp_hop.push(pulse.isp_hop);
         bucket.internet.push(pulse.internet);
+        bucket.computer.push(&pulse.computer);
         self.push_hour(pulse);
         self.push_watched(pulse);
     }
@@ -165,8 +169,10 @@ impl PulseSummary {
             gateway: open.gateway.stats(),
             isp_hop: open.isp_hop.stats(),
             internet: open.internet.stats(),
+            computer: open.computer.stats(),
         };
-        if bucket.gateway.sent + bucket.isp_hop.sent + bucket.internet.sent > 0 {
+        let pings = bucket.gateway.sent + bucket.isp_hop.sent + bucket.internet.sent;
+        if pings > 0 || bucket.computer != ComputerStats::default() {
             self.buckets.push(bucket);
         }
     }
@@ -224,6 +230,59 @@ struct OpenBucket {
     gateway: Replies,
     isp_hop: Replies,
     internet: Replies,
+    computer: Readings,
+}
+
+/// The values of `Computer`, in its order.
+#[derive(Default)]
+struct Readings([Vec<f64>; 7]);
+
+impl Readings {
+    fn push(&mut self, c: &Computer) {
+        let values = [
+            c.cpu_pct,
+            c.mem_used_pct,
+            c.swap_used_mb.map(f64::from),
+            c.tasks_waiting.map(f64::from),
+            c.tasks_blocked.map(f64::from),
+            c.cpu_wait_pct,
+            c.mem_wait_pct,
+        ];
+        for (all, value) in self.0.iter_mut().zip(values) {
+            all.extend(value);
+        }
+    }
+
+    fn stats(self) -> ComputerStats {
+        let [cpu, memory, swap, waiting, blocked, cpu_wait, mem_wait] = self.0.map(level);
+        ComputerStats {
+            cpu_pct: cpu,
+            mem_used_pct: memory,
+            swap_used_mb: swap,
+            tasks_waiting: waiting,
+            tasks_blocked: blocked,
+            cpu_wait_pct: cpu_wait,
+            mem_wait_pct: mem_wait,
+        }
+    }
+}
+
+fn level(mut values: Vec<f64>) -> Level {
+    values.sort_unstable_by(f64::total_cmp);
+    let tenths = |v: f64| (v * 10.0).round() / 10.0;
+    Some((tenths(median(&values)?), tenths(p95(&values)?)))
+}
+
+fn median(sorted: &[f64]) -> Option<f64> {
+    let n = sorted.len();
+    let (a, b) = (sorted.get(n / 2)?, sorted.get(n.saturating_sub(1) / 2)?);
+    Some((a + b) / 2.0)
+}
+
+/// Nearest rank: always a value that was really measured.
+fn p95(sorted: &[f64]) -> Option<f64> {
+    let rank = (sorted.len() * 95).div_ceil(100);
+    sorted.get(rank.saturating_sub(1)).copied()
 }
 
 #[derive(Default)]
@@ -243,16 +302,11 @@ impl Replies {
 
     fn stats(mut self) -> PulseStats {
         self.times.sort_unstable_by(f64::total_cmp);
-        let n = self.times.len();
-        let at = |i: usize| self.times.get(i).copied();
         PulseStats {
-            sent: self.lost + n as u32,
+            sent: self.lost + self.times.len() as u32,
             lost: self.lost,
-            median_ms: at(n / 2)
-                .zip(at(n.saturating_sub(1) / 2))
-                .map(|(a, b)| (a + b) / 2.0),
-            // Nearest rank: always a value that was really measured.
-            p95_ms: at((n * 95).div_ceil(100).saturating_sub(1)),
+            median_ms: median(&self.times),
+            p95_ms: p95(&self.times),
             max_ms: self.times.last().copied(),
         }
     }
@@ -367,6 +421,7 @@ mod tests {
             gateway,
             isp_hop: NotTried,
             internet,
+            computer: Computer::default(),
         }
     }
 
@@ -401,6 +456,34 @@ mod tests {
                 assert!(count <= MAX_BUCKETS, "{days} days: {count}");
             }
         }
+    }
+
+    #[test]
+    fn a_bucket_tells_how_busy_the_computer_was() {
+        let busy = |minute, cpu: Option<f64>, waiting| Pulse {
+            computer: Computer {
+                cpu_pct: cpu,
+                tasks_waiting: Some(waiting),
+                ..Computer::default()
+            },
+            ..pulse(minute, NotTried, NotTried)
+        };
+        // Also without any ping. A missing value is not a zero.
+        let one = summary(&[busy(0, None, 3)], false);
+        assert_eq!(one.buckets.len(), 1);
+        assert_eq!(one.buckets[0].computer.cpu_pct, None);
+        assert_eq!(one.buckets[0].computer.tasks_waiting, Some((3.0, 3.0)));
+        // Three days make buckets of five minutes.
+        let mut many: Vec<Pulse> = (0..5).map(|i| busy(i, Some(10.04 * i as f64), 1)).collect();
+        many.push(busy(3 * 1_440, None, 0));
+        let many = summary(&many, false);
+        assert_eq!(many.buckets[0].computer.cpu_pct, Some((20.1, 40.2)));
+        // Nothing known at all: no bucket.
+        assert!(
+            summary(&[pulse(0, NotTried, NotTried)], false)
+                .buckets
+                .is_empty()
+        );
     }
 
     #[test]
@@ -545,6 +628,7 @@ mod tests {
                 gateway: Ms(if spiky(i) { 60.0 } else { 2.0 }),
                 isp_hop: if i % 2 == 0 { Lost } else { Ms(8.0) },
                 internet: Ms(if spiky(i) { 70.0 } else { 12.0 }),
+                computer: Computer::default(),
             })
             .collect();
         for days in [1, 7, 30] {

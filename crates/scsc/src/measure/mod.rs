@@ -143,10 +143,15 @@ fn fill_connection(
 
 fn fill_load(m: &mut Measurement, load: &load::Load) {
     let reasons = load::reasons(load);
-    m.cpu_pct = load.cpu_pct;
+    m.cpu_pct = load.computer.cpu_pct;
     m.load1 = load.load1;
     m.cpu_count = load.cpu_count;
-    m.mem_used_pct = load.mem_used_pct;
+    m.mem_used_pct = load.computer.mem_used_pct;
+    m.swap_used_mb = load.computer.swap_used_mb;
+    m.tasks_waiting = load.computer.tasks_waiting;
+    m.tasks_blocked = load.computer.tasks_blocked;
+    m.cpu_wait_pct = load.computer.cpu_wait_pct;
+    m.mem_wait_pct = load.computer.mem_wait_pct;
     m.background_rx_mbps = load.rx_mbps;
     m.background_tx_mbps = load.tx_mbps;
     m.under_load = !reasons.is_empty();
@@ -552,6 +557,11 @@ fn blank(system: &System) -> Measurement {
         load1: None,
         cpu_count: None,
         mem_used_pct: None,
+        swap_used_mb: None,
+        tasks_waiting: None,
+        tasks_blocked: None,
+        cpu_wait_pct: None,
+        mem_wait_pct: None,
         background_rx_mbps: None,
         background_tx_mbps: None,
         on_battery: None,

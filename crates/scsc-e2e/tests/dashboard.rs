@@ -475,6 +475,29 @@ fn a_check_opens_with_its_curves() {
     page.assert_clean();
 }
 
+// REQ-021
+#[test]
+fn the_charts_of_the_computer_have_lines_and_a_tooltip() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.wait_pulses();
+    for (canvas, colors) in [
+        ("c-computer", &["down", "up", "net"][..]),
+        ("c-waiting", &["down", "up"]),
+    ] {
+        for color in colors {
+            let seen = page.pixels(canvas, color);
+            assert!(seen > 50, "{color} in {canvas}: {seen}");
+        }
+        page.scroll_to(canvas);
+        page.point(canvas, (0.5, 0.5));
+        page.wait_visible("tip", true);
+        page.wait_text("tip", "Tasks waiting for a processor");
+        page.wait_text("tip", "Memory used");
+    }
+    page.assert_clean();
+}
+
 // REQ-012
 #[test]
 fn the_csv_holds_the_shown_checks() {

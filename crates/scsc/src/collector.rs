@@ -616,6 +616,7 @@ mod tests {
                 gateway: PulseReply::Ms(1.0),
                 isp_hop: PulseReply::Ms(5.0),
                 internet,
+                computer: scsc_core::Computer::default(),
             });
         }
         fn finished_pulses(&mut self) -> Vec<Pulse> {

@@ -142,6 +142,7 @@ pub fn summary(m: &Measurement) -> String {
             format!("{:?}, provider {}", m.conn_type, name(&m.isp)),
         ),
     ];
+    rows.push(("Computer", computer(m)));
     if m.under_load {
         rows.push(("Busy", name(&m.load_reason)));
     }
@@ -151,6 +152,18 @@ pub fn summary(m: &Measurement) -> String {
     rows.iter()
         .map(|(title, text)| format!("  {title:<11} {text}\n"))
         .collect()
+}
+
+fn computer(m: &Measurement) -> String {
+    let count = |v: Option<u32>| v.map_or("not measured".into(), |v| v.to_string());
+    format!(
+        "CPU {}, memory {}, swap {}; tasks waiting for a processor: {}, for the disk: {}",
+        value(m.cpu_pct, "%"),
+        value(m.mem_used_pct, "%"),
+        value(m.swap_used_mb.map(f64::from), "MB"),
+        count(m.tasks_waiting),
+        count(m.tasks_blocked)
+    )
 }
 
 pub fn outage(o: &Outage) -> String {

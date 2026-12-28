@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use jiff::civil::Weekday;
 use jiff::tz::TimeZone;
 use scsc_core::{
-    ConnType, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply, Status,
+    Computer, ConnType, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply, Status,
     ThroughputSample,
 };
 
@@ -176,6 +176,7 @@ impl Line {
             gateway: reply(gateway, broken.is_some_and(|b| b.home)),
             isp_hop: reply(isp_hop, broken.is_some()),
             internet: reply(internet, broken.is_some() || lost),
+            computer: self.computer(at_ms),
         }
     }
 
@@ -219,6 +220,22 @@ impl Line {
         }
     }
 
+    /// The state of the computer at one moment. It draws from numbers of its own.
+    fn computer(&self, at_ms: i64) -> Computer {
+        let rng = &mut fastrand::Rng::with_seed(at_ms.unsigned_abs());
+        let busy = self.busy_computer;
+        let mut pick = |calm, high| between(rng, if busy { high } else { calm });
+        Computer {
+            cpu_pct: Some(pick(2.0..35.0, 88.0..99.0)),
+            mem_used_pct: Some(pick(35.0..60.0, 80.0..97.0)),
+            swap_used_mb: Some(pick(0.0..40.0, 900.0..2_400.0) as u32),
+            tasks_waiting: Some(pick(0.0..1.2, 3.0..19.0) as u32),
+            tasks_blocked: Some(pick(0.0..1.1, 0.0..5.0) as u32),
+            cpu_wait_pct: Some(pick(0.0..3.0, 35.0..80.0)),
+            mem_wait_pct: Some(pick(0.0..0.2, 4.0..24.0)),
+        }
+    }
+
     /// Everything about the computer and its connection; nothing measured yet.
     fn environment(&self, rng: &mut fastrand::Rng) -> Measurement {
         let wifi = !self.ethernet;
@@ -229,6 +246,7 @@ impl Line {
             false => ("Sample Cable", 64_500),
         };
         let text = |s: &str| Some(s.to_string());
+        let computer = self.computer(self.started_at_ms);
         let cpu = match self.busy_computer {
             true => between(rng, 88.0..99.0),
             false => between(rng, 2.0..35.0),
@@ -282,6 +300,11 @@ impl Line {
             load1: Some(cpu / 100.0 * 8.0),
             cpu_count: Some(8),
             mem_used_pct: Some(between(rng, 35.0..75.0)),
+            swap_used_mb: computer.swap_used_mb,
+            tasks_waiting: computer.tasks_waiting,
+            tasks_blocked: computer.tasks_blocked,
+            cpu_wait_pct: computer.cpu_wait_pct,
+            mem_wait_pct: computer.mem_wait_pct,
             background_rx_mbps: Some(between(rng, 0.0..0.8)),
             background_tx_mbps: Some(between(rng, 0.0..0.2)),
             on_battery: Some(wifi && rng.f64() < 0.5),

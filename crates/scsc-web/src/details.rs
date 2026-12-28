@@ -2,7 +2,7 @@
 //! Texts for tooltips and for the details of one check.
 
 use scsc_core::analysis::{Band, Metric, Path, Settings, Spread, outage_length_ms};
-use scsc_core::{Measurement, Outage, PulseBucket, PulseStats};
+use scsc_core::{Level, Measurement, Outage, PulseBucket, PulseStats};
 
 use crate::format::{duration, number, value};
 use crate::table::connection;
@@ -133,6 +133,60 @@ fn pulse_value(s: &PulseStats) -> String {
     }
 }
 
+/// "12 % (95 % below 80)". A single reading has no spread.
+fn level(v: Level, unit: &str) -> String {
+    match v {
+        Some((median, p95)) if p95 > median => {
+            format!("{} (95 % below {})", with_unit(median, unit), number(p95))
+        }
+        Some((median, _)) => with_unit(median, unit),
+        None => "not known".into(),
+    }
+}
+
+fn with_unit(v: f64, unit: &str) -> String {
+    format!("{} {unit}", number(v)).trim_end().to_string()
+}
+
+/// How busy the computer was in one bucket.
+pub fn computer_tip(b: &PulseBucket, width_ms: i64, off: Offset) -> Tip {
+    let c = &b.computer;
+    let line = |key, value, label| Line { key, value, label };
+    Tip {
+        title: bucket_title(b, width_ms, off),
+        lines: vec![
+            line("down", level(c.cpu_pct, "%"), "Processor use"),
+            line("up", level(c.mem_used_pct, "%"), "Memory used"),
+            line("net", level(c.mem_wait_pct, "%"), "Waiting for memory"),
+            line(
+                "down",
+                level(c.tasks_waiting, ""),
+                "Tasks waiting for a processor",
+            ),
+            line(
+                "up",
+                level(c.tasks_blocked, ""),
+                "Tasks waiting for the disk",
+            ),
+        ],
+        notes: vec![
+            format!(
+                "Time with a wait for a processor: {}",
+                level(c.cpu_wait_pct, "%")
+            ),
+            format!("Swap in use: {}", level(c.swap_used_mb, "MB")),
+        ],
+    }
+}
+
+fn bucket_title(b: &PulseBucket, width_ms: i64, off: Offset) -> String {
+    if width_ms <= 60_000 {
+        date_time(b.start_ms, off)
+    } else {
+        span(b.start_ms, b.start_ms + width_ms, off)
+    }
+}
+
 pub fn outage_note(o: &Outage, off: Offset) -> String {
     let place = match o.gateway_lost {
         Some(true) => "home network",
@@ -149,11 +203,7 @@ pub fn outage_note(o: &Outage, off: Offset) -> String {
 pub fn pulse_tip(b: Option<&PulseBucket>, width_ms: i64, o: Option<&Outage>, off: Offset) -> Tip {
     let mut tip = Tip::default();
     if let Some(b) = b {
-        tip.title = if width_ms <= 60_000 {
-            date_time(b.start_ms, off)
-        } else {
-            span(b.start_ms, b.start_ms + width_ms, off)
-        };
+        tip.title = bucket_title(b, width_ms, off);
         tip.lines = vec![
             Line {
                 key: "net",
@@ -326,6 +376,14 @@ fn computer_rows(m: &Measurement) -> Vec<(&'static str, String)> {
         ("Load", known(m.load1.map(number))),
         ("Processors", known(m.cpu_count)),
         ("Memory used", value(m.mem_used_pct, "%")),
+        ("Swap in use", value(m.swap_used_mb.map(f64::from), "MB")),
+        ("Tasks waiting for a processor", known(m.tasks_waiting)),
+        ("Tasks waiting for the disk", known(m.tasks_blocked)),
+        (
+            "Time with a wait for a processor",
+            value(m.cpu_wait_pct, "%"),
+        ),
+        ("Time with a wait for memory", value(m.mem_wait_pct, "%")),
         ("Other downloads", value(m.background_rx_mbps, "Mbit/s")),
         ("Other uploads", value(m.background_tx_mbps, "Mbit/s")),
         ("On battery", yes_no(m.on_battery)),
@@ -339,6 +397,7 @@ fn computer_rows(m: &Measurement) -> Vec<(&'static str, String)> {
 mod tests {
     use super::*;
     use crate::tests::check;
+    use scsc_core::ComputerStats;
 
     #[test]
     fn a_bucket_without_busy_checks_does_not_mention_them() {
@@ -351,6 +410,44 @@ mod tests {
                 "Zoom in to see single checks"
             ]
         );
+    }
+
+    #[test]
+    fn the_computer_has_a_tooltip_with_known_and_unknown_values() {
+        let bucket = |computer| PulseBucket {
+            start_ms: 0,
+            gateway: PulseStats::default(),
+            isp_hop: PulseStats::default(),
+            internet: PulseStats::default(),
+            computer,
+        };
+        let busy = bucket(ComputerStats {
+            cpu_pct: Some((40.0, 95.0)),
+            tasks_waiting: Some((12.0, 12.0)),
+            swap_used_mb: Some((300.0, 300.0)),
+            ..ComputerStats::default()
+        });
+        let tip = computer_tip(&busy, 300_000, &|_| 0);
+        let values: Vec<&str> = tip.lines.iter().map(|l| l.value.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "40 % (95 % below 95)",
+                "not known",
+                "not known",
+                "12",
+                "not known"
+            ]
+        );
+        assert_eq!(
+            tip.notes,
+            [
+                "Time with a wait for a processor: not known",
+                "Swap in use: 300 MB"
+            ]
+        );
+        let single = computer_tip(&busy, 60_000, &|_| 0).title;
+        assert_ne!(tip.title, single, "a longer time has a start and an end");
     }
 
     /// The pointer can be on an outage where the chart has no pings.

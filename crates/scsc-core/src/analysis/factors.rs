@@ -24,6 +24,8 @@ pub enum Factor {
     ChannelBusy,
     LinkSpeed,
     Cpu,
+    CpuWait,
+    MemoryWait,
     BackgroundDown,
     BackgroundUp,
     ConnType,
@@ -61,12 +63,14 @@ fn conn_name(c: ConnType) -> &'static str {
 }
 
 impl Factor {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Signal,
         Self::Retries,
         Self::ChannelBusy,
         Self::LinkSpeed,
         Self::Cpu,
+        Self::CpuWait,
+        Self::MemoryWait,
         Self::BackgroundDown,
         Self::BackgroundUp,
         Self::ConnType,
@@ -87,6 +91,8 @@ impl Factor {
             Self::ChannelBusy => "Busy wifi channel",
             Self::LinkSpeed => "Link rate to the router",
             Self::Cpu => "Processor use",
+            Self::CpuWait => "Waiting for a processor",
+            Self::MemoryWait => "Waiting for memory",
             Self::BackgroundDown => "Other downloads",
             Self::BackgroundUp => "Other uploads",
             Self::ConnType => "Connection type",
@@ -108,6 +114,8 @@ impl Factor {
             Self::ChannelBusy => m.wifi_channel_busy_pct,
             Self::LinkSpeed => m.link_speed_mbps,
             Self::Cpu => m.cpu_pct,
+            Self::CpuWait => m.cpu_wait_pct,
+            Self::MemoryWait => m.mem_wait_pct,
             Self::BackgroundDown => m.background_rx_mbps,
             Self::BackgroundUp => m.background_tx_mbps,
             _ => None,

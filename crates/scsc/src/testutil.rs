@@ -3,7 +3,7 @@
 //! Made-up results for tests.
 
 use scsc_core::{
-    ConnType, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply, Status,
+    Computer, ConnType, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply, Status,
     ThroughputSample,
 };
 
@@ -73,6 +73,11 @@ pub fn full(started_at_ms: i64) -> Outcome {
         load1: Some(16.25),
         cpu_count: Some(17),
         mem_used_pct: Some(18.25),
+        swap_used_mb: Some(35),
+        tasks_waiting: Some(36),
+        tasks_blocked: Some(37),
+        cpu_wait_pct: Some(38.25),
+        mem_wait_pct: Some(39.25),
         background_rx_mbps: Some(19.25),
         background_tx_mbps: Some(20.25),
         on_battery: Some(true),
@@ -126,13 +131,14 @@ pub fn pulser() -> Ping {
             gateway: PulseReply::Lost,
             isp_hop: PulseReply::Lost,
             internet: PulseReply::Lost,
+            computer: Computer::default(),
         }
     })
 }
 
-/// The steps to the file formats 1 to 3, as v0.1.0 wrote them. Files like these exist on the
+/// The steps to the file formats: 1 to 3 as v0.1.0 wrote them, 4 as v0.3.0. Files like these exist on the
 /// computers of users: never change an entry, only append.
-pub const RELEASED_FORMATS: [&str; 3] = [
+pub const RELEASED_FORMATS: [&str; 4] = [
     "
 CREATE TABLE measurements (
     id INTEGER PRIMARY KEY,
@@ -233,5 +239,19 @@ UPDATE measurements SET
     gateway_loaded_ping_up_ms = CASE WHEN download_mbps IS NULL THEN gateway_loaded_ping_ms END,
     gateway_loaded_ping_ms = CASE WHEN upload_mbps IS NULL THEN gateway_loaded_ping_ms END
 WHERE gateway_loaded_ping_ms IS NOT NULL;
+",
+    "
+ALTER TABLE measurements ADD COLUMN swap_used_mb INTEGER;
+ALTER TABLE measurements ADD COLUMN tasks_waiting INTEGER;
+ALTER TABLE measurements ADD COLUMN tasks_blocked INTEGER;
+ALTER TABLE measurements ADD COLUMN cpu_wait_pct REAL;
+ALTER TABLE measurements ADD COLUMN mem_wait_pct REAL;
+ALTER TABLE pulses ADD COLUMN cpu_tenths INTEGER;
+ALTER TABLE pulses ADD COLUMN mem_used_tenths INTEGER;
+ALTER TABLE pulses ADD COLUMN swap_used_mb INTEGER;
+ALTER TABLE pulses ADD COLUMN tasks_waiting INTEGER;
+ALTER TABLE pulses ADD COLUMN tasks_blocked INTEGER;
+ALTER TABLE pulses ADD COLUMN cpu_wait_tenths INTEGER;
+ALTER TABLE pulses ADD COLUMN mem_wait_tenths INTEGER;
 ",
 ];

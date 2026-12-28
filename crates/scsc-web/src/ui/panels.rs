@@ -345,7 +345,9 @@ fn tabs(app: &App) {
 fn pulse_note(app: &App) {
     let f = &app.prefs.filter;
     let filtered = f.any_time() != Filter::default();
-    let mut note = String::from("Every minute: one ping to each point, paused during a check.");
+    let mut note = String::from(
+        "Every minute: one ping to each point and a look at this computer, paused during a check.",
+    );
     if f.picks_connection() {
         note.push_str(
             " The filters above, such as provider or network, do not apply to these pings, so \

@@ -23,6 +23,9 @@ fn main() {
     page.click("tab-jitter");
     page.scroll_to("tab-jitter");
     save(&mut page, &scsc, &folder.join("jitter.png"));
+    page.click("tab-overview");
+    page.scroll_to("every-minute");
+    save(&mut page, &scsc, &folder.join("computer.png"));
     page.prefer("dark");
     page.click("tab-checks");
     page.click("row");

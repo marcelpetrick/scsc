@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
-use scsc_core::{Pulse, PulseReply};
+use scsc_core::{Computer, Pulse, PulseReply};
 
 use super::hop;
+use super::load::Meter;
 use super::netinfo::{self, INTERNET_V4, INTERNET_V6, Route};
 use super::ping::Probe;
 use super::system::{System, gather};
@@ -32,6 +33,7 @@ pub struct Pulser {
     /// For networks without IPv4. Otherwise the watch would show one long outage there.
     internet_v6: SocketAddr,
     known: Known,
+    meter: Meter,
 }
 
 /// Valid until the route changes.
@@ -95,6 +97,7 @@ impl Pulser {
             internet_v4: (INTERNET_V4, PORT).into(),
             internet_v6: (INTERNET_V6, PORT).into(),
             known: Known::default(),
+            meter: Meter::default(),
         }
     }
 
@@ -106,8 +109,10 @@ impl Pulser {
 
     fn ping_on(&mut self, system: &System) -> Pulse {
         let at_ms = Timestamp::now().as_millisecond();
+        // First, so that the programs started below are not counted.
+        let computer = self.meter.read(system);
         let Some(route) = netinfo::default_route(system) else {
-            return offline(at_ms);
+            return offline(at_ms, computer);
         };
         let target = if route.ipv6_only {
             self.internet_v6
@@ -121,6 +126,7 @@ impl Pulser {
             gateway: record(&mut self.known.gateway, gateway),
             isp_hop: record(&mut self.known.isp_hop, isp_hop),
             internet: self.known.record_internet(internet),
+            computer,
         }
     }
 }
@@ -186,12 +192,13 @@ struct Internet {
     tcp: Option<f64>,
 }
 
-fn offline(at_ms: i64) -> Pulse {
+fn offline(at_ms: i64, computer: Computer) -> Pulse {
     Pulse {
         at_ms,
         gateway: PulseReply::NotTried,
         isp_hop: PulseReply::NotTried,
         internet: PulseReply::Lost,
+        computer,
     }
 }
 
@@ -297,7 +304,7 @@ mod tests {
 
     #[test]
     fn without_a_route_the_internet_is_lost() {
-        let pulse = offline(5);
+        let pulse = offline(5, Computer::default());
         assert_eq!(
             (pulse.gateway, pulse.isp_hop),
             (PulseReply::NotTried, PulseReply::NotTried)

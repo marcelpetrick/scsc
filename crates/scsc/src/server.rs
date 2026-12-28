@@ -320,6 +320,7 @@ mod tests {
             gateway: PulseReply::Ms(1.0),
             isp_hop: PulseReply::Lost,
             internet: PulseReply::Lost,
+            computer: scsc_core::Computer::default(),
         };
         store
             .insert_pulses(&[lost(10), lost(20), lost(30)])

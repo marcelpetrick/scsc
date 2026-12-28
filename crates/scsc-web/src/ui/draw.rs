@@ -4,13 +4,15 @@
 use std::f64::consts::TAU;
 
 use scsc_core::analysis::Metric;
-use scsc_core::{ApiPulses, Measurement, Phase, PingPoint, PulseBucket, PulseStats};
+use scsc_core::{
+    ApiPulses, ComputerStats, Level, Measurement, Phase, PingPoint, PulseBucket, PulseStats,
+};
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement};
 
 use super::app::{App, Samples};
 use super::dom;
-use crate::details::{Tip, bucket_tip, check_tip, pulse_tip};
+use crate::details::{Tip, bucket_tip, check_tip, computer_tip, pulse_tip};
 use crate::format::{duration, number};
 use crate::pulses;
 use crate::scale::{Tick, axis_limit, nice_axis, time_ticks};
@@ -76,8 +78,39 @@ pub const PULSES: &str = "c-pulse";
 pub const OVERVIEW: &str = "c-overview";
 
 pub fn chart_ids() -> impl Iterator<Item = &'static str> {
-    CHARTS.iter().map(|c| c.id).chain([PULSES])
+    CHARTS
+        .iter()
+        .map(|c| c.id)
+        .chain([PULSES])
+        .chain(COMPUTER_CHARTS.iter().map(|c| c.id))
 }
+
+type PickLevel = fn(&ComputerStats) -> Level;
+
+/// A chart of how busy the computer was.
+struct ComputerChart {
+    id: &'static str,
+    lines: &'static [(&'static str, PickLevel)],
+    /// Shares go up to 100 %. The axis of a number of tasks follows the values.
+    percent: bool,
+}
+
+const COMPUTER_CHARTS: [ComputerChart; 2] = [
+    ComputerChart {
+        id: "c-computer",
+        lines: &[
+            ("up", |c| c.mem_used_pct),
+            ("down", |c| c.cpu_pct),
+            ("net", |c| c.mem_wait_pct),
+        ],
+        percent: true,
+    },
+    ComputerChart {
+        id: "c-waiting",
+        lines: &[("up", |c| c.tasks_blocked), ("down", |c| c.tasks_waiting)],
+        percent: false,
+    },
+];
 
 const COLORS: [&str; 13] = [
     "ink", "ink-2", "surface", "grid", "axis", "down", "up", "net", "isp", "gateway", "loaded",
@@ -336,6 +369,9 @@ pub fn frame(app: &App) {
         tip = checks_chart(app, &colors, chart).or(tip);
     }
     tip = pulse_chart(app, &colors).or(tip);
+    for chart in &COMPUTER_CHARTS {
+        tip = computer_chart(app, &colors, chart).or(tip);
+    }
     show_tip(app, tip);
     detail_charts(app, &colors);
 }
@@ -580,16 +616,71 @@ const PULSE_LINES: [(&str, Pick); 3] = [
     ("net", |b| &b.internet),
 ];
 
-fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
-    let plot = Plot::open(PULSES, colors)?;
-    let view = &app.view;
-    let empty = ApiPulses {
+fn no_pulses() -> ApiPulses {
+    ApiPulses {
         bucket_ms: time::MINUTE,
         buckets: Vec::new(),
         outages: Vec::new(),
         jitter: Vec::new(),
         watched_ms: 0,
+    }
+}
+
+/// A line with a band up to the 95 % value.
+fn stops(line: &[pulses::Triple]) -> Vec<Stop> {
+    line.iter()
+        .map(|(t, v, high)| Stop {
+            t: *t,
+            v: *v,
+            low: *v,
+            high: *high,
+            slow: false,
+        })
+        .collect()
+}
+
+fn computer_chart(app: &App, colors: &Colors, chart: &ComputerChart) -> Option<Tip> {
+    let plot = Plot::open(chart.id, colors)?;
+    let view = &app.view;
+    let empty = no_pulses();
+    let pulses = app.pulses().unwrap_or(&empty);
+    let highest = if chart.percent {
+        100.0
+    } else {
+        // Up to the highest value: the peaks are what matters here.
+        pulses::most_waiting(pulses, view)
+            .into_iter()
+            .fold(4.0, f64::max)
     };
+    let (top, ticks) = nice_axis(highest, 4);
+    plot.grid(&ticks, top);
+    plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
+    let mut known = false;
+    plot.clipped(0.0, || {
+        for (color, pick) in chart.lines {
+            for line in pulses::computer_lines(pulses, pick) {
+                known = true;
+                plot.band_and_line(&stops(&line), view, top, color, 2.0);
+            }
+        }
+    });
+    plot.selection(app);
+    if !known {
+        plot.fill("ink-2");
+        let text = "Not recorded in this time";
+        plot.text(text, LEFT + plot.w / 2.0, TOP + plot.h / 2.0, "center");
+    }
+    let h = app.hover.as_ref()?;
+    let bucket = pulses::nearest(pulses, h.t, view)?;
+    let t = pulses::middle(bucket, pulses.bucket_ms);
+    plot.crosshair(plot.x(view.x_of(t, 1.0)));
+    (h.canvas == chart.id).then(|| computer_tip(bucket, pulses.bucket_ms, &dom::offset))
+}
+
+fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
+    let plot = Plot::open(PULSES, colors)?;
+    let view = &app.view;
+    let empty = no_pulses();
     let pulses = app.pulses().unwrap_or(&empty);
     let (top, ticks) = nice_axis(axis_limit(&pulses::heights(pulses, view), 10.0), 4);
     plot.grid(&ticks, top);
@@ -607,17 +698,7 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
         plot.ctx.set_global_alpha(1.0);
         for (nth, (color, pick)) in PULSE_LINES.into_iter().enumerate() {
             for line in pulses::lines(pulses, pick) {
-                let stops: Vec<Stop> = line
-                    .iter()
-                    .map(|(t, v, high)| Stop {
-                        t: *t,
-                        v: *v,
-                        low: *v,
-                        high: *high,
-                        slow: false,
-                    })
-                    .collect();
-                plot.band_and_line(&stops, view, top, color, path_width(nth));
+                plot.band_and_line(&stops(&line), view, top, color, path_width(nth));
             }
         }
         for b in pulses.buckets.iter().filter(|b| b.internet.lost > 0) {

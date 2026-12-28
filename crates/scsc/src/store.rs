@@ -8,11 +8,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::types::{Value, ValueRef};
+use rusqlite::types::{FromSql, Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
 use scsc_core::pulse::{MAX_GAP_MS, PulseSummary};
 use scsc_core::{
-    ApiPulses, ApiSamples, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply,
+    ApiPulses, ApiSamples, Computer, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply,
     ThroughputSample,
 };
 use serde::Serialize;
@@ -31,9 +31,28 @@ pub const DEFAULT_MAX_BYTES: u64 = 100_000_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Entry N brings a file from version N to N + 1. Only ever append here.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
 /// The first version with the table `settings`.
 const WITH_SETTINGS: i64 = 2;
+/// The first version that knows how busy the computer was in each minute.
+const WITH_COMPUTER: i64 = 4;
+
+/// How busy the computer was, in each check and with each ping of the watch. There, shares are
+/// whole tenths of a percent, because small whole numbers need the least space.
+const SCHEMA_V4: &str = "
+ALTER TABLE measurements ADD COLUMN swap_used_mb INTEGER;
+ALTER TABLE measurements ADD COLUMN tasks_waiting INTEGER;
+ALTER TABLE measurements ADD COLUMN tasks_blocked INTEGER;
+ALTER TABLE measurements ADD COLUMN cpu_wait_pct REAL;
+ALTER TABLE measurements ADD COLUMN mem_wait_pct REAL;
+ALTER TABLE pulses ADD COLUMN cpu_tenths INTEGER;
+ALTER TABLE pulses ADD COLUMN mem_used_tenths INTEGER;
+ALTER TABLE pulses ADD COLUMN swap_used_mb INTEGER;
+ALTER TABLE pulses ADD COLUMN tasks_waiting INTEGER;
+ALTER TABLE pulses ADD COLUMN tasks_blocked INTEGER;
+ALTER TABLE pulses ADD COLUMN cpu_wait_tenths INTEGER;
+ALTER TABLE pulses ADD COLUMN mem_wait_tenths INTEGER;
+";
 
 /// The ping to the router under load, apart for each direction. Before, both directions shared
 /// one median. It stays only where a single direction was measured; else nobody can tell what
@@ -384,8 +403,11 @@ impl Db {
         bounds: [i64; 2],
         mut take: impl FnMut(Pulse) -> bool,
     ) -> Result<()> {
-        let sql =
-            format!("SELECT at_ms, gateway, isp_hop, internet FROM pulses WHERE at_ms {at_ms}");
+        let known = self.version >= WITH_COMPUTER;
+        let computer = if known { COMPUTER_COLUMNS } else { "" };
+        let sql = format!(
+            "SELECT at_ms, gateway, isp_hop, internet{computer} FROM pulses WHERE at_ms {at_ms}"
+        );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(bounds)?;
         while let Some(r) = rows.next()? {
@@ -394,6 +416,10 @@ impl Db {
                 gateway: reply(r.get(1)?),
                 isp_hop: reply(r.get(2)?),
                 internet: reply(r.get(3)?),
+                computer: match known {
+                    true => read_computer(r)?,
+                    false => Computer::default(),
+                },
             };
             if !take(pulse) {
                 break;
@@ -614,16 +640,23 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO pulses (at_ms, gateway, isp_hop, internet)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
+            let mut stmt = tx.prepare_cached(&format!(
+                "INSERT OR REPLACE INTO pulses (at_ms, gateway, isp_hop, internet{COMPUTER_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            ))?;
             for p in pulses {
                 stmt.execute(params![
                     p.at_ms,
                     micros(p.gateway),
                     micros(p.isp_hop),
-                    micros(p.internet)
+                    micros(p.internet),
+                    tenths(p.computer.cpu_pct),
+                    tenths(p.computer.mem_used_pct),
+                    p.computer.swap_used_mb,
+                    p.computer.tasks_waiting,
+                    p.computer.tasks_blocked,
+                    tenths(p.computer.cpu_wait_pct),
+                    tenths(p.computer.mem_wait_pct),
                 ])?;
             }
         }
@@ -751,6 +784,32 @@ fn reply(micros: Option<i64>) -> PulseReply {
         Some(us) if us < 0 => PulseReply::Lost,
         Some(us) => PulseReply::Ms(us as f64 / 1_000.0),
     }
+}
+
+/// In the order of `read_computer`, behind the four columns of the pings.
+const COMPUTER_COLUMNS: &str = ", cpu_tenths, mem_used_tenths, swap_used_mb, tasks_waiting, \
+                                tasks_blocked, cpu_wait_tenths, mem_wait_tenths";
+
+fn tenths(share: Option<f64>) -> Option<i64> {
+    share
+        .filter(|v| v.is_finite())
+        .map(|v| (v * 10.0).round() as i64)
+}
+
+fn read_computer(r: &Row<'_>) -> rusqlite::Result<Computer> {
+    let share = |i| -> rusqlite::Result<_> {
+        Ok(r.get::<_, Option<i64>>(i)?
+            .map(|tenths| tenths as f64 / 10.0))
+    };
+    Ok(Computer {
+        cpu_pct: share(4)?,
+        mem_used_pct: share(5)?,
+        swap_used_mb: r.get(6)?,
+        tasks_waiting: r.get(7)?,
+        tasks_blocked: r.get(8)?,
+        cpu_wait_pct: share(9)?,
+        mem_wait_pct: share(10)?,
+    })
 }
 
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -968,12 +1027,25 @@ fn columns(m: &Measurement) -> Vec<(&'static str, Value)> {
         ("load1", real(m.load1)),
         ("cpu_count", m.cpu_count.into()),
         ("mem_used_pct", real(m.mem_used_pct)),
+        ("swap_used_mb", m.swap_used_mb.into()),
+        ("tasks_waiting", m.tasks_waiting.into()),
+        ("tasks_blocked", m.tasks_blocked.into()),
+        ("cpu_wait_pct", real(m.cpu_wait_pct)),
+        ("mem_wait_pct", real(m.mem_wait_pct)),
         ("background_rx_mbps", real(m.background_rx_mbps)),
         ("background_tx_mbps", real(m.background_tx_mbps)),
         ("on_battery", m.on_battery.into()),
         ("under_load", m.under_load.into()),
         ("load_reason", text(&m.load_reason)),
     ]
+}
+
+/// A column that a file of an older version, which is only read, does not have.
+fn newer<T: FromSql>(r: &Row<'_>, column: &str) -> rusqlite::Result<Option<T>> {
+    match r.get(column) {
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+        value => value,
+    }
 }
 
 fn read_measurement(r: &Row<'_>) -> rusqlite::Result<Measurement> {
@@ -1042,6 +1114,11 @@ fn read_measurement(r: &Row<'_>) -> rusqlite::Result<Measurement> {
         load1: r.get("load1")?,
         cpu_count: r.get("cpu_count")?,
         mem_used_pct: r.get("mem_used_pct")?,
+        swap_used_mb: newer(r, "swap_used_mb")?,
+        tasks_waiting: newer(r, "tasks_waiting")?,
+        tasks_blocked: newer(r, "tasks_blocked")?,
+        cpu_wait_pct: newer(r, "cpu_wait_pct")?,
+        mem_wait_pct: newer(r, "mem_wait_pct")?,
         background_rx_mbps: r.get("background_rx_mbps")?,
         background_tx_mbps: r.get("background_tx_mbps")?,
         on_battery: r.get("on_battery")?,
@@ -1069,6 +1146,7 @@ fn read_enum<T: DeserializeOwned>(r: &Row<'_>, column: &str) -> rusqlite::Result
 mod tests {
     use super::*;
     use crate::testutil::{RELEASED_FORMATS, empty, full};
+    use scsc_core::ComputerStats;
 
     const NO_LIMIT: Option<u64> = Some(u64::MAX);
     const SMALL: Option<u64> = Some(1);
@@ -1091,7 +1169,55 @@ mod tests {
             gateway: PulseReply::Ms(1.234),
             isp_hop: PulseReply::NotTried,
             internet: PulseReply::Ms(12.345),
+            computer: Computer {
+                cpu_pct: Some(1.5),
+                mem_used_pct: Some(2.5),
+                swap_used_mb: Some(3),
+                tasks_waiting: Some(4),
+                tasks_blocked: Some(5),
+                cpu_wait_pct: Some(6.5),
+                mem_wait_pct: Some(7.5),
+            },
         }
+    }
+
+    #[test]
+    fn the_state_of_the_computer_comes_back_with_each_ping() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let unknown = Pulse {
+            computer: Computer {
+                cpu_pct: Some(f64::NAN),
+                ..Computer::default()
+            },
+            ..pulse(2)
+        };
+        store.insert_pulses(&[pulse(1), unknown]).unwrap();
+        let mut found = Vec::new();
+        let all = ">= ?1 AND at_ms <= ?2 ORDER BY at_ms";
+        store
+            .each_pulse(all, [0, 9], |p| {
+                found.push(p.computer);
+                true
+            })
+            .unwrap();
+        assert_eq!(found, [pulse(1).computer, Computer::default()]);
+    }
+
+    #[test]
+    fn a_file_without_the_state_of_the_computer_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = released_file(&path, 3);
+        insert_old(&conn, 5, Some(1.0), Some(1.0));
+        conn.execute_batch("INSERT INTO pulses VALUES (5, 1, 2, 3)")
+            .unwrap();
+        drop(conn);
+        let old = Db::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(old.range(None, None).unwrap()[0].tasks_waiting, None);
+        let pulses = old.pulses(None, None).unwrap();
+        assert_eq!(pulses.buckets[0].internet.sent, 1);
+        assert_eq!(pulses.buckets[0].computer, ComputerStats::default());
     }
 
     #[test]
@@ -1677,7 +1803,10 @@ mod tests {
     }
 
     /// A database of each released version. Append one with every release that has a new format.
-    const RELEASED_DATABASES: [&str; 1] = [include_str!("../tests/data/v0.1.0.sql")];
+    const RELEASED_DATABASES: [&str; 2] = [
+        include_str!("../tests/data/v0.1.0.sql"),
+        include_str!("../tests/data/v0.2.0.sql"),
+    ];
 
     /// Every stored value: table, column, position and the value as text.
     fn values(conn: &Connection) -> Vec<(String, String, usize, String)> {

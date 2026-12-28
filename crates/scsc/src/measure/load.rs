@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use scsc_core::Computer;
+
 use super::maths;
 use super::system::System;
 
@@ -11,14 +13,16 @@ const WINDOW: Duration = Duration::from_secs(1);
 const MAX_CPU_PCT: f64 = 70.0;
 const MAX_LOAD_PER_CPU: f64 = 1.0;
 const MAX_MEM_PCT: f64 = 92.0;
+/// As many tasks again as there are processors.
+const MAX_WAITING_PER_CPU: f64 = 1.0;
+const MAX_MEM_WAIT_PCT: f64 = 5.0;
 const MAX_BACKGROUND_MBPS: f64 = 5.0;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Load {
-    pub cpu_pct: Option<f64>,
+    pub computer: Computer,
     pub load1: Option<f64>,
     pub cpu_count: Option<u32>,
-    pub mem_used_pct: Option<f64>,
     pub rx_mbps: Option<f64>,
     pub tx_mbps: Option<f64>,
 }
@@ -34,22 +38,56 @@ pub fn observe(system: &System, interface: &str) -> Load {
     let (stat_end, bytes_end, time) = (read("proc/stat"), traffic(), begin.elapsed());
 
     Load {
-        cpu_pct: cpu_pct(&stat, &stat_end),
+        computer: computer(system, &stat, &stat_end, "avg10="),
         load1: read("proc/loadavg")
             .split_whitespace()
             .next()
             .and_then(maths::parse),
         cpu_count: cpu_count(&stat),
-        mem_used_pct: mem_used_pct(&read("proc/meminfo")),
         rx_mbps: rate_mbps(bytes.0, bytes_end.0, time),
         tx_mbps: rate_mbps(bytes.1, bytes_end.1, time),
+    }
+}
+
+/// Reads the state of the computer once a minute.
+#[derive(Default)]
+pub struct Meter {
+    /// `/proc/stat` of the reading before.
+    stat: Option<String>,
+}
+
+impl Meter {
+    /// The first reading has no processor use yet, because there is nothing to compare with.
+    pub fn read(&mut self, system: &System) -> Computer {
+        let stat = system.read("proc/stat").unwrap_or_default();
+        let before = self.stat.replace(stat.clone()).unwrap_or_default();
+        computer(system, &before, &stat, "avg60=")
+    }
+}
+
+/// `mean` is the time over which the kernel has averaged the waiting.
+fn computer(system: &System, stat_before: &str, stat: &str, mean: &str) -> Computer {
+    let read = |path: &str| system.read(path).unwrap_or_default();
+    let memory = read("proc/meminfo");
+    let running = task_count(stat, "procs_running ");
+    Computer {
+        cpu_pct: cpu_pct(stat_before, stat),
+        mem_used_pct: mem_used_pct(&memory),
+        swap_used_mb: swap_used_mb(&memory),
+        tasks_waiting: running
+            .zip(cpu_count(stat))
+            .map(|(running, cpus)| running.saturating_sub(cpus)),
+        tasks_blocked: task_count(stat, "procs_blocked "),
+        cpu_wait_pct: wait_pct(&read("proc/pressure/cpu"), mean),
+        mem_wait_pct: wait_pct(&read("proc/pressure/memory"), mean),
     }
 }
 
 /// Readable reasons why the computer was too busy for a fair test. Empty when it was not.
 pub fn reasons(load: &Load) -> Vec<String> {
     let mut found = Vec::new();
-    if let Some(cpu) = load.cpu_pct.filter(|v| *v > MAX_CPU_PCT) {
+    let computer = &load.computer;
+    if let Some(cpu) = computer.cpu_pct.filter(|v| *v > MAX_CPU_PCT) {
         found.push(format!("CPU {cpu:.0} %"));
     }
     if let (Some(load1), Some(cpus)) = (load.load1, load.cpu_count)
@@ -57,8 +95,16 @@ pub fn reasons(load: &Load) -> Vec<String> {
     {
         found.push(format!("load {load1:.1} on {cpus} CPUs"));
     }
-    if let Some(mem) = load.mem_used_pct.filter(|v| *v > MAX_MEM_PCT) {
+    if let (Some(waiting), Some(cpus)) = (computer.tasks_waiting, load.cpu_count)
+        && f64::from(waiting) > MAX_WAITING_PER_CPU * f64::from(cpus)
+    {
+        found.push(format!("{waiting} tasks waiting for a processor"));
+    }
+    if let Some(mem) = computer.mem_used_pct.filter(|v| *v > MAX_MEM_PCT) {
         found.push(format!("memory {mem:.0} %"));
+    }
+    if let Some(wait) = computer.mem_wait_pct.filter(|v| *v > MAX_MEM_WAIT_PCT) {
+        found.push(format!("waiting for memory {wait:.0} % of the time"));
     }
     for (name, rate) in [("download", load.rx_mbps), ("upload", load.tx_mbps)] {
         if let Some(rate) = rate.filter(|v| *v > MAX_BACKGROUND_MBPS) {
@@ -98,13 +144,33 @@ fn cpu_count(stat: &str) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
+/// A line of `/proc/stat` such as `procs_running 7`.
+fn task_count(stat: &str, name: &str) -> Option<u32> {
+    let rest = stat.lines().find_map(|l| l.strip_prefix(name))?;
+    rest.trim().parse().ok()
+}
+
+/// A line of `/proc/meminfo`, in units of 1024 bytes.
+fn memory_kib(meminfo: &str, key: &str) -> Option<f64> {
+    let rest = meminfo.lines().find_map(|l| l.strip_prefix(key))?;
+    maths::parse(rest.split_whitespace().next()?)
+}
+
 fn mem_used_pct(meminfo: &str) -> Option<f64> {
-    let value = |key: &str| -> Option<f64> {
-        let rest = meminfo.lines().find_map(|l| l.strip_prefix(key))?;
-        maths::parse(rest.split_whitespace().next()?)
-    };
-    let total = value("MemTotal:").filter(|t| *t > 0.0)?;
-    Some((total - value("MemAvailable:")?) / total * 100.0)
+    let total = memory_kib(meminfo, "MemTotal:").filter(|t| *t > 0.0)?;
+    Some((total - memory_kib(meminfo, "MemAvailable:")?) / total * 100.0)
+}
+
+fn swap_used_mb(meminfo: &str) -> Option<u32> {
+    let used = memory_kib(meminfo, "SwapTotal:")? - memory_kib(meminfo, "SwapFree:")?;
+    Some((used * 1024.0 / 1e6).round() as u32)
+}
+
+/// From a file in `/proc/pressure`: the share of the time in which some task had to wait.
+/// Kernels without these files give no value.
+fn wait_pct(pressure: &str, mean: &str) -> Option<f64> {
+    let some = pressure.lines().find_map(|l| l.strip_prefix("some "))?;
+    maths::parse(some.split_whitespace().find_map(|v| v.strip_prefix(mean))?)
 }
 
 fn rate_mbps(before: Option<u64>, after: Option<u64>, time: Duration) -> Option<f64> {
@@ -216,6 +282,57 @@ mod tests {
         let text = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    4000000 kB\n";
         assert_eq!(mem_used_pct(text), Some(75.0));
         assert_eq!(mem_used_pct("MemTotal: 5 kB\n"), None);
+        assert_eq!(swap_used_mb(text), None);
+        let swap = "SwapTotal:      34815996 kB\nSwapFree:       31557960 kB\n";
+        assert_eq!(swap_used_mb(swap), Some(3336));
+    }
+
+    #[test]
+    fn waiting_tasks_and_waiting_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = AtomicBool::new(false);
+        let system = System::fake(dir.path(), &never, |_, _| None);
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join("proc").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let mut meter = Meter::default();
+        assert_eq!(meter.read(&system), Computer::default(), "nothing to read");
+
+        let stat = |busy, idle, running| {
+            format!(
+                "cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\ncpu0 1 1 1 1\ncpu1 1 1 1 1\n\
+                 procs_running {running}\nprocs_blocked 3\n"
+            )
+        };
+        write("stat", &stat(100, 100, 7));
+        write(
+            "pressure/cpu",
+            "some avg10=1.50 avg60=2.50 avg300=3.50 total=9\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
+        write(
+            "pressure/memory",
+            "some avg10=11.00 avg60=12.25 avg300=0.04 total=4\n",
+        );
+        let first = meter.read(&system);
+        assert_eq!(first.cpu_pct, None, "nothing to compare with");
+        // Two of the seven have a processor.
+        assert_eq!(
+            (first.tasks_waiting, first.tasks_blocked),
+            (Some(5), Some(3))
+        );
+        assert_eq!(
+            (first.cpu_wait_pct, first.mem_wait_pct),
+            (Some(2.5), Some(12.25))
+        );
+        write("stat", &stat(130, 110, 1));
+        let second = meter.read(&system);
+        assert_eq!(
+            (second.cpu_pct, second.tasks_waiting),
+            (Some(75.0), Some(0))
+        );
+        assert_eq!(wait_pct("some avg10=x", "avg10="), None);
     }
 
     #[test]
@@ -229,26 +346,36 @@ mod tests {
     #[test]
     fn reasons_name_every_number() {
         let busy = Load {
-            cpu_pct: Some(85.4),
+            computer: Computer {
+                cpu_pct: Some(85.4),
+                mem_used_pct: Some(95.0),
+                tasks_waiting: Some(9),
+                mem_wait_pct: Some(12.5),
+                ..Computer::default()
+            },
             load1: Some(9.25),
             cpu_count: Some(8),
-            mem_used_pct: Some(95.0),
             rx_mbps: Some(12.0),
             tx_mbps: Some(5.1),
         };
         assert_eq!(
             reasons(&busy).join("; "),
-            "CPU 85 %; load 9.2 on 8 CPUs; memory 95 %; background download 12.0 Mbit/s; background upload 5.1 Mbit/s"
+            "CPU 85 %; load 9.2 on 8 CPUs; 9 tasks waiting for a processor; memory 95 %; waiting for memory 12 % of the time; background download 12.0 Mbit/s; background upload 5.1 Mbit/s"
         );
     }
 
     #[test]
     fn limits_themselves_are_still_fine() {
         let edge = Load {
-            cpu_pct: Some(70.0),
+            computer: Computer {
+                cpu_pct: Some(70.0),
+                mem_used_pct: Some(92.0),
+                tasks_waiting: Some(8),
+                mem_wait_pct: Some(5.0),
+                ..Computer::default()
+            },
             load1: Some(8.0),
             cpu_count: Some(8),
-            mem_used_pct: Some(92.0),
             rx_mbps: Some(5.0),
             tx_mbps: Some(5.0),
         };

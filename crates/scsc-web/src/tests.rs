@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use scsc_core::analysis::*;
-use scsc_core::{ApiPulses, ConnType, Measurement, Outage, Phase, PulseBucket, PulseStats, Status};
+use scsc_core::{
+    ApiPulses, ComputerStats, ConnType, Measurement, Outage, Phase, PulseBucket, PulseStats, Status,
+};
 
 use crate::csv;
 use crate::data::{choices, jitter_facts, merge, mostly};
@@ -677,6 +679,10 @@ fn pulse(minute: i64, internet: PulseStats) -> PulseBucket {
         gateway: PulseStats::default(),
         isp_hop: stats(1, 0, Some(9.0)),
         internet,
+        computer: ComputerStats {
+            tasks_waiting: Some((minute as f64, minute as f64 + 1.0)),
+            ..ComputerStats::default()
+        },
     }
 }
 
@@ -755,6 +761,12 @@ fn pulse_lines_stop_at_losses_and_gaps() {
     assert_eq!(l.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 1]);
     assert_eq!(l[0][0], (T0 + 30_000.0, 20.0, 40.0));
     assert!(pulses::lines(&p, |b| &b.gateway).is_empty());
+    // The computer is watched during an outage too.
+    let l = pulses::computer_lines(&p, |c| c.tasks_waiting);
+    assert_eq!(l.iter().map(Vec::len).collect::<Vec<_>>(), [4, 1]);
+    assert!(pulses::computer_lines(&p, |c| c.cpu_pct).is_empty());
+    let first = Window::new(T0, T0 + 600_000.0);
+    assert_eq!(pulses::most_waiting(&p, &first), [1.0, 2.0, 3.0, 4.0]);
     let first_minutes = Window::new(T0, T0 + 600_000.0);
     assert_eq!(pulses::heights(&p, &first_minutes).len(), 7);
     let at = |t: f64| pulses::nearest(&p, t, &first_minutes).map(|b| b.start_ms);
