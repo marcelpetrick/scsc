@@ -16,7 +16,8 @@ ctrlc = { version = "3", features = ["termination"] }
 fastrand = "2"
 jiff = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
-ureq = { version = "3", features = ["json"] }
+# Without gzip: a check asks for plain data only.
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [dev-dependencies]
 tempfile = "3"
