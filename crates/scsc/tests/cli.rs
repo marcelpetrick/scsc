@@ -156,6 +156,32 @@ fn status_shows_the_outages_of_the_last_day() {
 }
 
 #[test]
+fn status_in_a_folder_without_write_permission_shows_all_data() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rights = |mode| {
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode)).unwrap();
+    };
+    let db = dir.path().join("a.db");
+    database_of_this_hour(&db);
+    rights(0o500);
+    // Nothing is forbidden to root.
+    let forbidden = std::fs::File::create(dir.path().join("new")).is_err();
+    let out = output(&["status", "--db", db.to_str().unwrap()]);
+    rights(0o700);
+    if forbidden {
+        let (told, reason) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{told}{reason}");
+        assert!(told.contains("Checks:   1\n") && told.contains("Last check:"));
+        assert!(told.contains("not known whether the collector is running"));
+        assert!(reason.contains("a.db.lock: "), "{reason}");
+        // Neither that it runs nor that it is stopped.
+        assert!(!told.contains("The collector is"), "{told}");
+        assert!(!told.contains("scsc run --serve  ") && told.contains("scsc serve --open"));
+    }
+}
+
+#[test]
 fn demo_writes_a_new_file_only() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("demo.db");
@@ -296,6 +322,29 @@ fn errors_do_not_control_the_terminal() {
     let out = output(&["run", "--db", notes.to_str().unwrap()]);
     let error = text(&out.stderr);
     assert!(error.contains("my [2J notes.txt is not"), "{error:?}");
+}
+
+#[test]
+fn errors_of_the_database_and_its_lock_have_a_clean_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("my\x1b[2J.db");
+    // Folders cannot be used as files, not even by root.
+    std::fs::create_dir(&db).unwrap();
+    let out = output(&["once", "--db", db.to_str().unwrap()]);
+    let error = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(error.contains("database error"), "{error:?}");
+    assert_eq!(error.matches("my [2J.db").count(), 1, "{error:?}");
+    std::fs::remove_dir(&db).unwrap();
+
+    database_of_this_hour(&db);
+    std::fs::create_dir(dir.path().join("my\x1b[2J.db.lock")).unwrap();
+    let out = output(&["status", "--db", db.to_str().unwrap()]);
+    let (told, error) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{error:?}");
+    assert!(told.contains("not known whether the collector is running"));
+    assert_eq!(error.matches("my [2J.db.lock: ").count(), 1, "{error:?}");
+    assert!(!told.contains('\x1b') && !error.contains('\x1b'));
 }
 
 #[test]

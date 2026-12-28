@@ -75,7 +75,7 @@ pub struct CollectorLock(#[expect(dead_code, reason = "keeps the lock")] Held);
 
 impl CollectorLock {
     /// `None` when another collector has it.
-    pub fn acquire(db: &Path) -> io::Result<Option<Self>> {
+    pub fn acquire(db: &Path) -> Result<Option<Self>, StoreError> {
         // `scsc status` takes the lock for a moment, so one failure means little.
         Ok(lock(db, ".lock", 5)?.map(Self))
     }
@@ -97,13 +97,13 @@ impl Drop for Held {
 
 impl CheckLock {
     /// `None` when another check is running.
-    pub fn acquire(db: &Path) -> io::Result<Option<Self>> {
+    pub fn acquire(db: &Path) -> Result<Option<Self>, StoreError> {
         // The collector takes the lock for a moment to see whether it is free.
         Ok(lock(db, ".check.lock", 5)?.map(Self))
     }
 
     /// The same without waiting.
-    pub fn try_acquire(db: &Path) -> io::Result<Option<Self>> {
+    pub fn try_acquire(db: &Path) -> Result<Option<Self>, StoreError> {
         Ok(lock(db, ".check.lock", 1)?.map(Self))
     }
 }
@@ -112,10 +112,18 @@ fn check_runs(db: &Path) -> bool {
     matches!(CheckLock::try_acquire(db), Ok(None))
 }
 
-fn lock(db: &Path, ending: &str, tries: u32) -> io::Result<Option<Held>> {
+/// An error names the lock file.
+fn lock(db: &Path, ending: &str, tries: u32) -> Result<Option<Held>, StoreError> {
     // One database can have several names, for example through a link.
-    let mut path = db.canonicalize()?.into_os_string();
+    let path = db.canonicalize();
+    let mut path = path
+        .map_err(|e| StoreError::Io(db.into(), e))?
+        .into_os_string();
     path.push(ending);
+    lock_file(Path::new(&path), tries).map_err(|e| StoreError::Io(path.into(), e))
+}
+
+fn lock_file(path: &Path, tries: u32) -> io::Result<Option<Held>> {
     let file = File::options()
         .create(true)
         .truncate(false)
@@ -269,8 +277,7 @@ impl<H: Host> Collector<H> {
             return self.host.wait(time);
         }
         let _lock = if action == Action::Check {
-            let lock = CheckLock::acquire(self.store.path())
-                .map_err(|e| StoreError::Io(self.store.path().into(), e));
+            let lock = CheckLock::acquire(self.store.path());
             match self.note_database("lock the check", lock) {
                 // Then this moment has passed, and the next step plans again.
                 Some(None) => return self.host.wait(RETRY),
@@ -1131,7 +1138,43 @@ mod tests {
         c.run();
         assert_eq!(c.store.info().unwrap().count, 2);
         let told = |w: &&String| w.contains("could not lock the check");
-        assert_eq!(c.host.warnings.iter().filter(told).count(), 1);
+        let told: Vec<_> = c.host.warnings.iter().filter(told).collect();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("t.db.check.lock: "), "{}", told[0]);
+        assert_eq!(told[0].matches("t.db").count(), 1, "{}", told[0]);
+    }
+
+    #[test]
+    fn errors_of_a_lock_name_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let db = folder.join("t.db");
+        let missing = CollectorLock::acquire(&db).err().unwrap().to_string();
+        assert!(
+            missing.starts_with(&format!("{}: ", db.display())),
+            "{missing}"
+        );
+        std::fs::write(&db, "").unwrap();
+        for ending in ["lock", "check.lock"] {
+            std::fs::create_dir(folder.join(format!("t.db.{ending}"))).unwrap();
+        }
+        for (error, ending) in [
+            (
+                CollectorLock::acquire(&db).err().unwrap().to_string(),
+                "lock",
+            ),
+            (
+                CheckLock::acquire(&db).err().unwrap().to_string(),
+                "check.lock",
+            ),
+            (
+                CheckLock::try_acquire(&db).err().unwrap().to_string(),
+                "check.lock",
+            ),
+        ] {
+            let start = format!("{}.{ending}: ", db.display());
+            assert!(error.starts_with(&start), "{error}");
+        }
     }
 
     #[test]

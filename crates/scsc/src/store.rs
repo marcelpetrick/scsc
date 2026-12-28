@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::types::{FromSql, Value, ValueRef};
-use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, ffi, params};
 use scsc_core::pulse::{MAX_GAP_MS, PulseSummary};
 use scsc_core::{
     ApiPulses, ApiSamples, Computer, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply,
@@ -164,7 +164,11 @@ CREATE TABLE pulses (
 
 #[derive(Debug)]
 pub enum StoreError {
-    Sqlite(rusqlite::Error),
+    Sqlite {
+        /// Where it is known.
+        path: Option<PathBuf>,
+        error: rusqlite::Error,
+    },
     Io(PathBuf, std::io::Error),
     NotOurs(PathBuf),
     Damaged {
@@ -176,12 +180,23 @@ pub enum StoreError {
         path: PathBuf,
         found: i64,
     },
+    /// The file still has its old format and all its data.
+    NotUpdated(Box<StoreError>),
 }
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sqlite(e) => write!(f, "database error: {e}"),
+            Self::Sqlite { path: None, error } => write!(f, "database error: {error}"),
+            Self::Sqlite {
+                path: Some(path),
+                error,
+            } => {
+                let (path, error) = (path.display().to_string(), error.to_string());
+                // The library names a file that it cannot open, too.
+                let short = error.strip_suffix(&format!(": {path}"));
+                write!(f, "{path}: database error: {}", short.unwrap_or(&error))
+            }
             Self::Io(path, e) => write!(f, "{}: {e}", path.display()),
             Self::NotOurs(path) => write!(
                 f,
@@ -201,14 +216,22 @@ impl fmt::Display for StoreError {
                 path.display(),
                 MIGRATIONS.len()
             ),
+            Self::NotUpdated(e) => write!(
+                f,
+                "{e}; the update of the database to its new format failed, and the file was left as it is"
+            ),
         }
     }
 }
 
 impl StoreError {
-    /// Names the damaged file.
+    /// Names the file of the database.
     fn of(self, path: &Path) -> Self {
         match self {
+            Self::Sqlite { error, .. } => Self::Sqlite {
+                path: Some(path.into()),
+                error,
+            },
             Self::Damaged { detail, .. } => Self::Damaged {
                 path: Some(path.into()),
                 detail,
@@ -233,7 +256,10 @@ impl From<rusqlite::Error> for StoreError {
                 path: None,
                 detail: e.to_string(),
             },
-            _ => Self::Sqlite(e),
+            _ => Self::Sqlite {
+                path: None,
+                error: e,
+            },
         }
     }
 }
@@ -262,16 +288,18 @@ impl Db {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        match schema_version(&conn, path)? {
-            0 => Ok(None),
-            // Reading copes with what older versions lack.
-            version => Ok(Some(Self {
-                conn,
-                path: path.into(),
-                version,
-            })),
-        }
+        let (conn, version) = connect_to_read(path).map_err(|e| e.of(path))?;
+        // Reading copes with what older versions lack.
+        Ok((version > 0).then(|| Self {
+            conn,
+            path: path.into(),
+            version,
+        }))
+    }
+
+    /// Errors of this work name the file.
+    fn named<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        work().map_err(|e| e.of(&self.path))
     }
 
     pub fn path(&self) -> &Path {
@@ -280,99 +308,108 @@ impl Db {
 
     /// The largest size this database may have.
     pub fn limit(&self) -> Result<u64> {
-        if self.version < WITH_SETTINGS {
-            return Ok(DEFAULT_MAX_BYTES);
-        }
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT value FROM settings WHERE name = 'max_bytes'")?;
-        let stored = stmt.query_map([], |r| r.get::<_, i64>(0))?.next();
-        Ok(stored
-            .transpose()?
-            .map_or(DEFAULT_MAX_BYTES, i64::unsigned_abs))
+        self.named(|| {
+            if self.version < WITH_SETTINGS {
+                return Ok(DEFAULT_MAX_BYTES);
+            }
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT value FROM settings WHERE name = 'max_bytes'")?;
+            let stored = stmt.query_map([], |r| r.get::<_, i64>(0))?.next();
+            Ok(stored
+                .transpose()?
+                .map_or(DEFAULT_MAX_BYTES, i64::unsigned_abs))
+        })
     }
 
     /// Checks that started in the given range, both ends included, oldest first.
     pub fn range(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<Vec<Measurement>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT * FROM measurements WHERE started_at_ms BETWEEN ?1 AND ?2
-             ORDER BY started_at_ms, id",
-        )?;
-        let bounds = [from_ms.unwrap_or(i64::MIN), to_ms.unwrap_or(i64::MAX)];
-        let rows = stmt.query_map(bounds, read_measurement)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.named(|| {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT * FROM measurements WHERE started_at_ms BETWEEN ?1 AND ?2
+                 ORDER BY started_at_ms, id",
+            )?;
+            let bounds = [from_ms.unwrap_or(i64::MIN), to_ms.unwrap_or(i64::MAX)];
+            let rows = stmt.query_map(bounds, read_measurement)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// `None` when there is no check with this id.
     pub fn samples(&self, id: i64) -> Result<Option<ApiSamples>> {
-        let known: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM measurements WHERE id = ?1)",
-            [id],
-            |r| r.get(0),
-        )?;
-        if !known {
-            return Ok(None);
-        }
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT phase, t_ms, mbps FROM samples WHERE measurement_id = ?1 ORDER BY phase, t_ms",
-        )?;
-        let samples = stmt.query_map([id], |r| {
-            Ok(ThroughputSample {
-                phase: match r.get(0)? {
-                    0 => Phase::Download,
-                    _ => Phase::Upload,
-                },
-                t_ms: r.get(1)?,
-                mbps: r.get(2)?,
-            })
-        })?;
-        let samples = samples.collect::<rusqlite::Result<_>>()?;
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT point, t_ms, rtt_ms FROM ping_samples WHERE measurement_id = ?1
-             ORDER BY point, t_ms",
-        )?;
-        let pings = stmt.query_map([id], |r| {
-            Ok(PingSample {
-                point: match r.get(0)? {
-                    0 => PingPoint::Gateway,
-                    1 => PingPoint::IspHop,
-                    _ => PingPoint::Server,
-                },
-                t_ms: r.get(1)?,
-                rtt_ms: r.get(2)?,
-            })
-        })?;
-        let pings = pings.collect::<rusqlite::Result<_>>()?;
-        Ok(Some(ApiSamples { samples, pings }))
+        self.named(|| {
+            let known: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM measurements WHERE id = ?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Ok(None);
+            }
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT phase, t_ms, mbps FROM samples WHERE measurement_id = ?1 ORDER BY phase, t_ms",
+            )?;
+            let samples = stmt.query_map([id], |r| {
+                Ok(ThroughputSample {
+                    phase: match r.get(0)? {
+                        0 => Phase::Download,
+                        _ => Phase::Upload,
+                    },
+                    t_ms: r.get(1)?,
+                    mbps: r.get(2)?,
+                })
+            })?;
+            let samples = samples.collect::<rusqlite::Result<_>>()?;
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT point, t_ms, rtt_ms FROM ping_samples WHERE measurement_id = ?1
+                 ORDER BY point, t_ms",
+            )?;
+            let pings = stmt.query_map([id], |r| {
+                Ok(PingSample {
+                    point: match r.get(0)? {
+                        0 => PingPoint::Gateway,
+                        1 => PingPoint::IspHop,
+                        _ => PingPoint::Server,
+                    },
+                    t_ms: r.get(1)?,
+                    rtt_ms: r.get(2)?,
+                })
+            })?;
+            let pings = pings.collect::<rusqlite::Result<_>>()?;
+            Ok(Some(ApiSamples { samples, pings }))
+        })
     }
 
     /// Buckets and outages of the every-minute watch. Both ends are included.
     pub fn pulses(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<ApiPulses> {
-        let bounds = [from_ms.unwrap_or(i64::MIN), to_ms.unwrap_or(i64::MAX)];
-        // Two queries, because only a lone MIN or MAX is answered from the key directly.
-        let edge = |function: &str| -> rusqlite::Result<Option<i64>> {
-            let sql = format!("SELECT {function}(at_ms) FROM pulses WHERE at_ms BETWEEN ?1 AND ?2");
-            self.conn.query_row(&sql, bounds, |r| r.get(0))
-        };
-        let (Some(first), Some(last)) = (edge("MIN")?, edge("MAX")?) else {
-            return Ok(no_pulses());
-        };
-        let mut summary = PulseSummary::new(first, last, self.gateway_answers(first, last)?);
-        for pulse in self.lost_before(first)?.iter().rev() {
-            summary.push_outside(pulse);
-        }
-        self.each_pulse("BETWEEN ?1 AND ?2 ORDER BY at_ms", [first, last], |pulse| {
-            summary.push(&pulse);
-            true
-        })?;
-        if summary.ends_lost() {
-            self.each_pulse(
-                "> ?1 AND at_ms <= ?2 ORDER BY at_ms",
-                [last, i64::MAX],
-                |pulse| summary.push_outside(&pulse),
-            )?;
-        }
-        Ok(summary.finish())
+        self.named(|| {
+            let bounds = [from_ms.unwrap_or(i64::MIN), to_ms.unwrap_or(i64::MAX)];
+            // Two queries, because only a lone MIN or MAX is answered from the key directly.
+            let edge = |function: &str| -> rusqlite::Result<Option<i64>> {
+                let sql =
+                    format!("SELECT {function}(at_ms) FROM pulses WHERE at_ms BETWEEN ?1 AND ?2");
+                self.conn.query_row(&sql, bounds, |r| r.get(0))
+            };
+            let (Some(first), Some(last)) = (edge("MIN")?, edge("MAX")?) else {
+                return Ok(no_pulses());
+            };
+            let mut summary = PulseSummary::new(first, last, self.gateway_answers(first, last)?);
+            for pulse in self.lost_before(first)?.iter().rev() {
+                summary.push_outside(pulse);
+            }
+            self.each_pulse("BETWEEN ?1 AND ?2 ORDER BY at_ms", [first, last], |pulse| {
+                summary.push(&pulse);
+                true
+            })?;
+            if summary.ends_lost() {
+                self.each_pulse(
+                    "> ?1 AND at_ms <= ?2 ORDER BY at_ms",
+                    [last, i64::MAX],
+                    |pulse| summary.push_outside(&pulse),
+                )?;
+            }
+            Ok(summary.finish())
+        })
     }
 
     /// The pulses right before this one, newest first, as long as they can belong to the
@@ -430,54 +467,64 @@ impl Db {
 
     /// Whether the router answered any ping in this time or up to a day around it.
     pub fn gateway_answers(&self, from_ms: i64, to_ms: i64) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pulses WHERE at_ms BETWEEN ?1 AND ?2 AND gateway >= 0)",
-            [from_ms.saturating_sub(DAY_MS), to_ms.saturating_add(DAY_MS)],
-            |r| r.get(0),
-        )?)
+        self.named(|| {
+            Ok(self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pulses WHERE at_ms BETWEEN ?1 AND ?2 AND gateway >= 0)",
+                [from_ms.saturating_sub(DAY_MS), to_ms.saturating_add(DAY_MS)],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     /// Checks that began but were never stored, oldest first.
     pub fn interrupted(&self) -> Result<Vec<i64>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT at_ms FROM started ORDER BY at_ms")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.named(|| {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT at_ms FROM started ORDER BY at_ms")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// Start times of all checks, also of unfinished ones, from `from_ms` on, oldest first.
     pub fn starts_since(&self, from_ms: i64) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT started_at_ms FROM measurements WHERE started_at_ms >= ?1
-             UNION SELECT at_ms FROM started WHERE at_ms >= ?1 ORDER BY 1",
-        )?;
-        let rows = stmt.query_map([from_ms], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.named(|| {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT started_at_ms FROM measurements WHERE started_at_ms >= ?1
+                 UNION SELECT at_ms FROM started WHERE at_ms >= ?1 ORDER BY 1",
+            )?;
+            let rows = stmt.query_map([from_ms], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub fn info(&self) -> Result<Info> {
-        let (count, first_ms, last_ms) = self.conn.query_row(
-            "SELECT COUNT(*), MIN(started_at_ms), MAX(started_at_ms) FROM measurements",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        Ok(Info {
-            size_bytes: self.size()?,
-            count: count.unsigned_abs(),
-            first_ms,
-            last_ms,
-            max_bytes: self.limit()?,
+        self.named(|| {
+            let (count, first_ms, last_ms) = self.conn.query_row(
+                "SELECT COUNT(*), MIN(started_at_ms), MAX(started_at_ms) FROM measurements",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            Ok(Info {
+                size_bytes: self.size()?,
+                count: count.unsigned_abs(),
+                first_ms,
+                last_ms,
+                max_bytes: self.limit()?,
+            })
         })
     }
 
     /// The newest check.
     pub fn last(&self) -> Result<Option<Measurement>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT * FROM measurements ORDER BY started_at_ms DESC, id DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map([], read_measurement)?;
-        Ok(rows.next().transpose()?)
+        self.named(|| {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT * FROM measurements ORDER BY started_at_ms DESC, id DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([], read_measurement)?;
+            Ok(rows.next().transpose()?)
+        })
     }
 
     /// Main file plus write-ahead log.
@@ -539,13 +586,21 @@ impl Store {
     /// Opens the database, creates it if there is none, or updates its format. A given
     /// size limit is stored in it; without one, the stored limit stays.
     pub fn open(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
-        Self::open_checked(path, max_bytes).map_err(|e| e.of(path))
+        Self::open_checked(path, max_bytes).map_err(|e| match e.of(path) {
+            // The other errors say it themselves. Look again: the update may be done already.
+            e @ (StoreError::Sqlite { .. } | StoreError::Io(..))
+                if Self::is_older(path).unwrap_or(false) =>
+            {
+                StoreError::NotUpdated(Box::new(e))
+            }
+            e => e,
+        })
     }
 
     /// An error when a newer program has changed the format since this one opened the file. To
     /// be asked under the lock, before anything is written.
     pub fn still_fits(&self) -> Result<()> {
-        schema_version(&self.conn, &self.path).map(|_| ())
+        self.named(|| schema_version(&self.conn, &self.path).map(|_| ()))
     }
 
     fn open_checked(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
@@ -587,10 +642,12 @@ impl Store {
 
     /// The largest size this database may have, from now on and for every program.
     pub fn set_limit(&self, max_bytes: u64) -> Result<()> {
-        let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
-        let sql = "INSERT OR REPLACE INTO settings (name, value) VALUES ('max_bytes', ?1)";
-        self.conn.execute(sql, [max_bytes])?;
-        Ok(())
+        self.named(|| {
+            let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            let sql = "INSERT OR REPLACE INTO settings (name, value) VALUES ('max_bytes', ?1)";
+            self.conn.execute(sql, [max_bytes])?;
+            Ok(())
+        })
     }
 
     /// Stores one check, then keeps the file below the size limit.
@@ -601,8 +658,7 @@ impl Store {
     /// Writes down that a check begins, so that a crash during the check leaves a trace.
     pub fn begin_check(&mut self, at_ms: i64) -> Result<()> {
         let sql = "INSERT OR IGNORE INTO started (at_ms) VALUES (?1)";
-        self.db.conn.execute(sql, [at_ms])?;
-        Ok(())
+        self.named(|| Ok(self.conn.execute(sql, [at_ms]).map(|_| ())?))
     }
 
     /// Stores the check that began at this time.
@@ -612,7 +668,7 @@ impl Store {
 
     /// Wait only this long for other programs.
     pub fn set_patience(&self, time: Duration) -> Result<()> {
-        Ok(self.conn.busy_timeout(time)?)
+        self.named(|| Ok(self.conn.busy_timeout(time)?))
     }
 
     /// Stores all checks in one transaction, or none.
@@ -621,6 +677,12 @@ impl Store {
     }
 
     fn insert_and_finish(&mut self, outcomes: &[Outcome], began: Option<i64>) -> Result<Cleanup> {
+        self.write_checks(outcomes, began)
+            .map_err(|e| e.of(&self.path))?;
+        Ok(self.clean_up())
+    }
+
+    fn write_checks(&mut self, outcomes: &[Outcome], began: Option<i64>) -> Result<()> {
         let tx = self
             .db
             .conn
@@ -629,12 +691,20 @@ impl Store {
             insert_one(&tx, outcome)?;
         }
         tx.execute("DELETE FROM started WHERE at_ms = ?1", [began])?;
-        tx.commit()?;
-        Ok(self.clean_up())
+        Ok(tx.commit()?)
     }
 
     /// Stores pulses. Looks at the size limit only from time to time.
     pub fn insert_pulses(&mut self, pulses: &[Pulse]) -> Result<Cleanup> {
+        self.write_pulses(pulses).map_err(|e| e.of(&self.path))?;
+        self.pulses_since_size_check += pulses.len();
+        if self.pulses_since_size_check < PULSES_PER_SIZE_CHECK {
+            return Ok(Cleanup::default());
+        }
+        Ok(self.clean_up())
+    }
+
+    fn write_pulses(&mut self, pulses: &[Pulse]) -> Result<()> {
         let tx = self
             .db
             .conn
@@ -660,12 +730,7 @@ impl Store {
                 ])?;
             }
         }
-        tx.commit()?;
-        self.pulses_since_size_check += pulses.len();
-        if self.pulses_since_size_check < PULSES_PER_SIZE_CHECK {
-            return Ok(Cleanup::default());
-        }
-        Ok(self.clean_up())
+        Ok(tx.commit()?)
     }
 
     /// The new data is safe already, so a problem here is only worth a warning.
@@ -673,6 +738,7 @@ impl Store {
         self.pulses_since_size_check = 0;
         let mut cleanup = Cleanup::default();
         if let Err(e) = self.enforce_limit(&mut cleanup) {
+            let e = e.of(&self.path);
             cleanup.warning = Some(format!("could not reduce the database size: {e}"));
         }
         cleanup
@@ -816,6 +882,33 @@ fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
+}
+
+/// Opens the file read-only and returns its format version as well.
+fn connect_to_read(path: &Path) -> Result<(Connection, i64)> {
+    let open = |name: &Path, flags| -> Result<_> {
+        let conn = connect(name, OpenFlags::SQLITE_OPEN_READ_ONLY | flags)?;
+        let version = schema_version(&conn, path)?;
+        Ok((conn, version))
+    };
+    match open(path, OpenFlags::empty()) {
+        // There is no write-ahead log, and the folder does not allow a new one. So the file
+        // holds everything, and SQLite reads it when told that nobody changes it meanwhile.
+        Err(StoreError::Sqlite { error, .. })
+            if error.sqlite_extended_error_code() == Some(ffi::SQLITE_READONLY_DIRECTORY) =>
+        {
+            open(&unchanging(path), OpenFlags::SQLITE_OPEN_URI)
+        }
+        opened => opened,
+    }
+}
+
+/// The address of a file that nobody changes. Every byte is written as a number, because some
+/// signs have a meaning there, and because the name need not be UTF-8.
+fn unchanging(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes().iter();
+    let name: Vec<String> = bytes.map(|b| format!("%{b:02x}")).collect();
+    format!("file:{}?immutable=1", name.concat()).into()
 }
 
 /// The format version; 0 for a file without content. An error if the file is not ours.
@@ -1598,7 +1691,7 @@ mod tests {
         let reader = Db::open_read_only(&path).unwrap().unwrap();
         let error = reader.range(None, None).err().unwrap().to_string();
         assert!(
-            error.contains("is damaged") && error.contains("move the file"),
+            error.contains("is damaged") && error.contains(&format!("move {}", path.display())),
             "{error}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -1926,6 +2019,208 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let error = Store::is_older(&path).unwrap_err().to_string();
         assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    const UNTOUCHED: &str = "left as it is";
+
+    #[test]
+    fn a_failed_update_says_that_the_file_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let conn = released_file(&path, 1);
+        // The second step wants to create this table.
+        conn.execute_batch("CREATE TABLE settings (x)").unwrap();
+        let before = values(&conn);
+        let error = Store::open(&path, None).err().unwrap().to_string();
+        assert!(error.contains("settings already exists"), "{error}");
+        assert_eq!(error.matches(UNTOUCHED).count(), 1, "{error}");
+        assert_eq!(error.matches(path.to_str().unwrap()).count(), 1, "{error}");
+        assert_eq!(values(&conn), before);
+        assert_eq!(names(dir.path()), ["a.db"]);
+    }
+
+    #[test]
+    fn a_failed_copy_says_that_the_file_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        drop(released_file(&path, 1));
+        // A folder has the name of the unfinished copy.
+        std::fs::create_dir(beside(&path, ".part")).unwrap();
+        let error = Store::open(&path, None).err().unwrap().to_string();
+        assert!(error.contains("a.db.part: "), "{error}");
+        assert_eq!(error.matches(UNTOUCHED).count(), 1, "{error}");
+        assert!(Store::is_older(&path).unwrap());
+    }
+
+    #[test]
+    fn a_file_without_write_permission_is_not_updated_and_told_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let conn = released_file(&path, 1);
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(conn);
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o400)).unwrap();
+        // Nothing is forbidden to root.
+        if std::fs::File::options().write(true).open(&path).is_err() {
+            let error = told(Store::open(&path, None));
+            assert!(error.contains("a.db: database error: "), "{error}");
+            assert_eq!(error.matches(UNTOUCHED).count(), 1, "{error}");
+            assert_eq!(names(dir.path()), ["a.db"]);
+        }
+    }
+
+    #[test]
+    fn an_error_after_the_update_does_not_say_that_the_file_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        released_file(&path, 2)
+            .execute_batch(
+                "CREATE TRIGGER broken BEFORE INSERT ON settings
+                    BEGIN SELECT RAISE(ABORT, 'broken'); END",
+            )
+            .unwrap();
+        // The first try updates the file, the second one finds the new format.
+        for _ in 0..2 {
+            let error = Store::open(&path, SMALL).err().unwrap().to_string();
+            assert!(
+                error.contains("broken") && !error.contains(UNTOUCHED),
+                "{error}"
+            );
+            assert!(!Store::is_older(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_of_an_older_version_is_told_once_to_be_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let conn = released_file(&path, 1);
+        for at_ms in 0..200 {
+            insert_old(&conn, at_ms, None, None);
+        }
+        drop(conn);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Behind the first pages: the format and the list of the tables stay readable.
+        let end = bytes.len() - 4_096;
+        bytes[end..].fill(0x5a);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(Store::is_older(&path).unwrap());
+        let error = Store::open(&path, None).err().unwrap().to_string();
+        assert!(error.contains("is damaged"), "{error}");
+        assert_eq!(error.matches(UNTOUCHED).count(), 1, "{error}");
+    }
+
+    #[test]
+    fn errors_of_sqlite_name_the_file_once() {
+        let (dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("DROP TABLE settings").unwrap();
+        // The check is stored, but the size limit cannot be read.
+        let warning = store.insert(&full(1)).unwrap().warning.unwrap();
+        other
+            .execute_batch(
+                "DROP TABLE samples; DROP TABLE ping_samples; DROP TABLE measurements;
+                 DROP TABLE started; DROP TABLE pulses;",
+            )
+            .unwrap();
+        let folder = dir.path();
+        // A link to nowhere: the file cannot be created.
+        let link = folder.join("link.db");
+        std::os::unix::fs::symlink(folder.join("no/such/a.db"), &link).unwrap();
+        let errors = [
+            ("clean_up", &path, warning),
+            ("limit", &path, told(store.limit())),
+            ("range", &path, told(store.range(None, None))),
+            ("samples", &path, told(store.samples(1))),
+            ("pulses", &path, told(store.pulses(None, None))),
+            ("gateway", &path, told(store.gateway_answers(0, 1))),
+            ("interrupted", &path, told(store.interrupted())),
+            ("starts", &path, told(store.starts_since(0))),
+            ("info", &path, told(store.info())),
+            ("last", &path, told(store.last())),
+            ("set_limit", &path, told(store.set_limit(1))),
+            ("begin", &path, told(store.begin_check(1))),
+            ("finish", &path, told(store.finish_check(1, &full(1)))),
+            ("insert", &path, told(store.insert(&full(1)))),
+            (
+                "insert_pulses",
+                &path,
+                told(store.insert_pulses(&[pulse(1)])),
+            ),
+            // Here the library names the file, too.
+            ("create", &link, told(Store::open(&link, None))),
+            (
+                "read a folder",
+                &folder.into(),
+                told(Db::open_read_only(folder)),
+            ),
+            (
+                "open a folder",
+                &folder.into(),
+                told(Store::open(folder, None)),
+            ),
+        ];
+        for (task, path, error) in errors {
+            let named = error.matches(path.to_str().unwrap()).count();
+            assert_eq!(named, 1, "{task}: {error}");
+            assert!(error.contains("database error"), "{task}: {error}");
+            assert!(!error.contains(UNTOUCHED), "{task}: {error}");
+        }
+    }
+
+    fn told<T>(result: Result<T>) -> String {
+        result.err().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_folder_without_write_permission_can_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rights = |mode| {
+            std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        // Signs with a meaning in addresses, and a byte that is not UTF-8.
+        let name = std::ffi::OsStr::from_bytes(b"100%41 ?a=b#\xe9\x1b.db");
+        let path = dir.path().join(name);
+        Store::open(&path, NO_LIMIT)
+            .unwrap()
+            .insert(&full(1))
+            .unwrap();
+        rights(0o500);
+        let count = Db::open_read_only(&path).map(|db| db.unwrap().info().unwrap().count);
+        rights(0o700);
+        assert_eq!(count.unwrap(), 1);
+    }
+
+    #[test]
+    fn checks_in_the_log_are_never_left_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        assert!(store.checkpoint().unwrap());
+        store.insert(&full(1)).unwrap();
+        // As a backup of a running collector has it: the check is only in the log.
+        let folder = dir.path().join("backup");
+        std::fs::create_dir(&folder).unwrap();
+        let copy = folder.join("a.db");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(beside(&path, "-wal"), beside(&copy, "-wal")).unwrap();
+        // The log lies beside the file, not beside the link.
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&copy, &link).unwrap();
+        let rights = |mode| {
+            std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        rights(0o500);
+        let count = Db::open_read_only(&link).map(|db| db.unwrap().info().unwrap().count);
+        rights(0o700);
+        // An error is fine, but not an old state. Root can read it.
+        match count {
+            Ok(count) => assert_eq!(count, 1),
+            Err(e) => assert!(e.to_string().contains("link.db: database error"), "{e}"),
+        }
     }
 
     #[test]

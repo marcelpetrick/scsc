@@ -306,7 +306,7 @@ fn status(db_path: &Path) -> Outcome {
     let Some(db) = Db::open_read_only(db_path)? else {
         print(&format!(
             "No data yet ({path}).\n\nNext steps:\n{}",
-            next_steps(false)
+            next_steps(true)
         ));
         return Ok(());
     };
@@ -329,22 +329,28 @@ fn status(db_path: &Path) -> Outcome {
     for outage in &watch.outages {
         text += &format!("  {}\n", report::outage(outage));
     }
-    let running = CollectorLock::acquire(db_path)?.is_none();
-    text += match running {
-        true => "\nThe collector is running.\n",
-        false => "\nThe collector is not running.\n",
+    let running = CollectorLock::acquire(db_path).map(|lock| lock.is_none());
+    text += match &running {
+        Ok(true) => "\nThe collector is running.\n",
+        Ok(false) => "\nThe collector is not running.\n",
+        Err(e) => {
+            report::warn(&format!("cannot see whether the collector is running: {e}"));
+            "\nIt is not known whether the collector is running.\n"
+        }
     };
-    print(&format!("{text}\nNext steps:\n{}", next_steps(running)));
+    let steps = next_steps(matches!(running, Ok(false)));
+    print(&format!("{text}\nNext steps:\n{steps}"));
     Ok(())
 }
 
-fn next_steps(running: bool) -> &'static str {
-    if running {
-        "  scsc serve --open      show the dashboard (not needed with `run --serve`)\n"
-    } else {
+/// `stopped` only when it is certain that no collector is running.
+fn next_steps(stopped: bool) -> &'static str {
+    if stopped {
         "  scsc once              do one check now
   scsc run --serve       collect every hour and serve the dashboard
   scsc serve --open      only show the dashboard\n"
+    } else {
+        "  scsc serve --open      show the dashboard (not needed with `run --serve`)\n"
     }
 }
 
