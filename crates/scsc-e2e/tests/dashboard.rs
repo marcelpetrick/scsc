@@ -629,6 +629,125 @@ fn the_page_survives_a_stop_of_the_server() {
     page.wait_pulses();
 }
 
+/// Sets a contract of 1000 Mbit/s for all connections, so that each one that is named has it.
+fn set_contract(page: &mut Page) {
+    page.click("settings-open");
+    page.enter("s-down", "1000");
+    tick_all(page, "s-for");
+    page.click("settings-save");
+    page.wait_text("reference", "contract");
+}
+
+// REQ-012
+#[test]
+fn a_filter_and_a_setting_reach_the_other_window() {
+    let scsc = Scsc::with_demo();
+    let checks = scsc.checks();
+    let mut page = Page::open(&scsc.url());
+    // The number of all checks does not move with the clock.
+    page.click("range-all");
+    // Until these pings are there, the page may still move under a click.
+    page.wait_watched(60);
+    page.open_tab();
+    page.wait_watched(60);
+    wait_count(&mut page, checks.len());
+    assert!(!page.text("reference").contains("contract"));
+    // A loaded page would forget this.
+    page.eval("window.sameVisit = true");
+
+    page.show_tab(0);
+    page.choose("f-conn", "Cable");
+    page.show_tab(1);
+    let cable = checks.iter().filter(|m| m.conn_type == ConnType::Ethernet);
+    wait_count(&mut page, cable.count());
+    let chosen = page.eval("document.getElementById('f-conn').selectedOptions[0].label");
+    assert_eq!(chosen, "Cable");
+
+    page.show_tab(0);
+    set_contract(&mut page);
+    page.show_tab(1);
+    page.wait_text("reference", "contract");
+    assert_eq!(page.eval("window.sameVisit"), true, "no reload");
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn each_window_keeps_its_view_and_its_page_of_the_table() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("range-all");
+    // Until these pings are there, the page may still move under a click.
+    page.wait_watched(60);
+    page.open_tab();
+    page.wait_watched(60);
+    page.click("tab-checks");
+    page.click("page-next");
+    page.click("page-next");
+    page.wait_text("page", "Page 3 of ");
+    let first_row = "document.querySelector('[data-testid=row]').dataset.id";
+    let row = page.eval(first_row);
+
+    // The first window stores another view and then a setting, which the second one takes over.
+    page.show_tab(0);
+    page.click("tab-jitter");
+    set_contract(&mut page);
+    page.show_tab(1);
+    page.wait_text("reference", "contract");
+    assert!(page.visible("rows"), "the second window shows the table");
+    let place = page.text("page");
+    assert!(place.starts_with("Page 3 of "), "{place}");
+    assert_eq!(page.eval(first_row), row);
+
+    page.show_tab(0);
+    assert!(page.visible("jitter-panel"), "the first one its own view");
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn a_refresh_does_not_move_the_page() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open_sized(&scsc.url(), 1440, 600);
+    // Days that are over: no text above the table can change its height with the clock.
+    let days = page.eval(
+        "[20, 5].map(ago => { const d = new Date(); d.setDate(d.getDate() - ago); \
+         return d.toLocaleDateString('sv'); })",
+    );
+    let day = |i: usize| days[i].as_str().expect("a date").to_string();
+    // The end first, so that the time only grows until the last answer (see `wait_watched`).
+    page.enter("to", &day(1));
+    page.enter("from", &day(0));
+    page.wait_watched(16);
+    page.click("tab-checks");
+
+    // The head of the table is built again with each refresh and then gets its focus back.
+    let head = "document.querySelector('[data-column=\"0\"]')";
+    let focused = "document.activeElement.dataset.column ?? 'none'";
+    for (focus, column) in [
+        ("document.activeElement.blur()".to_string(), "none"),
+        (format!("{head}.focus()"), "0"),
+    ] {
+        page.eval(&focus);
+        page.scroll_to("page-next");
+        let above = page.eval(&format!("{head}.getBoundingClientRect().bottom < 0"));
+        assert_eq!(above, true, "the head is out of sight");
+        assert_eq!(page.eval(focused), column);
+        let before = page.eval("window.scrollY");
+
+        // The page looks once a minute. A minute later it also shows another time.
+        let updated = page.text("updated");
+        page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
+        let later =
+            format!("document.querySelector('[data-testid=updated]').textContent !== {updated:?}");
+        page.wait("a refresh", &later);
+        page.frame();
+        assert_eq!(page.eval("window.scrollY"), before, "focus: {column}");
+        assert_eq!(page.eval(focused), column, "the focus stays");
+    }
+    page.assert_clean();
+}
+
 // REQ-012
 #[test]
 fn an_empty_database_says_what_to_do() {
@@ -651,8 +770,12 @@ fn the_watch_sees_errors_and_foreign_requests() {
     page.eval("document.body.setAttribute('style', 'color: red')");
     page.eval("fetch('http://example.invalid/x').catch(() => 0)");
     page.eval("fetch('/api/nothing').then(() => 0)");
+    page.open_tab();
+    page.eval("console.error('the other tab')");
+    page.show_tab(0);
     let seen = page.problems().join("\n");
-    for part in ["a test", "style-src", "example.invalid", "404"] {
+    let parts = ["a test", "style-src", "example.invalid", "404"];
+    for part in parts.into_iter().chain(["the other tab"]) {
         assert!(seen.contains(part), "{part}: {seen}");
     }
 }

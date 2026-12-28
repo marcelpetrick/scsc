@@ -12,6 +12,8 @@ use crate::browser::Browser;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 const SHIFT: u32 = 8;
+const WIDTH: u32 = 1440;
+const HEIGHT: u32 = 1000;
 
 pub struct Page {
     browser: Browser,
@@ -38,7 +40,7 @@ fn element(id: &str) -> String {
 impl Page {
     /// Opens the page and waits until it shows checks, or that there are none.
     pub fn open(url: &str) -> Self {
-        Self::open_sized(url, 1440, 1000)
+        Self::open_sized(url, WIDTH, HEIGHT)
     }
 
     pub fn open_sized(url: &str, width: u32, height: u32) -> Self {
@@ -49,6 +51,21 @@ impl Page {
         page.size(width, height);
         page.go();
         page
+    }
+
+    /// Opens the page a second time in the same browser, as a user does with two windows. All
+    /// that follows happens there, until `show_tab`.
+    pub fn open_tab(&mut self) {
+        self.browser.open_tab();
+        self.size(WIDTH, HEIGHT);
+        self.go();
+    }
+
+    /// Goes to another tab without loading it again. 0 is the first one.
+    pub fn show_tab(&mut self, number: usize) {
+        self.browser.show_tab(number);
+        let front = "document.visibilityState === 'visible'";
+        self.wait(&format!("tab {number} in front"), front);
     }
 
     /// Loads the page again. What the browser remembers stays.
@@ -373,9 +390,10 @@ impl Page {
         BASE64.decode(data.as_bytes()).expect("base64")
     }
 
-    /// Errors on the console, broken rules of the content policy, and requests to others.
+    /// Errors on the console, broken rules of the content policy, and requests to others, from
+    /// all tabs.
     pub fn problems(&mut self) -> Vec<String> {
-        self.eval("true");
+        self.browser.collect();
         let b = &self.browser;
         let logged = b.events("Runtime.consoleAPICalled");
         let logged = logged

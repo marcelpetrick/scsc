@@ -36,6 +36,9 @@ pub struct Browser {
     child: Child,
     socket: WebSocket<TcpStream>,
     last_id: u64,
+    /// Sessions of all tabs, in the order in which they were opened.
+    tabs: Vec<String>,
+    /// The tab that gets the commands. `None`: the browser itself.
     session: Option<String>,
     events: Vec<Value>,
     folder: TempDir,
@@ -83,28 +86,51 @@ impl Browser {
             child,
             socket,
             last_id: 0,
+            tabs: Vec::new(),
             session: None,
             events: Vec::new(),
             folder,
         };
         browser.open_tab();
-        Ok(browser)
-    }
-
-    fn open_tab(&mut self) {
-        let target = self.call("Target.createTarget", json!({"url": "about:blank"}));
-        let attach = json!({"targetId": target["targetId"], "flatten": true});
-        let session = self.call("Target.attachToTarget", attach);
-        self.session = session["sessionId"].as_str().map(str::to_string);
-        for domain in ["Page", "Runtime", "Log", "Network"] {
-            self.call(&format!("{domain}.enable"), json!({}));
-        }
-        let folder = self.downloads();
+        let folder = browser.downloads();
         std::fs::create_dir(&folder).expect("a folder for downloads");
         let rule = json!({
             "behavior": "allow", "downloadPath": folder, "eventsEnabled": true
         });
-        self.call("Browser.setDownloadBehavior", rule);
+        browser.call("Browser.setDownloadBehavior", rule);
+        Ok(browser)
+    }
+
+    /// Opens an empty tab in the same profile. It comes to the front and gets the commands.
+    pub fn open_tab(&mut self) {
+        // A tab may not open others, only the browser may.
+        self.session = None;
+        let target = self.call("Target.createTarget", json!({"url": "about:blank"}));
+        let attach = json!({"targetId": target["targetId"], "flatten": true});
+        let session = self.call("Target.attachToTarget", attach);
+        let session = session["sessionId"].as_str().expect("a session");
+        self.tabs.push(session.to_string());
+        self.show_tab(self.tabs.len() - 1);
+        for domain in ["Page", "Runtime", "Log", "Network"] {
+            self.call(&format!("{domain}.enable"), json!({}));
+        }
+    }
+
+    /// Brings a tab to the front and sends it the commands from now on. 0 is the first one.
+    /// A tab behind another one draws no frames, so nobody may wait for them there.
+    pub fn show_tab(&mut self, number: usize) {
+        self.session = Some(self.tabs[number].clone());
+        self.call("Page.bringToFront", json!({}));
+    }
+
+    /// Fetches the events that all tabs have reported so far.
+    pub fn collect(&mut self) {
+        let front = self.session.clone();
+        for tab in self.tabs.clone() {
+            self.session = Some(tab);
+            self.call("Runtime.evaluate", json!({"expression": "true"}));
+        }
+        self.session = front;
     }
 
     pub fn downloads(&self) -> std::path::PathBuf {
@@ -144,7 +170,7 @@ impl Browser {
         panic!("{method}: no answer from the browser");
     }
 
-    /// All events so far with this name, as their parameters.
+    /// All events so far with this name, from all tabs, as their parameters.
     pub fn events<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Value> {
         self.events
             .iter()
