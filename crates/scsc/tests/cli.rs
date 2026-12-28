@@ -196,6 +196,26 @@ fn demo_that_fails_leaves_no_file() {
 }
 
 #[test]
+fn demo_that_is_stopped_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("demo.db");
+    let child = scsc(&["demo", db.to_str().unwrap()])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let running = Running(child);
+    let begin = Instant::now();
+    while !db.exists() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "no file");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let status = running.end("-INT");
+    assert_eq!(status.code(), Some(1), "{status}");
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
 fn paths_do_not_control_the_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("my\x1b[2J.db");

@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use jiff::tz::TimeZone;
@@ -172,7 +173,7 @@ fn run(cli: Cli, engine: Engine) -> Outcome {
         Task::Once { no_store, check } => once(&db()?, !no_store, &check, engine),
         Task::Serve { port, open } => serve(db()?, port, open),
         Task::Status => status(&db()?),
-        Task::Demo { file } => write_demo(&file),
+        Task::Demo { file } => write_demo(&file, &*stop_on_signal()?),
     }
 }
 
@@ -264,7 +265,7 @@ fn serve(db: PathBuf, port: u16, open: bool) -> Outcome {
     if open {
         open_browser(dashboard.url());
     }
-    while !stop.wait(std::time::Duration::from_secs(3_600)) {}
+    while !stop.wait(Duration::from_secs(3_600)) {}
     dashboard.stop();
     Ok(())
 }
@@ -320,7 +321,7 @@ fn next_steps(running: bool) -> &'static str {
     }
 }
 
-fn write_demo(file: &Path) -> Outcome {
+fn write_demo(file: &Path, stop: &Stop) -> Outcome {
     // Creating it here is the check: nothing can come in between.
     if let Err(e) = fs::File::create_new(file) {
         return Err(match e.kind() {
@@ -329,7 +330,7 @@ fn write_demo(file: &Path) -> Outcome {
         }
         .into());
     }
-    let filled = fill_demo(file);
+    let filled = fill_demo(file, stop);
     if filled.is_err() {
         // It is ours and of no use, and the next try needs the name.
         let _ = fs::remove_file(file);
@@ -337,11 +338,18 @@ fn write_demo(file: &Path) -> Outcome {
     filled
 }
 
-fn fill_demo(file: &Path) -> Outcome {
+fn fill_demo(file: &Path, stop: &Stop) -> Outcome {
+    let go_on = || match stop.wait(Duration::ZERO) {
+        true => Err("stopped: no demo data written"),
+        false => Ok(()),
+    };
     let demo = demo::generate(now_ms(), &TimeZone::system(), DEMO_SEED);
+    go_on()?;
     let mut store = Store::open(file, None)?;
     store.insert_all(&demo.checks)?;
+    go_on()?;
     store.insert_pulses(&demo.pulses)?;
+    go_on()?;
     print(&format!(
         "Wrote {} made-up checks. To see them: scsc serve --open --db {}\n",
         demo.checks.len(),
@@ -482,7 +490,7 @@ mod tests {
     fn size_limit_is_kept_in_the_database() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("a.db");
-        write_demo(&db).unwrap();
+        write_demo(&db, &Stop::default()).unwrap();
         // One check more each time; returns the number of checks after it.
         let once = |options: &str| {
             let line = format!("scsc once --db {}{options}", db.display());
