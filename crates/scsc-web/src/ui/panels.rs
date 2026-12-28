@@ -28,6 +28,7 @@ pub fn render(app: &mut App) {
     controls(app);
     show("nomatch", app.shown.is_empty());
     show("results", !app.shown.is_empty());
+    show("tiles", !app.shown.is_empty());
     headline(app);
     since_the_beginning(app);
     tabs(app);

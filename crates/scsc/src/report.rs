@@ -192,7 +192,7 @@ pub fn totals(t: &Totals) -> String {
             (1e6, "MB")
         };
         let amount = bytes as f64 / unit;
-        format!("{amount:.1} {name}, only for the checks of SCSC")
+        format!("{amount:.1} {name}, only for the checks of SCSC, without failed transfers")
     };
     lines(&[
         ("Since", local_time(since)),
@@ -327,8 +327,8 @@ mod tests {
         };
         let wanted = format!(
             "  Since       {}\n  Checks      11\n  \
-             Download    999.9 MB, only for the checks of SCSC\n  \
-             Upload      20.5 GB, only for the checks of SCSC\n  \
+             Download    999.9 MB, only for the checks of SCSC, without failed transfers\n  \
+             Upload      20.5 GB, only for the checks of SCSC, without failed transfers\n  \
              Pings       22 sent, 3 without a reply\n  \
              Watched     44 minutes\n",
             local_time(0)

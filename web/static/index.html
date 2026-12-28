@@ -82,16 +82,16 @@
         <button type="button" id="nomatch-reset" data-testid="nomatch-reset">Reset the filters</button>
       </section>
 
+      <section id="tiles" class="tiles" data-testid="tiles" aria-label="Key numbers"></section>
+
+      <section id="totals" class="glass totals" data-testid="totals" aria-labelledby="totals-title" hidden>
+        <h2 id="totals-title">Since the beginning</h2>
+        <p id="totals-since" class="muted"></p>
+        <dl id="totals-numbers"></dl>
+        <p class="muted hint">Only the transfers of SCSC, not those of the whole computer. Transfers that failed are not counted. Filters do not change these numbers, and checks that were deleted at the size limit still count.</p>
+      </section>
+
       <div id="results">
-        <section id="tiles" class="tiles" data-testid="tiles" aria-label="Key numbers"></section>
-
-        <section id="totals" class="glass totals" data-testid="totals" aria-labelledby="totals-title" hidden>
-          <h2 id="totals-title">Since the beginning</h2>
-          <p id="totals-since" class="muted"></p>
-          <dl id="totals-numbers"></dl>
-          <p class="muted hint">Only the transfers of SCSC, not those of the whole computer. Filters do not change these numbers, and checks that were deleted at the size limit still count.</p>
-        </section>
-
         <section class="glass navigator" aria-label="Time axis">
           <div class="nav-row">
             <p id="readout" class="readout" data-testid="readout"></p>

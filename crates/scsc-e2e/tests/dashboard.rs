@@ -381,6 +381,12 @@ fn the_totals_ignore_the_filters_and_grow_with_new_data() {
     page.click("range-all");
     wait_count(&mut page, cable.count());
     assert_eq!(page.text("totals"), before);
+    // Also when no check is left.
+    page.enter("from", "2001-01-01");
+    page.enter("to", "2001-01-02");
+    page.wait_visible("nomatch", true);
+    assert!(!page.visible("tiles") && page.visible("totals"));
+    assert_eq!(page.text("totals"), before);
 
     // The page looks once a minute. Its clock goes ahead, so that the test need not wait.
     page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
@@ -718,12 +724,21 @@ fn dashes(page: &mut Page, canvas: &str) -> u64 {
 fn dashed_lines_connect_over_busy_times() {
     let scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
+    // Counts what is really drawn with the pattern of these lines.
+    page.before_load(
+        "window.dashed = 0; const draw = CanvasRenderingContext2D.prototype.stroke; \
+         CanvasRenderingContext2D.prototype.stroke = function (...a) { \
+         if (this.canvas.id === 'c-speed' && this.getLineDash().join() === '4,3') window.dashed++; \
+         return draw.apply(this, a); };",
+    );
+    page.go();
     let checks = scsc.checks();
     let busy = |m: &Measurement| m.under_load && m.download_mbps.is_some();
     assert!(checks.iter().any(busy), "the demo has busy times");
     let headline = page.text("headline");
     assert!(dashes(&mut page, "c-speed") > 0);
     page.wait_visible("key-dashed", true);
+    page.wait("dashed lines are drawn", "window.dashed > 0");
     // Colour means the server then.
     page.choose("color-by", "Download servers");
     page.wait_visible("key-dashed", false);

@@ -1051,5 +1051,5 @@ fn short_chart(id: &str, colors: &Colors, series: &[(&str, Timed)]) {
             ties: Vec::new(),
         });
     }
-    plot.series(&all, &w, top);
+    plot.clipped(0.0, || plot.series(&all, &w, top));
 }
