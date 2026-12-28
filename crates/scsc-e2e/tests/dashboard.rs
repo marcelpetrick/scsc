@@ -587,6 +587,73 @@ fn light_and_dark_are_readable() {
     page.assert_clean();
 }
 
+// REQ-025
+#[test]
+fn neon_is_readable_and_remembered() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.prefer("light");
+    for name in ["light", "dark", "neon"] {
+        page.click("theme");
+        page.wait_text("theme", name);
+    }
+    // The colours below the panels and lights are checked in palette.rs, without a browser.
+    for text in ["ink", "ink-2", "good-ink", "bad-ink"] {
+        let ink = color(&mut page, text);
+        for below in ["surface", "glass-solid", "bg"] {
+            let ratio = contrast(&ink, &color(&mut page, below));
+            assert!(ratio >= 4.5, "{text} on {below}: {ratio:.2}");
+        }
+    }
+    page.wait_pulses();
+    for (canvas, line) in [("c-speed", "down"), ("c-speed", "up"), ("c-pulse", "net")] {
+        let seen = page.pixels(canvas, line);
+        assert!(seen > 100, "{line} in {canvas}: {seen}");
+    }
+    // Half transparent: the lights shine through the charts.
+    let ground = "getComputedStyle(document.getElementById('c-speed')).backgroundColor";
+    let ground = page.eval(ground);
+    let ground = ground.as_str().expect("a colour");
+    assert!(ground.starts_with("rgba("), "{ground}");
+    let surface = color(&mut page, "surface");
+    page.go();
+    page.wait_text("theme", "neon");
+    assert_eq!(color(&mut page, "surface"), surface, "after loading again");
+    page.click("theme");
+    page.wait_text("theme", "system");
+    assert_ne!(color(&mut page, "surface"), surface);
+    page.assert_clean();
+}
+
+/// Number of dashed lines in a chart, as the canvas tells it.
+fn dashes(page: &mut Page, canvas: &str) -> u64 {
+    page.frame();
+    let script = format!("Number(document.getElementById('{canvas}').dataset.dashes)");
+    page.eval(&script).as_u64().expect("a count")
+}
+
+// REQ-026
+#[test]
+fn dashed_lines_connect_over_busy_times() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    let checks = scsc.checks();
+    let busy = |m: &Measurement| m.under_load && m.download_mbps.is_some();
+    assert!(checks.iter().any(busy), "the demo has busy times");
+    let headline = page.text("headline");
+    assert!(dashes(&mut page, "c-speed") > 0);
+    page.wait_visible("key-dashed", true);
+    // Colour means the server then.
+    page.choose("color-by", "Download servers");
+    page.wait_visible("key-dashed", false);
+    assert_eq!(dashes(&mut page, "c-speed"), 0);
+    page.choose("color-by", "Off");
+    page.wait_visible("key-dashed", true);
+    assert!(dashes(&mut page, "c-speed") > 0);
+    assert_eq!(page.text("headline"), headline, "no verdict changes");
+    page.assert_clean();
+}
+
 fn assert_no_sideways(page: &mut Page, place: &str) {
     page.frame();
     let root = "document.documentElement";

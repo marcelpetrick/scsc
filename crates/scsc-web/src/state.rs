@@ -53,6 +53,7 @@ pub enum Theme {
     System,
     Light,
     Dark,
+    Neon,
 }
 
 impl Theme {
@@ -60,7 +61,8 @@ impl Theme {
         match self {
             Self::System => Self::Light,
             Self::Light => Self::Dark,
-            Self::Dark => Self::System,
+            Self::Dark => Self::Neon,
+            Self::Neon => Self::System,
         }
     }
 
@@ -69,6 +71,7 @@ impl Theme {
             Self::System => "Theme: system",
             Self::Light => "Theme: light",
             Self::Dark => "Theme: dark",
+            Self::Neon => "Theme: neon",
         }
     }
 }

@@ -110,7 +110,7 @@
         <section class="glass plots" tabindex="0" role="group" data-testid="charts" aria-label="Charts. Arrow keys move, plus and minus zoom, zero shows all. Shift and arrow keys go from check to check, Enter opens the details.">
           <div class="chart-tools"><label class="field"><span>Colour by server</span><select id="color-by" data-testid="color-by"><option value="">Off</option><option value="download">Download servers</option><option value="upload">Upload servers</option></select></label><ul id="server-legend" class="legend" data-testid="server-legend"></ul></div>
           <figure class="chart" id="c-speed-figure">
-            <figcaption><h3>Speed <small>Mbit/s</small></h3><ul class="legend"><li id="key-down"><i class="key k-down"></i>Download</li><li id="key-up"><i class="key k-up"></i>Upload</li><li><i class="mark m-slow">▼</i>slow</li><li><i class="mark m-busy"></i>computer busy</li></ul></figcaption>
+            <figcaption><h3>Speed <small>Mbit/s</small></h3><ul class="legend"><li id="key-down"><i class="key k-down"></i>Download</li><li id="key-up"><i class="key k-up"></i>Upload</li><li><i class="mark m-slow">▼</i>slow</li><li><i class="mark m-busy"></i>computer busy</li><li id="key-dashed" data-testid="key-dashed"><i class="key k-dashed"></i>dashed: computer busy or no data</li></ul></figcaption>
             <p id="reference" class="legend" data-testid="reference"><i class="key k-ref" id="reference-key"></i><span id="reference-text"></span></p>
             <canvas id="c-speed" class="plot tall" data-testid="c-speed" role="img" aria-label="Speed, Mbit/s. All values are in the table of checks."></canvas>
           </figure>
@@ -139,7 +139,7 @@
             <canvas id="c-waiting" class="plot " data-testid="c-waiting" role="img" aria-label="Number of tasks that wait for a processor or for the disk in each minute. The values are only in the tooltip of the pointer. The values just before a check are in its details."></canvas>
           </figure>
           <p class="muted hint" id="pulse-note" data-testid="pulse-note"></p>
-          <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %). A triangle at the top edge is a value above the axis; its tooltip shows the number.</p>
+          <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %). A triangle at the top edge is a value above the axis; its tooltip shows the number. A thin dashed line only connects the values before and after: the computer was busy there, or there is no data. It is no normal measurement and counts nowhere.</p>
         </section>
 
         <div class="pair">
@@ -173,7 +173,7 @@
             <figcaption><h3>Jitter on the way <small>ms</small></h3><ul class="legend"><li><i class="key k-net"></i>test server</li><li><i class="key k-isp"></i>provider</li><li><i class="key k-gateway"></i>own router</li></ul></figcaption>
             <canvas id="c-path" class="plot tall" data-testid="c-path" role="img" aria-label="Jitter on the way, ms. The jitter to the test server is in the table of checks, the jitter to the provider and the own router in the details of each check."></canvas>
           </figure>
-            <p class="muted hint">Jitter that already shows at the own router comes from the wifi or the home network. A router that is worse than the server behind it only answers pings late and is not the cause.</p>
+            <p class="muted hint">Jitter that already shows at the own router comes from the wifi or the home network. A router that is worse than the server behind it only answers pings late and is not the cause. A thin dashed line only connects the values before and after: the computer was busy there, or there is no data.</p>
           </section>
           <div class="pair">
             <section class="glass">

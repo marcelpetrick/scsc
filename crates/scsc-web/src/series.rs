@@ -134,6 +134,58 @@ pub struct Stop {
     pub slow: bool,
 }
 
+/// Two places with time and value that a dashed line connects.
+pub type Tie = [(f64, f64); 2];
+
+/// From the end of each line to the start of the next.
+pub fn across(lines: &[Vec<Stop>]) -> Vec<Tie> {
+    let place = |s: &Stop| (s.t, s.v);
+    let pairs = lines.windows(2);
+    pairs
+        .filter_map(|l| Some([l[0].last().map(place)?, l[1].first().map(place)?]))
+        .collect()
+}
+
+/// The window, wider up to the next point on each side that counts.
+fn reach(points: &[Point], w: &Window, counts: impl Fn(&&Point) -> bool) -> Window {
+    let before = points.partition_point(|p| p.t < w.from);
+    let after = points.partition_point(|p| p.t <= w.to);
+    let from = points[..before].iter().rev().find(&counts);
+    let to = points[after..].iter().find(&counts);
+    Window::new(from.map_or(w.from, |p| p.t), to.map_or(w.to, |p| p.t))
+}
+
+/// Where the solid lines do not go: through the checks under load, and straight over breaks.
+/// Only for the eye: no number, limit or tooltip may come from here.
+pub fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Tie> {
+    if let Mode::Buckets { width_ms, .. } = mode {
+        let width = width_ms as f64;
+        let wide = Window::new(w.from - width, w.to + width);
+        let wide = reach(points, &wide, |p| !p.busy && p.v.is_some());
+        return across(&lines(points, &wide, mode, gap));
+    }
+    let wide = reach(points, w, |p| p.v.is_some());
+    let mut ties = Vec::new();
+    let mut last: Option<(&Point, f64)> = None;
+    let mut broken = false;
+    for p in points.iter().filter(|p| wide.contains(p.t)) {
+        let Some(v) = p.v else {
+            // As in the solid line, which leaves out the checks under load.
+            broken |= !p.busy;
+            continue;
+        };
+        if let Some((from, start)) = last {
+            broken |= from.busy | p.busy | (p.t - from.t > gap);
+            if broken {
+                ties.push([(from.t, start), (p.t, v)]);
+            }
+        }
+        last = Some((p, v));
+        broken = false;
+    }
+    ties
+}
+
 /// The lines of one value in sight, with gaps between them.
 pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop>> {
     let Mode::Buckets {

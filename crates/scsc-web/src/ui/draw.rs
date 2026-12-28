@@ -12,14 +12,17 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement};
 
 use super::app::{App, Samples};
 use super::dom;
+use crate::curve::{Place, bends, cut, dense};
 use crate::details::{Tip, bucket_tip, check_tip, computer_tip, pulse_tip};
 use crate::format::{duration, number};
 use crate::pulses;
 use crate::scale::{Tick, axis_limit, nice_axis, time_ticks};
 use crate::series::visible;
 use crate::series::{
-    Mode, Point, Stop, bucket_at, count_visible, extend_line, lines, mode, nearest,
+    Mode, Point, Stop, Tie, across, bucket_at, count_visible, extend_line, lines, mode, nearest,
+    ties,
 };
+use crate::state::Theme;
 use crate::time;
 use crate::view::Window;
 
@@ -119,10 +122,14 @@ const COLORS: [&str; 13] = [
 
 /// Colours come from the style sheet, so that light and dark have one source. They are read
 /// once per frame, because asking the browser for each dot would be slow.
-struct Colors(Vec<(&'static str, String)>);
+struct Colors {
+    values: Vec<(&'static str, String)>,
+    /// Curves with a glow and an area below them, in place of plain straight lines.
+    neon: bool,
+}
 
 impl Colors {
-    fn load() -> Option<Self> {
+    fn load(theme: Theme) -> Option<Self> {
         let root = dom::document().document_element()?;
         let style = dom::window().get_computed_style(&root).ok()??;
         let read = |name| {
@@ -131,20 +138,37 @@ impl Colors {
                 .unwrap_or_default();
             (name, value.trim().to_string())
         };
-        Some(Self(COLORS.into_iter().map(read).collect()))
+        Some(Self {
+            values: COLORS.into_iter().map(read).collect(),
+            neon: theme == Theme::Neon,
+        })
     }
 
     fn get(&self, name: &str) -> &str {
-        self.0
+        self.values
             .iter()
             .find(|(n, _)| *n == name)
             .map_or("", |(_, value)| value)
     }
 }
 
+/// The lines of one colour.
+struct Series<'a> {
+    color: &'a str,
+    width: f64,
+    lines: Vec<Vec<Stop>>,
+    /// Dashed, where the lines do not go.
+    ties: Vec<Tie>,
+}
+
+/// Colour of lines that step back. They have no glow and no area.
+const QUIET: &str = "axis";
+
 struct Plot<'a> {
     ctx: CanvasRenderingContext2d,
     colors: &'a Colors,
+    /// Pixels of the screen for each pixel of the page.
+    ratio: f64,
     /// Size of the area inside the axes.
     w: f64,
     h: f64,
@@ -176,6 +200,7 @@ impl<'a> Plot<'a> {
         Some(Self {
             ctx,
             colors,
+            ratio,
             w: w - LEFT - RIGHT,
             h: h - TOP - BOTTOM,
         })
@@ -219,6 +244,58 @@ impl<'a> Plot<'a> {
                 self.ctx.line_to(x, y)
             }
         }
+    }
+
+    /// Goes on with the current path: smooth in the theme "Neon", else straight.
+    fn follow(&self, points: &[Place]) {
+        if self.colors.neon && !dense(points) {
+            for b in bends(points) {
+                self.ctx
+                    .bezier_curve_to(b.c1.0, b.c1.1, b.c2.0, b.c2.1, b.to.0, b.to.1);
+            }
+        } else {
+            for (x, y) in points.iter().skip(1) {
+                self.ctx.line_to(*x, *y);
+            }
+        }
+    }
+
+    /// One line, with one shadow for all of it as its glow.
+    fn line(&self, points: &[Place], color: &str, width: f64) {
+        let Some((x, y)) = points.first() else { return };
+        self.ctx.begin_path();
+        self.ctx.move_to(*x, *y);
+        self.follow(points);
+        self.stroke(color, width);
+        if self.colors.neon && color != QUIET {
+            self.ctx.set_shadow_color(self.colors.get(color));
+            // The browser does not scale the shadow with the page.
+            self.ctx.set_shadow_blur(10.0 * self.ratio);
+        }
+        self.ctx.stroke();
+        self.ctx.set_shadow_blur(0.0);
+    }
+
+    /// Fades out from the highest point of the line to the bottom.
+    fn area(&self, points: &[Place], color: &str, bottom: f64) {
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+            return;
+        };
+        let highest = points.iter().map(|p| p.1).fold(bottom, f64::min);
+        let fade = self.ctx.create_linear_gradient(0.0, highest, 0.0, bottom);
+        let color = self.colors.get(color);
+        // Two more digits are the opacity.
+        for (place, opacity) in [(0.0, "47"), (1.0, "00")] {
+            let _ = fade.add_color_stop(place, &format!("{color}{opacity}"));
+        }
+        self.ctx.begin_path();
+        self.ctx.move_to(first.0, bottom);
+        self.ctx.line_to(first.0, first.1);
+        self.follow(points);
+        self.ctx.line_to(last.0, bottom);
+        self.ctx.close_path();
+        self.ctx.set_fill_style_canvas_gradient(&fade);
+        self.ctx.fill();
     }
 
     fn dot(&self, x: f64, y: f64, r: f64) {
@@ -310,25 +387,77 @@ impl<'a> Plot<'a> {
         self.ctx.restore();
     }
 
+    fn place(&self, (t, v): (f64, f64), w: &Window, top: f64) -> Place {
+        (self.x(w.x_of(t, 1.0)), self.y(v.min(top), top))
+    }
+
+    /// First all areas, then all dashes, then the lines: so no line is dimmed by an area.
+    fn series(&self, all: &[Series], w: &Window, top: f64) {
+        let glowing = |s: &&Series| self.colors.neon && s.color != QUIET;
+        for s in all.iter().filter(glowing) {
+            for line in &s.lines {
+                let middle: Vec<Place> = line
+                    .iter()
+                    .map(|p| self.place((p.t, p.v), w, top))
+                    .collect();
+                self.area(&middle, s.color, TOP + self.h);
+            }
+        }
+        for s in all {
+            self.dashes(&s.ties, w, top, s.color);
+        }
+        for s in all {
+            for line in &s.lines {
+                self.band_and_line(line, w, top, s.color, s.width);
+            }
+        }
+    }
+
+    /// Thin and half transparent: these are no measurements.
+    fn dashes(&self, ties: &[Tie], w: &Window, top: f64, color: &str) {
+        const DASH: f64 = 4.0;
+        const SPACE: f64 = 3.0;
+        self.ctx.save();
+        self.ctx.set_global_alpha(0.7);
+        self.ctx.set_line_cap("butt");
+        self.stroke(color, 1.3);
+        let pattern = js_sys::Array::of2(&DASH.into(), &SPACE.into());
+        let _ = self.ctx.set_line_dash(&pattern);
+        for [from, to] in ties {
+            let (from, to) = (self.place(*from, w, top), self.place(*to, w, top));
+            if let Some((from, to, before)) = cut(from, to, LEFT, LEFT + self.w) {
+                self.ctx.set_line_dash_offset(before % (DASH + SPACE));
+                self.segment(from, to);
+            }
+        }
+        self.ctx.restore();
+    }
+
     fn band_and_line(&self, line: &[Stop], w: &Window, top: f64, color: &str, width: f64) {
-        let x = |t: f64| self.x(w.x_of(t, 1.0));
-        let y = |v: f64| self.y(v.min(top), top);
+        let places = |value: fn(&Stop) -> f64| -> Vec<Place> {
+            line.iter()
+                .map(|s| self.place((s.t, value(s)), w, top))
+                .collect()
+        };
         if line.iter().any(|s| s.high > s.low) {
-            let upper = line.iter().map(|s| (x(s.t), y(s.high)));
-            let lower = line.iter().rev().map(|s| (x(s.t), y(s.low)));
-            self.path(upper.chain(lower));
+            let (upper, mut lower) = (places(|s| s.high), places(|s| s.low));
+            lower.reverse();
+            self.ctx.begin_path();
+            self.ctx.move_to(upper[0].0, upper[0].1);
+            self.follow(&upper);
+            self.ctx.line_to(lower[0].0, lower[0].1);
+            self.follow(&lower);
             self.ctx.close_path();
             self.ctx.set_global_alpha(0.16);
             self.fill(color);
             self.ctx.fill();
             self.ctx.set_global_alpha(1.0);
         }
-        self.path(line.iter().map(|s| (x(s.t), y(s.v))));
-        self.stroke(color, width);
-        self.ctx.stroke();
+        let middle = places(|s| s.v);
+        self.line(&middle, color, width);
         // A line of one point would be invisible.
-        if let [only] = line {
-            self.mark(x(only.t), y(only.v), 2.5, color, false);
+        if let [(x, y)] = middle[..] {
+            self.mark(x, y, 2.5, color, false);
         }
     }
 
@@ -351,7 +480,9 @@ impl<'a> Plot<'a> {
 }
 
 pub fn frame(app: &App) {
-    let Some(colors) = Colors::load() else { return };
+    let Some(colors) = Colors::load(app.prefs.theme) else {
+        return;
+    };
     let (from, to) = (app.view.from as i64, app.view.to as i64);
     let readout = format!(
         "{} ({})",
@@ -397,21 +528,25 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
     plot.grid(&ticks, top);
     plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
     let by_server = app.prefs.color_by.filter(|_| speed);
-    plot.clipped(0.0, || {
-        for (nth, (_, color, segments)) in drawn.iter().enumerate() {
-            // Colour means the server then, so the lines step back.
-            let (color, width) = if by_server.is_some() {
-                ("axis", 1.5)
-            } else if chart.id == "c-path" {
-                (*color, path_width(nth))
-            } else {
-                (*color, 2.0)
-            };
-            for line in segments {
-                plot.band_and_line(line, view, top, color, width);
-            }
+    let series = drawn.iter().enumerate().map(|(nth, (m, color, segments))| {
+        // Colour means the server then, so the lines step back.
+        let (color, width) = if by_server.is_some() {
+            (QUIET, 1.5)
+        } else if chart.id == "c-path" {
+            (*color, path_width(nth))
+        } else {
+            (*color, 2.0)
+        };
+        Series {
+            color,
+            width,
+            lines: segments.clone(),
+            ties: dashed(app, || ties(app.points(*m), view, mode, app.gap)),
         }
     });
+    let series: Vec<Series> = series.collect();
+    count_ties(chart.id, &series);
+    plot.clipped(0.0, || plot.series(&series, view, top));
     if speed {
         reference_lines(app, &plot, top);
     }
@@ -430,6 +565,20 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
     });
     plot.selection(app);
     hover(app, &plot, chart, mode, top)
+}
+
+/// With "Colour by server" a line has no colour of its own, and dashes would only confuse.
+fn dashed(app: &App, ties: impl FnOnce() -> Vec<Tie>) -> Vec<Tie> {
+    if app.prefs.color_by.is_some() {
+        return Vec::new();
+    }
+    ties()
+}
+
+/// Half transparent dashes cannot be found by their colour, so the canvas tells their number.
+fn count_ties(id: &str, series: &[Series]) {
+    let count: usize = series.iter().map(|s| s.ties.len()).sum();
+    dom::with_id(id, |e| dom::set_attr(e, "data-dashes", &count.to_string()));
 }
 
 fn phase_of(metric: Metric) -> Option<Phase> {
@@ -626,17 +775,30 @@ fn no_pulses() -> ApiPulses {
     }
 }
 
-/// A line with a band up to the 95 % value.
-fn stops(line: &[pulses::Triple]) -> Vec<Stop> {
-    line.iter()
-        .map(|(t, v, high)| Stop {
-            t: *t,
-            v: *v,
-            low: *v,
-            high: *high,
-            slow: false,
-        })
-        .collect()
+/// Lines with a band up to the 95 % value.
+fn every_minute<'a>(
+    app: &App,
+    color: &'a str,
+    width: f64,
+    lines: &[Vec<pulses::Triple>],
+) -> Series<'a> {
+    let stop = |(t, v, high): &pulses::Triple| Stop {
+        t: *t,
+        v: *v,
+        low: *v,
+        high: *high,
+        slow: false,
+    };
+    let lines: Vec<Vec<Stop>> = lines
+        .iter()
+        .map(|line| line.iter().map(stop).collect())
+        .collect();
+    Series {
+        color,
+        width,
+        ties: dashed(app, || across(&lines)),
+        lines,
+    }
 }
 
 fn computer_chart(app: &App, colors: &Colors, chart: &ComputerChart) -> Option<Tip> {
@@ -655,15 +817,14 @@ fn computer_chart(app: &App, colors: &Colors, chart: &ComputerChart) -> Option<T
     let (top, ticks) = nice_axis(highest, 4);
     plot.grid(&ticks, top);
     plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
-    let mut known = false;
-    plot.clipped(0.0, || {
-        for (color, pick) in chart.lines {
-            for line in pulses::computer_lines(pulses, pick) {
-                known = true;
-                plot.band_and_line(&stops(&line), view, top, color, 2.0);
-            }
-        }
-    });
+    let series = chart
+        .lines
+        .iter()
+        .map(|(color, pick)| every_minute(app, color, 2.0, &pulses::computer_lines(pulses, pick)));
+    let series: Vec<Series> = series.collect();
+    let known = series.iter().any(|s| !s.lines.is_empty());
+    count_ties(chart.id, &series);
+    plot.clipped(0.0, || plot.series(&series, view, top));
     plot.selection(app);
     if !known {
         plot.fill("ink-2");
@@ -690,6 +851,13 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
     plot.grid(&ticks, top);
     plot.time_axis(&time_ticks(view, plot.w, &dom::offset), view);
     let x = |t: f64| plot.x(view.x_of(t, 1.0));
+    let series = PULSE_LINES.into_iter().enumerate();
+    let series: Vec<Series> = series
+        .map(|(nth, (color, pick))| {
+            every_minute(app, color, path_width(nth), &pulses::lines(pulses, pick))
+        })
+        .collect();
+    count_ties(PULSES, &series);
     plot.clipped(0.0, || {
         plot.ctx.set_global_alpha(0.28);
         plot.fill("critical");
@@ -700,11 +868,7 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
                 .fill_rect(x(from), TOP, (x(to) - x(from)).max(3.0), plot.h);
         }
         plot.ctx.set_global_alpha(1.0);
-        for (nth, (color, pick)) in PULSE_LINES.into_iter().enumerate() {
-            for line in pulses::lines(pulses, pick) {
-                plot.band_and_line(&stops(&line), view, top, color, path_width(nth));
-            }
-        }
+        plot.series(&series, view, top);
         for b in pulses.buckets.iter().filter(|b| b.internet.lost > 0) {
             plot.cross(x(pulses::middle(b, pulses.bucket_ms)), TOP + 5.0);
         }
@@ -747,9 +911,11 @@ fn overview(app: &App, colors: &Colors) {
     let y = |v: f64| floor - 4.0 - (v.min(top) / top) * (floor - 10.0);
     let x = |t: f64| plot.x(bounds.x_of(t, 1.0));
     for line in &segments {
-        plot.path(line.iter().map(|s| (x(s.t), y(s.v))));
-        plot.stroke("down", 1.5);
-        plot.ctx.stroke();
+        let line: Vec<Place> = line.iter().map(|s| (x(s.t), y(s.v))).collect();
+        if colors.neon {
+            plot.area(&line, "down", floor);
+        }
+        plot.line(&line, "down", 1.5);
     }
     let (from, to) = (x(app.view.from), x(app.view.to));
     plot.ctx.set_global_alpha(0.55);
@@ -856,6 +1022,7 @@ fn short_chart(id: &str, colors: &Colors, series: &[(&str, Timed)]) {
         })
         .collect();
     plot.time_axis(&ticks, &w);
+    let mut all = Vec::new();
     for (color, values) in series {
         let mut segments = Vec::new();
         let mut broken = false;
@@ -867,18 +1034,22 @@ fn short_chart(id: &str, colors: &Colors, series: &[(&str, Timed)]) {
             }
             broken = v.is_none();
         }
-        for line in segments {
-            let stops: Vec<Stop> = line
-                .into_iter()
-                .map(|(t, v)| Stop {
-                    t,
-                    v,
-                    low: v,
-                    high: v,
-                    slow: false,
-                })
-                .collect();
-            plot.band_and_line(&stops, &w, top, color, 2.0);
-        }
+        let stop = |(t, v)| Stop {
+            t,
+            v,
+            low: v,
+            high: v,
+            slow: false,
+        };
+        let lines = segments
+            .into_iter()
+            .map(|line: Vec<(f64, f64)>| line.into_iter().map(stop).collect());
+        all.push(Series {
+            color,
+            width: 2.0,
+            lines: lines.collect(),
+            ties: Vec::new(),
+        });
     }
+    plot.series(&all, &w, top);
 }
