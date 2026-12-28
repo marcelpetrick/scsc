@@ -132,11 +132,11 @@
           </figure>
           <figure class="chart" id="c-computer-figure">
             <figcaption><h3>This computer <small>%</small></h3><ul class="legend"><li><i class="key k-down"></i>processor use</li><li><i class="key k-up"></i>memory used</li><li><i class="key k-net"></i>time with a wait for memory</li></ul></figcaption>
-            <canvas id="c-computer" class="plot " data-testid="c-computer" role="img" aria-label="Processor use, used memory and waiting for memory in each minute, %. The values are only in the tooltip of the pointer. The values during a check are in its details."></canvas>
+            <canvas id="c-computer" class="plot " data-testid="c-computer" role="img" aria-label="Processor use, used memory and waiting for memory in each minute, %. The values are only in the tooltip of the pointer. The values just before a check are in its details."></canvas>
           </figure>
           <figure class="chart" id="c-waiting-figure">
             <figcaption><h3>Waiting tasks <small>number</small></h3><ul class="legend"><li><i class="key k-down"></i>for a processor</li><li><i class="key k-up"></i>for the disk</li></ul></figcaption>
-            <canvas id="c-waiting" class="plot " data-testid="c-waiting" role="img" aria-label="Number of tasks that wait for a processor or for the disk in each minute. The values are only in the tooltip of the pointer. The values during a check are in its details."></canvas>
+            <canvas id="c-waiting" class="plot " data-testid="c-waiting" role="img" aria-label="Number of tasks that wait for a processor or for the disk in each minute. The values are only in the tooltip of the pointer. The values just before a check are in its details."></canvas>
           </figure>
           <p class="muted hint" id="pulse-note" data-testid="pulse-note"></p>
           <p class="muted hint">Long times are shown as medians with a band from 10 % to 90 % (every minute: up to 95 %). A triangle at the top edge is a value above the axis; its tooltip shows the number.</p>

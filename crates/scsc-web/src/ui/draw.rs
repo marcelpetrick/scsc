@@ -667,7 +667,11 @@ fn computer_chart(app: &App, colors: &Colors, chart: &ComputerChart) -> Option<T
     plot.selection(app);
     if !known {
         plot.fill("ink-2");
-        let text = "Not recorded in this time";
+        let text = if app.pulses().is_some() {
+            "Not recorded in this time"
+        } else {
+            "The every-minute values are not loaded"
+        };
         plot.text(text, LEFT + plot.w / 2.0, TOP + plot.h / 2.0, "center");
     }
     let h = app.hover.as_ref()?;

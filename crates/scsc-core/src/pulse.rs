@@ -473,6 +473,28 @@ mod tests {
         assert_eq!(one.buckets.len(), 1);
         assert_eq!(one.buckets[0].computer.cpu_pct, None);
         assert_eq!(one.buckets[0].computer.tasks_waiting, Some((3.0, 3.0)));
+        // Each value has its own place.
+        let all = Pulse {
+            computer: Computer {
+                cpu_pct: Some(1.0),
+                mem_used_pct: Some(2.0),
+                swap_used_mb: Some(3),
+                tasks_waiting: Some(4),
+                tasks_blocked: Some(5),
+                cpu_wait_pct: Some(6.0),
+                mem_wait_pct: Some(7.0),
+            },
+            ..pulse(0, NotTried, NotTried)
+        };
+        let all = &summary(&[all], false).buckets[0].computer;
+        let value = |level: Level| level.unwrap().0;
+        assert_eq!(value(all.cpu_pct), 1.0);
+        assert_eq!(value(all.mem_used_pct), 2.0);
+        assert_eq!(value(all.swap_used_mb), 3.0);
+        assert_eq!(value(all.tasks_waiting), 4.0);
+        assert_eq!(value(all.tasks_blocked), 5.0);
+        assert_eq!(value(all.cpu_wait_pct), 6.0);
+        assert_eq!(value(all.mem_wait_pct), 7.0);
         // Three days make buckets of five minutes.
         let mut many: Vec<Pulse> = (0..5).map(|i| busy(i, Some(10.04 * i as f64), 1)).collect();
         many.push(busy(3 * 1_440, None, 0));

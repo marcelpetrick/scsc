@@ -37,8 +37,14 @@ pub fn observe(system: &System, interface: &str) -> Load {
     system.sleep(WINDOW);
     let (stat_end, bytes_end, time) = (read("proc/stat"), traffic(), begin.elapsed());
 
+    let mut computer = computer(system, &stat, &stat_end, "avg10=");
+    // The lower of both readings: a crowd that is gone after a second is no busy computer.
+    computer.tasks_waiting = computer
+        .tasks_waiting
+        .zip(tasks_waiting(&stat))
+        .map(|(end, begin)| end.min(begin));
     Load {
-        computer: computer(system, &stat, &stat_end, "avg10="),
+        computer,
         load1: read("proc/loadavg")
             .split_whitespace()
             .next()
@@ -69,14 +75,11 @@ impl Meter {
 fn computer(system: &System, stat_before: &str, stat: &str, mean: &str) -> Computer {
     let read = |path: &str| system.read(path).unwrap_or_default();
     let memory = read("proc/meminfo");
-    let running = task_count(stat, "procs_running ");
     Computer {
         cpu_pct: cpu_pct(stat_before, stat),
         mem_used_pct: mem_used_pct(&memory),
         swap_used_mb: swap_used_mb(&memory),
-        tasks_waiting: running
-            .zip(cpu_count(stat))
-            .map(|(running, cpus)| running.saturating_sub(cpus)),
+        tasks_waiting: tasks_waiting(stat),
         tasks_blocked: task_count(stat, "procs_blocked "),
         cpu_wait_pct: wait_pct(&read("proc/pressure/cpu"), mean),
         mem_wait_pct: wait_pct(&read("proc/pressure/memory"), mean),
@@ -142,6 +145,12 @@ fn cpu_count(stat: &str) -> Option<u32> {
     u32::try_from(stat.lines().filter(is_cpu).count())
         .ok()
         .filter(|n| *n > 0)
+}
+
+/// Tasks that could run but have no processor.
+fn tasks_waiting(stat: &str) -> Option<u32> {
+    let running = task_count(stat, "procs_running ")?;
+    Some(running.saturating_sub(cpu_count(stat)?))
 }
 
 /// A line of `/proc/stat` such as `procs_running 7`.
@@ -333,6 +342,27 @@ mod tests {
             (Some(75.0), Some(0))
         );
         assert_eq!(wait_pct("some avg10=x", "avg10="), None);
+    }
+
+    #[test]
+    fn a_short_crowd_is_not_a_busy_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = AtomicBool::new(false);
+        let path = dir.path().join("proc/stat");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let stat = |running| format!("cpu  1 0 0 1\ncpu0 1 1 1 1\nprocs_running {running}\n");
+        let system = System::fake(dir.path(), &never, |_, _| None);
+        for (first, then, waiting) in [(9, 3, 2), (3, 9, 2), (1, 9, 0)] {
+            fs::write(&path, stat(first)).unwrap();
+            let load = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(WINDOW / 2);
+                    fs::write(&path, stat(then)).unwrap();
+                });
+                observe(&system, "eth0")
+            });
+            assert_eq!(load.computer.tasks_waiting, Some(waiting));
+        }
     }
 
     #[test]

@@ -61,9 +61,23 @@ fn laptop(root: &Path) {
         ("etc/os-release", "PRETTY_NAME=\"Test Linux\"\n"),
         ("proc/sys/kernel/hostname", "laptop\n"),
         ("proc/sys/kernel/osrelease", "7.0\n"),
-        ("proc/stat", "cpu 1 1 1 1 1 1 1 1\ncpu0 1\ncpu1 1\n"),
+        (
+            "proc/stat",
+            "cpu 1 1 1 1 1 1 1 1\ncpu0 1\ncpu1 1\nprocs_running 4\nprocs_blocked 1\n",
+        ),
+        (
+            "proc/pressure/cpu",
+            "some avg10=3.50 avg60=4.50 avg300=0.00 total=1\n",
+        ),
+        (
+            "proc/pressure/memory",
+            "some avg10=1.25 avg60=2.25 avg300=0.00 total=1\n",
+        ),
         ("proc/loadavg", "3.50 1.00 1.00 1/1 1\n"),
-        ("proc/meminfo", "MemTotal: 100 kB\nMemAvailable: 60 kB\n"),
+        (
+            "proc/meminfo",
+            "MemTotal: 100 kB\nMemAvailable: 60 kB\nSwapTotal: 2000000 kB\nSwapFree: 1000000 kB\n",
+        ),
         ("proc/net/snmp", "Tcp: OutSegs RetransSegs\nTcp: 100 1\n"),
         ("sys/class/power_supply/AC/type", "Mains\n"),
         ("sys/class/power_supply/AC/online", "0\n"),
@@ -183,6 +197,11 @@ fn whole_check_of_a_laptop() {
         (m.load1, m.cpu_count, m.mem_used_pct),
         (Some(3.5), Some(2), Some(40.0))
     );
+    assert_eq!(
+        (m.tasks_waiting, m.tasks_blocked, m.swap_used_mb),
+        (Some(2), Some(1), Some(1024))
+    );
+    assert_eq!((m.cpu_wait_pct, m.mem_wait_pct), (Some(3.5), Some(1.25)));
     assert_eq!(
         (m.under_load, m.load_reason.as_deref()),
         (true, Some("load 3.5 on 2 CPUs"))

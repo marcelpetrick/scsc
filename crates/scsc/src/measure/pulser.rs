@@ -312,6 +312,26 @@ mod tests {
         assert_eq!((pulse.at_ms, pulse.internet), (5, PulseReply::Lost));
     }
 
+    #[test]
+    fn each_ping_tells_how_busy_the_computer_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = AtomicBool::new(false);
+        let path = dir.path().join("proc/stat");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "cpu0 1\nprocs_running 5\nprocs_blocked 2\n").unwrap();
+        for gateway in [None, Some("192.0.2.1")] {
+            let system = System::fake(dir.path(), &never, |program, args| {
+                answer((gateway, true, true, true), program, args)
+            });
+            let computer = Pulser::new().ping_on(&system).computer;
+            assert_eq!(
+                (computer.tasks_waiting, computer.tasks_blocked),
+                (Some(4), Some(2)),
+                "{gateway:?}"
+            );
+        }
+    }
+
     /// Answers of the invented tools: route, reply of the router, of the provider, of the internet.
     type Answers = (Option<&'static str>, bool, bool, bool);
 
