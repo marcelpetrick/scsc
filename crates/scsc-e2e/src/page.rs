@@ -223,7 +223,11 @@ impl Page {
     pub fn press(&mut self, key: &str, shift: bool) {
         let keys = if shift { SHIFT } else { 0 };
         for kind in ["keyDown", "keyUp"] {
-            let event = json!({"type": kind, "key": key, "modifiers": keys});
+            let mut event = json!({"type": kind, "key": key, "modifiers": keys});
+            if key == "Escape" {
+                // A dialog closes by itself only when the key has its number.
+                event["windowsVirtualKeyCode"] = json!(27);
+            }
             self.browser.call("Input.dispatchKeyEvent", event);
         }
     }
