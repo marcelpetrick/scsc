@@ -74,7 +74,7 @@ SCSC installs no background service: it collects only while it runs. `scsc help 
 - A check transfers at most 10 MiB down and 20 MiB up, about 23 GB a month if it runs all the time. Change this with `--max-down-mib` and `--max-up-mib`. With 10 MiB, single download results scatter on a fast line; look at the medians, or raise the limit.
 - Results stay on your computer. The dashboard can be opened only from this computer.
 - The checks contact public test servers (Cloudflare, wtnet, Vultr, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off). Like every server you contact, they see your public IP address.
-- SCSC uses a proxy if the environment names one (`https_proxy`, `http_proxy`, `all_proxy`). The speed is then that of the way through the proxy. For the direct way, start SCSC without these variables.
+- SCSC uses an HTTP proxy if the environment names one (`https_proxy`, `http_proxy`, `all_proxy`). The speed is then that of the way through the proxy. For the direct way, start SCSC without these variables.
 - The name and network number of your provider and the country come from ipinfo.io. `--no-isp-lookup` turns that off.
 - SCSC does not store your public IP address, your city or your coordinates. It does store the country, your provider, and the names of your wifi and your computer. All of these are also in a CSV export, so look at it before you share it or the database.
 

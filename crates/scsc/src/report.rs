@@ -47,8 +47,12 @@ pub struct Terminal {
 impl Terminal {
     pub fn detect() -> Self {
         let no_colour = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self::new(std::io::stdout().is_terminal(), no_colour)
+    }
+
+    fn new(is_terminal: bool, no_colour: bool) -> Self {
         Self {
-            colour: std::io::stdout().is_terminal() && !no_colour,
+            colour: is_terminal && !no_colour,
         }
     }
 
@@ -202,6 +206,13 @@ mod tests {
     use crate::testutil::{empty, full};
 
     const PLAIN: Terminal = Terminal { colour: false };
+
+    #[test]
+    fn only_a_terminal_gets_colours() {
+        assert!(Terminal::new(true, false).colour);
+        assert!(!Terminal::new(true, true).colour, "NO_COLOR");
+        assert!(!Terminal::new(false, false).colour, "a file or a pipe");
+    }
 
     #[test]
     fn check_line_is_one_line_without_the_wifi_name() {
