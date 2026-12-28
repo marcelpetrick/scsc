@@ -220,3 +220,24 @@ fn compare(lines: &Lines) -> ServerVerdict {
     }
     verdict
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::tests::{on_server, refs};
+
+    /// On a line without any speed there is no usual speed to compare the servers with.
+    #[test]
+    fn servers_without_any_speed_are_shown_but_not_compared() {
+        let mut checks = on_server("a", &[0.0; MIN_SERVER_CHECKS]);
+        checks.extend(on_server("b", &[0.0; MIN_SERVER_CHECKS]));
+        let report = by_server(&refs(&checks), Phase::Download);
+        let rows: Vec<_> = report
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.spread.median, r.diff_pct))
+            .collect();
+        assert_eq!(rows, [("a", 0.0, None), ("b", 0.0, None)]);
+        assert_eq!(report.verdict, ServerVerdict::NotEnoughData);
+    }
+}

@@ -170,3 +170,19 @@ fn by_day(times: &[i64], values: &[AtHour], windows: &[Vec<f64>]) -> Vec<f64> {
     full.filter_map(|(_, day)| Some(median(day)?.max(0.01).ln()))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With one check a day, a single check would be a weak proof for its day. Three of them
+    /// count as one day, and a rest of fewer than three is left out.
+    #[test]
+    fn a_day_with_few_checks_lasts_until_it_has_enough() {
+        let times: Vec<i64> = (0..8).map(|day| day * DAY).collect();
+        let speeds = [100.0, 100.0, 100.0, 50.0, 50.0, 50.0, 10.0, 10.0];
+        let values: Vec<AtHour> = speeds.map(|v| (8, v)).to_vec();
+        let days = by_day(&times, &values, &windows(&[(8, 100.0)]));
+        assert_eq!(days, [0.0, 0.5_f64.ln()]);
+    }
+}

@@ -365,3 +365,32 @@ impl References {
         self.list.iter().all(|u| u.base == first).then_some(first)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::is_slow;
+    use crate::analysis::tests::{DAY, MONDAY, check, hourly, refs};
+
+    /// Without its one slow day, this server has fewer checks than it needs. The slow day then
+    /// counts too: a server with enough checks must not lose its verdict.
+    #[test]
+    fn a_server_with_few_steady_checks_is_still_judged() {
+        let mut checks: Vec<Measurement> = (0..3)
+            .flat_map(|day| hourly(MONDAY + day * DAY, &[100.0; 3]))
+            .collect();
+        checks.extend(hourly(MONDAY + 3 * DAY, &[50.0; 3]));
+        let all = refs(&checks);
+        let set = Settings::default();
+        let group = &by_connection(&all, Metric::Download)[0];
+        assert_eq!(without_slow_days(group, Metric::Download).len(), 9);
+
+        let usual = References::of(&all, None, Phase::Download, &set);
+        let slow = |mbps| {
+            let m = check(MONDAY + 4 * DAY, Some(mbps));
+            is_slow(&m, Phase::Download, &usual, &set)
+        };
+        assert_eq!(slow(60.0), Some(true));
+        assert_eq!(slow(80.0), Some(false));
+    }
+}

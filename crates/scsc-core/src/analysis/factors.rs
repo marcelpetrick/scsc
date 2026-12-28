@@ -410,3 +410,63 @@ pub fn holm(chances: &[f64]) -> Vec<f64> {
     }
     adjusted
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::tests::{MONDAY, check, refs};
+
+    /// A check with a lot of jitter or with little.
+    fn jittery(high: bool) -> Measurement {
+        let mut m = check(MONDAY, None);
+        m.ping_jitter_ms = Some(if high { 20.0 } else { 5.0 });
+        m
+    }
+
+    fn mirrors(checks: &[Measurement]) -> Vec<(Factor, Option<Factor>)> {
+        let found = jitter_factors(&refs(checks)).found;
+        found.iter().map(|f| (f.factor, f.mirrors)).collect()
+    }
+
+    /// The VPN splits the checks like the power saving, and that one like the battery, but the
+    /// VPN and the battery differ. Only a factor that stands for itself is named as the other
+    /// one, so the VPN stays a finding of its own.
+    #[test]
+    fn a_factor_never_mirrors_one_that_is_a_mirror_itself() {
+        let checks: Vec<Measurement> = (0..100)
+            .map(|i| {
+                let mut m = jittery(i < 50);
+                m.on_battery = Some(i < 50);
+                m.wifi_power_save = Some(i < 46);
+                m.vpn_active = i < 42;
+                m
+            })
+            .collect();
+        assert_eq!(
+            mirrors(&checks),
+            [
+                (Factor::Battery, None),
+                (Factor::PowerSave, Some(Factor::Battery)),
+                (Factor::Vpn, None),
+            ]
+        );
+    }
+
+    /// Both factors are known for ten checks only, five on each side. That they agree there is
+    /// too little to call them the same.
+    #[test]
+    fn factors_with_few_common_checks_are_no_mirrors() {
+        let checks: Vec<Measurement> = (0..70)
+            .map(|i| {
+                let high = i % 2 == 0;
+                let mut m = jittery(high);
+                m.on_battery = (i < 40).then_some(high);
+                m.wifi_power_save = (i >= 30).then_some(high);
+                m
+            })
+            .collect();
+        let mut found = mirrors(&checks);
+        found.sort_by_key(|(factor, _)| factor.label());
+        assert_eq!(found, [(Factor::Battery, None), (Factor::PowerSave, None)]);
+    }
+}

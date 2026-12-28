@@ -508,3 +508,56 @@ pub fn change(
         Change::Unclear
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::tests::{MONDAY, hourly, refs};
+
+    #[test]
+    fn a_broken_jitter_limit_falls_back() {
+        let limit = |high_jitter_ms| {
+            let set = Settings {
+                high_jitter_ms,
+                ..Settings::default()
+            };
+            set.jitter_limit()
+        };
+        assert_eq!(limit(f64::NAN), 5.0);
+        assert_eq!(limit(f64::INFINITY), 5.0);
+        assert_eq!(limit(-1.0), 0.1);
+        assert_eq!(limit(12.0), 12.0);
+    }
+
+    #[test]
+    fn a_contract_without_a_usable_number_is_none() {
+        let contract = |mbps| {
+            let set = Settings {
+                contract_down_mbps: Some(mbps),
+                ..Settings::default()
+            };
+            set.contract_mbps(Phase::Download)
+        };
+        assert_eq!(contract(f64::INFINITY), None);
+        assert_eq!(contract(f64::NAN), None);
+        assert_eq!(contract(0.0), None);
+        assert_eq!(contract(100.0), Some(100.0));
+    }
+
+    /// A ping of 15 ms instead of 10 ms is half more, but nobody feels five milliseconds.
+    #[test]
+    fn a_step_that_is_too_small_to_matter_is_no_change() {
+        let pings = |start: i64, ms: f64, days: usize| {
+            let mut checks = hourly(start, &vec![100.0; days * 24]);
+            for m in &mut checks {
+                m.ping_ms = Some(ms);
+            }
+            checks
+        };
+        let before = pings(MONDAY, 10.0, 10);
+        let now = pings(MONDAY + 10 * DAY, 15.0, 2);
+        let with = |least| change(&refs(&now), &refs(&before), Metric::Ping, least);
+        assert_eq!(with(6.0), Some(Change::Same));
+        assert_eq!(with(4.0), Some(Change::Clear(50.0)));
+    }
+}

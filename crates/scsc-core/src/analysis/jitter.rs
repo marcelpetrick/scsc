@@ -403,3 +403,87 @@ pub fn outage_summary(outages: &[Outage]) -> OutageSummary {
             .count(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::tests::{MONDAY, check, refs};
+
+    fn path(gateway: f64, isp_hop: Option<f64>, server: f64) -> Path {
+        Path {
+            gateway: Some(gateway),
+            isp_hop,
+            server: Some(server),
+        }
+    }
+
+    /// The jitter grows a little at each point, so no point stands out.
+    #[test]
+    fn jitter_without_a_clear_step_has_no_place() {
+        assert_eq!(path(8.0, Some(11.0), 20.0).origin(5.0), Origin::Unknown);
+        assert_eq!(path(4.5, None, 6.0).origin(5.0), Origin::Unknown);
+    }
+
+    /// A few checks where only the own router was slow to answer do not hide the many that
+    /// start at the line. As many of them as of the others do.
+    #[test]
+    fn a_nearer_point_that_is_rarely_high_alone_changes_nothing() {
+        let shares = |alone: usize| {
+            let line = vec![path(1.0, Some(10.0), 10.0); 30];
+            let only_gateway = vec![path(40.0, Some(1.0), 2.0); alone];
+            OriginShares::collect(line.into_iter().chain(only_gateway), 5.0)
+        };
+        assert_eq!(shares(1).count(Origin::ProviderLine), 30);
+        assert_eq!(shares(1).count(Origin::Unknown), 0);
+        assert_eq!(
+            shares(1).main(),
+            MainOrigin::From(Origin::ProviderLine),
+            "one check of 31"
+        );
+        assert_eq!(shares(30).count(Origin::ProviderLine), 0);
+        assert_eq!(shares(30).count(Origin::Unknown), 30);
+    }
+
+    /// Too many bad checks to call it calm, too few to name a place.
+    #[test]
+    fn a_few_bad_checks_name_no_place() {
+        let main = |bad: usize| {
+            let calm = vec![path(1.0, Some(1.0), 1.0); 6];
+            let line = vec![path(1.0, Some(10.0), 10.0); bad];
+            OriginShares::collect(calm.into_iter().chain(line), 5.0).main()
+        };
+        assert_eq!(main(4), MainOrigin::NotEnoughData);
+        assert_eq!(main(5), MainOrigin::From(Origin::ProviderLine));
+    }
+
+    /// The place when every check lost these percentages.
+    fn lost(gateway: f64, isp_hop: Option<f64>, server: f64) -> LossPlace {
+        let mut m = check(MONDAY, None);
+        m.gateway_loss_pct = Some(gateway);
+        m.isp_hop_loss_pct = isp_hop;
+        m.packet_loss_pct = Some(server);
+        loss_place(&refs(&vec![m; 23]))
+    }
+
+    /// The own router answers only every second ping, but passes the traffic on.
+    #[test]
+    fn a_router_that_seldom_answers_loses_no_pings() {
+        assert_eq!(
+            lost(50.0, Some(0.0), 5.0),
+            LossPlace::From(Origin::Beyond),
+            "the router of the provider shows the place"
+        );
+        assert_eq!(lost(50.0, Some(5.0), 5.0), LossPlace::Unclear);
+        assert_eq!(lost(50.0, None, 5.0), LossPlace::Unclear);
+    }
+
+    /// Half of the pings get lost at home and half behind it: neither is more than half.
+    #[test]
+    fn loss_in_equal_parts_names_no_place() {
+        assert_eq!(lost(5.0, None, 10.0), LossPlace::Unclear);
+        assert_eq!(
+            lost(1.0, None, 10.0),
+            LossPlace::From(Origin::ProviderOrBeyond)
+        );
+    }
+}

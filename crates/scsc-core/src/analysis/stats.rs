@@ -270,3 +270,15 @@ fn erfc(x: f64) -> f64 {
     let poly = C.iter().rev().fold(0.0, |sum, c| sum * t + c);
     t * (-x * x + poly).exp()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing was compared, so nothing may look clear, however large the value is.
+    #[test]
+    fn a_chi_square_without_degrees_of_freedom_proves_nothing() {
+        assert_eq!(chi_square_tail(50.0, 0), 1.0);
+        assert!(chi_square_tail(50.0, 1) < 1e-6);
+    }
+}

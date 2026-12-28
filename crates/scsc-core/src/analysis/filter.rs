@@ -135,3 +135,46 @@ impl Metric {
         if m.under_load { None } else { self.of(m) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::tests::{MONDAY, check};
+
+    #[test]
+    fn hiding_checks_under_load_keeps_the_idle_ones() {
+        let hide = Filter {
+            hide_under_load: true,
+            ..Filter::default()
+        };
+        let mut m = check(MONDAY, Some(1.0));
+        assert!(hide.matches(&m));
+        m.under_load = true;
+        assert!(!hide.matches(&m));
+    }
+
+    #[test]
+    fn each_field_of_the_connection_picks_one_by_itself() {
+        let text = || Some("a".to_string());
+        let picks: [fn(&mut Filter, Option<String>); 6] = [
+            |f, _| f.conn_type = Some(ConnType::Wifi),
+            |f, a| f.isp = a,
+            |f, a| f.network = a,
+            |f, _| f.wifi_band = Some(Band::Ghz5),
+            |f, a| f.access_point = a,
+            |f, a| f.hostname = a,
+        ];
+        for (i, set) in picks.iter().enumerate() {
+            let mut f = Filter::default();
+            set(&mut f, text());
+            assert!(f.picks_connection(), "field {i}: {f:?}");
+        }
+        // A test server is no connection.
+        let f = Filter {
+            download_server: text(),
+            upload_server: text(),
+            ..Filter::default()
+        };
+        assert!(!f.picks_connection());
+    }
+}
