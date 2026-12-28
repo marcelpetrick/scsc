@@ -214,6 +214,7 @@ fn lock_check(db: &Path) -> Result<CheckLock, Box<dyn std::error::Error>> {
 fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
     let store = open_store(db)?;
     let _lock = lock_collector(db)?;
+    store.still_fits()?;
     let dashboard = match args.serve {
         true => Some(Dashboard::start(db.into(), args.port)?),
         false => None,
@@ -259,6 +260,7 @@ fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
     };
     let began = now_ms();
     if let Some(store) = &mut store {
+        store.still_fits()?;
         args.apply_limit(store)?;
         store.begin_check(began)?;
     }

@@ -186,6 +186,19 @@ impl fmt::Display for StoreError {
     }
 }
 
+impl StoreError {
+    /// Names the damaged file.
+    fn of(self, path: &Path) -> Self {
+        match self {
+            Self::Damaged { detail, .. } => Self::Damaged {
+                path: Some(path.into()),
+                detail,
+            },
+            e => e,
+        }
+    }
+}
+
 /// The way out of a file that cannot be used.
 fn start_again(path: Option<&Path>) -> String {
     let path = path.map_or("the file".into(), |p| p.display().to_string());
@@ -491,20 +504,22 @@ impl Store {
         if !path.exists() {
             return Ok(false);
         }
-        let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok((1..MIGRATIONS.len() as i64).contains(&schema_version(&conn, path)?))
+        let version = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| schema_version(&conn, path))
+            .map_err(|e| e.of(path))?;
+        Ok((1..MIGRATIONS.len() as i64).contains(&version))
     }
 
     /// Opens the database, creates it if there is none, or updates its format. A given
     /// size limit is stored in it; without one, the stored limit stays.
     pub fn open(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
-        Self::open_checked(path, max_bytes).map_err(|e| match e {
-            StoreError::Damaged { detail, .. } => StoreError::Damaged {
-                path: Some(path.into()),
-                detail,
-            },
-            e => e,
-        })
+        Self::open_checked(path, max_bytes).map_err(|e| e.of(path))
+    }
+
+    /// An error when a newer program has changed the format since this one opened the file. To
+    /// be asked under the lock, before anything is written.
+    pub fn still_fits(&self) -> Result<()> {
+        schema_version(&self.conn, &self.path).map(|_| ())
     }
 
     fn open_checked(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
@@ -841,9 +856,11 @@ fn write_copy(from: &Path, part: &Path) -> Result<()> {
 /// After this, the copy survives a power cut.
 fn finish_copy(part: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::File::open(part)?.sync_all()?;
+    let place = part.canonicalize()?;
+    // Before the copy gets its name: a folder that cannot be opened must not collect copies.
+    let folder = std::fs::File::open(place.parent().unwrap_or(&place))?;
     std::fs::rename(part, to)?;
-    let folder = to.canonicalize()?;
-    std::fs::File::open(folder.parent().unwrap_or(&folder))?.sync_all()
+    folder.sync_all()
 }
 
 fn insert_one(conn: &Connection, outcome: &Outcome) -> Result<()> {
@@ -1320,7 +1337,10 @@ mod tests {
             .unwrap();
         let store = Store::open(&path, NO_LIMIT).unwrap();
         assert_eq!(store.info().unwrap().count, 1);
+        store.still_fits().unwrap();
         store.conn.pragma_update(None, "user_version", 99).unwrap();
+        // This program had the file open while a newer one updated it.
+        assert!(store.still_fits().is_err());
         drop(store);
         for error in [
             Store::open(&path, NO_LIMIT).err().unwrap(),
@@ -1765,6 +1785,18 @@ mod tests {
         let before = names(dir.path());
         assert!(copy_database(&path, &dir.path().join("copy")).is_err());
         assert_eq!(names(dir.path()), before);
+    }
+
+    #[test]
+    fn a_damaged_file_is_named_before_an_update() {
+        let (_dir, path) = temp();
+        drop(Store::open(&path, None).unwrap());
+        // The list of the tables, behind the head of the file.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[100..400].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        let error = Store::is_older(&path).unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
     }
 
     #[test]
