@@ -25,6 +25,7 @@
 |---|---|
 | No test notices when `run` or `once` forget to look at the file format again under the lock | The file would have to change between two steps of the running program, and nothing outside can hit that moment reliably. |
 | If the system fails to sync the folder of a copy, the copy stays, and each new try adds one | Only with a defective disk; the database is unchanged and no data is lost. |
+| When a file or folder is not writable, the error does not name it; `status` then shows nothing in a read-only folder | The file stays as it was, and the program ends with an error. Clearer texts can come later. |
 
 ## Feedback log
 

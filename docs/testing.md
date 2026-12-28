@@ -23,7 +23,7 @@ To remove the fetched tools, delete the folder `.pipeline-tools`.
 |---|---|---|
 | all | Tool check | A tool is missing or has another version than the pinned one |
 | `lint` | No Python or JavaScript (REQ-016) | The repository holds such a file, a script that starts Python or Node, or a `package.json` or `pyproject.toml` |
-| `lint` | SPDX headers | A Rust, shell, HTML, CSS or YAML file does not name its license in the first five lines |
+| `lint` | SPDX headers | A Rust, shell, HTML, CSS or YAML file or a systemd unit does not name its license in the first five lines |
 | `lint` | shellcheck, actionlint, ryl, rumdl | A shell script, workflow, YAML file or Markdown file has a finding |
 | `lint` | cargo fmt, clippy | The format differs, or clippy warns; for the native crates, and for the dashboard on WebAssembly |
 | `supply` | cargo-deny | A dependency has a license that is not in `deny.toml`, a known security problem, or another source than crates.io |
@@ -33,7 +33,7 @@ To remove the fetched tools, delete the folder `.pipeline-tools`.
 | `build` | `cargo xtask build` | The dashboard does not have exactly its four files, or the program reports another version than `Cargo.toml` |
 | `build` | Smoke test | The release program cannot write demo data, or its server does not return the four files and `/api/info`, or it accepts a foreign `Host` header (REQ-015) |
 | `build` | License texts | A crate in the program or the dashboard has no license text and no written exception in `xtask/src/licenses.rs` |
-| `build` | Release archive | The archive does not hold exactly the program, `README.md`, `LICENSE` and the two files with the license texts |
+| `build` | Release archive | The archive does not hold exactly the program, `scsc.service`, `README.md`, `LICENSE` and the two files with the license texts |
 | `e2e` | End-to-end tests | A user journey through the release program in a real browser fails |
 
 Every Cargo step uses `--locked`: an outdated `Cargo.lock` is an error.

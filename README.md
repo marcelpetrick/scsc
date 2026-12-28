@@ -40,7 +40,7 @@ One real check by hand, and what is stored so far. Some lines are left out:
 - **Varied checks:** minute, test server, amount of data, connections and order change at random. The results then show normal use rather than a test that a provider could recognise. This makes the checks harder to spot, not invisible.
 - **Where jitter starts:** each check pings your router, the first router of your provider and the test server side by side.
 - **Context for every result:** connection type, provider, wifi signal and band, and test server.
-- **How busy the computer is,** in every check and every minute: processor use, memory, swap, and how many tasks wait for a processor or the disk. A check on a busy computer is marked and does not count for the verdicts.
+- **How busy the computer is,** in every check and every minute: processor use, memory, swap, and how many tasks wait for a processor or the disk. A check on a busy computer is marked and does not count for the verdicts on speed. For jitter it counts, unless you tick "Hide checks under load".
 - **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, light and dark.
 - **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
 - **Keeps your data across updates:** a new version takes over the database of every older one, and copies it before it changes the file format.
@@ -85,7 +85,7 @@ With this, SCSC starts at each login and comes back after a crash. You need syst
 | Command | What it does |
 |---|---|
 | `journalctl --user -u scsc.service -f` | Shows each check as it ends |
-| `systemctl --user stop scsc.service` | Ends SCSC until the next login or `start`, for example to update it |
+| `systemctl --user stop scsc.service` | Ends SCSC until the next login or `start`, for example to update it. With `enable-linger`, until the next start of the computer |
 | `systemctl --user disable --now scsc.service` | Ends SCSC and the start at login |
 
 It ends when you log out. To let it go on without a login, run `loginctl enable-linger`.

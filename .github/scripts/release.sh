@@ -5,8 +5,8 @@
 # program.yml in .github/workflows.
 #
 #   release.sh check-tag <tag>          fails unless the tag is v<version in Cargo.toml>
-#   release.sh package <target> <dir>   packs target/release/scsc, README, LICENSE and the license
-#                                       texts from "cargo xtask licenses"
+#   release.sh package <target> <dir>   packs target/release/scsc, scsc.service, README, LICENSE
+#                                       and the license texts from "cargo xtask licenses"
 #   release.sh changelog <tag>          prints the changes since the version tag before this one
 
 set -euo pipefail
