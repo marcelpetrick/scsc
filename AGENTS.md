@@ -105,6 +105,14 @@ The work is complete when the plan shows every step as done, CI is green, and no
 - Never store or log the public IP address, the city, the coordinates or the address of the provider's router.
 - "Not measured" is never shown or stored as zero.
 
+## Data of older versions (this project)
+
+Each release must take over the database of every older release without losing data (REQ-020).
+
+- Never change a step in `MIGRATIONS`; only append one. Keep each old value, or write in the release notes what is converted and why.
+- For a release with a new file format, add a small database written by the version before it to `crates/scsc/tests/data`, and list it in `RELEASED_DATABASES`. The tests open each of them.
+- Never remove the copy that SCSC makes before it updates a file.
+
 ## Releases (this project)
 
 1. Set the version in the root `Cargo.toml` and commit it as `chore(release): ...`.

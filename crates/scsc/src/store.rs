@@ -471,6 +471,8 @@ pub struct Cleanup {
 pub struct Store {
     db: Db,
     pulses_since_size_check: usize,
+    /// The copy of the file from before its format was updated just now.
+    pub old_copy: Option<PathBuf>,
     /// Replaced in tests to simulate a full disk.
     compact: fn(&Connection) -> rusqlite::Result<()>,
 }
@@ -515,7 +517,7 @@ impl Store {
         // A stored check survives even a power cut.
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        migrate(&mut conn, path)?;
+        let old_copy = migrate(&mut conn, path, copy_database)?;
         let store = Self {
             db: Db {
                 conn,
@@ -523,6 +525,7 @@ impl Store {
                 version: MIGRATIONS.len() as i64,
             },
             pulses_since_size_check: 0,
+            old_copy,
             compact: |conn| conn.execute_batch("VACUUM"),
         };
         if let Some(max_bytes) = max_bytes {
@@ -752,7 +755,13 @@ fn schema_version(conn: &Connection, path: &Path) -> Result<i64> {
     }
 }
 
-fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
+/// Brings the file to the current format. The data of an older one is copied before, and the
+/// name of that copy comes back. Without a copy the file stays as it is.
+fn migrate(
+    conn: &mut Connection,
+    path: &Path,
+    copy_to: fn(&Path, &Path) -> Result<()>,
+) -> Result<Option<PathBuf>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Read inside the transaction: another process may have been faster.
     let version = schema_version(&tx, path)?;
@@ -761,14 +770,45 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
         .and_then(|v| MIGRATIONS.get(v..))
         .unwrap_or_default();
     if steps.is_empty() {
-        return Ok(());
+        return Ok(None);
+    }
+    // Nobody else can write now, so the copy holds everything.
+    let copy = (version > 0).then(|| {
+        let mut name = path.as_os_str().to_owned();
+        let now = jiff::Timestamp::now().as_millisecond();
+        name.push(format!(".format-{version}.{now}.bak"));
+        PathBuf::from(name)
+    });
+    if let Some(copy) = &copy {
+        copy_to(path, copy)?;
     }
     for step in steps {
         tx.execute_batch(step)?;
     }
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
-    Ok(tx.commit()?)
+    tx.commit()?;
+    Ok(copy)
+}
+
+/// Writes the database to a new file, which gets its name only when it is complete.
+fn copy_database(from: &Path, to: &Path) -> Result<()> {
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let failed = |e| StoreError::Io(to.into(), e);
+    let written = connect(from, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| Ok(conn.execute("VACUUM INTO ?1", [part.to_string_lossy()])?))
+        .and_then(|_| {
+            std::fs::File::open(&part)
+                .and_then(|f| f.sync_all())
+                .map_err(failed)
+        })
+        .and_then(|()| std::fs::rename(&part, to).map_err(failed));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
 }
 
 fn insert_one(conn: &Connection, outcome: &Outcome) -> Result<()> {
@@ -1578,6 +1618,114 @@ mod tests {
             assert_eq!(layout(&store), layout(&new), "format {version}");
             assert_eq!(store.starts_since(0).unwrap(), [5]);
         }
+    }
+
+    /// A database of each released version. Append one with every release that has a new format.
+    const RELEASED_DATABASES: [&str; 1] = [include_str!("../tests/data/v0.1.0.sql")];
+
+    /// Every stored value: table, column, position and the value as text.
+    fn values(conn: &Connection) -> Vec<(String, String, usize, String)> {
+        let sql = "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let tables = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        let mut all = Vec::new();
+        for table in tables.map(|t| t.unwrap()) {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+            let mut rows = stmt.query([]).unwrap();
+            let mut position = 0;
+            while let Some(row) = rows.next().unwrap() {
+                for (i, column) in columns.iter().enumerate() {
+                    let value = format!("{:?}", row.get_ref(i).unwrap());
+                    all.push((table.clone(), column.clone(), position, value));
+                }
+                position += 1;
+            }
+        }
+        all
+    }
+
+    // A version that converts a value on purpose has to say so here.
+    #[test]
+    fn databases_of_released_versions_keep_every_value() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, sql) in RELEASED_DATABASES.iter().enumerate() {
+            let path = dir.path().join(format!("{i}.db"));
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(sql).unwrap();
+            let before = values(&old);
+            drop(old);
+            for table in [
+                "measurements",
+                "ping_samples",
+                "pulses",
+                "samples",
+                "started",
+            ] {
+                assert!(before.iter().any(|v| v.0 == table), "{table} is empty");
+            }
+            let store = Store::open(&path, None).unwrap();
+            let after: std::collections::HashSet<_> = values(&store.conn).into_iter().collect();
+            for value in &before {
+                assert!(after.contains(value), "lost: {value:?}");
+            }
+            assert_eq!(store.range(None, None).unwrap().len(), 3);
+            assert_eq!(store.limit().unwrap(), 77_000_000);
+        }
+    }
+
+    #[test]
+    fn a_new_format_leaves_a_copy_of_the_old_file() {
+        for version in 1..MIGRATIONS.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.db");
+            let conn = released_file(&path, version);
+            insert_old(&conn, 5, Some(1.0), Some(1.0));
+            let before = values(&conn);
+            drop(conn);
+            let copy = Store::open(&path, None).unwrap().old_copy.clone().unwrap();
+            assert_eq!(copy.parent(), path.parent());
+            let name = copy.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with(&format!("a.db.format-{version}.")),
+                "{name}"
+            );
+            assert_eq!(values(&Connection::open(&copy).unwrap()), before);
+            // The copy is a whole database, and the file is not copied again.
+            assert_eq!(
+                Db::open_read_only(&copy)
+                    .unwrap()
+                    .unwrap()
+                    .info()
+                    .unwrap()
+                    .count,
+                1
+            );
+            assert_eq!(Store::open(&path, None).unwrap().old_copy, None);
+        }
+        let (_dir, path) = temp();
+        assert_eq!(
+            Store::open(&path, None).unwrap().old_copy,
+            None,
+            "a new file"
+        );
+    }
+
+    #[test]
+    fn without_a_copy_the_old_file_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        insert_old(&released_file(&path, 1), 5, Some(1.0), Some(1.0));
+        let mut conn = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let blocked = |_: &Path, _: &Path| -> Result<()> {
+            Err(StoreError::Io(
+                "a.db".into(),
+                std::io::ErrorKind::StorageFull.into(),
+            ))
+        };
+        let error = migrate(&mut conn, &path, blocked).unwrap_err();
+        assert!(error.to_string().starts_with("a.db: "), "{error}");
+        assert_eq!(schema_version(&conn, &path).unwrap(), 1);
     }
 
     #[test]

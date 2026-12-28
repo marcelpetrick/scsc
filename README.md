@@ -40,6 +40,8 @@ SCSC uses the programs `ip`, `ping` and, for wifi details, `iw`.
 3. Copy the program `scsc` into a folder of your `PATH`, for example `~/.local/bin`.
 4. Run `scsc --version`. It prints the version.
 
+To update, end SCSC with Ctrl-C and replace the program. The new version goes on with your data. If it needs another file format, it first writes a complete copy next to the database, with a name like `scsc.db.format-3.….bak`, and tells you so. An older version cannot open the updated file, but it can open the copy. Delete the copy when you no longer need it.
+
 ## Use
 
 For a first try, start `scsc run --serve` and leave it open: the first verdicts need some checks, and before that the dashboard says "not enough data".

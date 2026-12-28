@@ -24,7 +24,7 @@ use crate::demo;
 use crate::plan::{Limits, MAX_CAP_MIB, MIB, Plan};
 use crate::report::{self, Terminal};
 use crate::server::{DEFAULT_PORT, Dashboard};
-use crate::store::{Db, Store};
+use crate::store::{Db, Store, StoreError};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -185,8 +185,19 @@ fn default_db(xdg_data: Option<OsString>, home: Option<PathBuf>) -> Option<PathB
     Some(data.join("scsc/scsc.db"))
 }
 
-fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
+fn open_store(db: &Path) -> Result<Store, StoreError> {
     let store = Store::open(db, None)?;
+    if let Some(copy) = &store.old_copy {
+        report::warn(&format!(
+            "the database has a new format now; a copy of the old one is in {}",
+            copy.display()
+        ));
+    }
+    Ok(store)
+}
+
+fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
+    let store = open_store(db)?;
     let _lock = CollectorLock::acquire(db)?
         .ok_or_else(|| format!("another collector is running for {}", db.display()))?;
     let dashboard = match args.serve {
@@ -224,7 +235,7 @@ fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
 fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
     // Open first: better no check than one whose result is lost.
     let mut store = match keep {
-        true => Some(Store::open(db, None)?),
+        true => Some(open_store(db)?),
         false => None,
     };
     // Without a database there is no collector either.

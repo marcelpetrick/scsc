@@ -10,6 +10,7 @@
 | 3 | Review in a fresh context, merge, real checks | all | done |
 | 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | done |
 | 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | done with the tag `v0.1.0` |
+| 6 | v0.1.1: safe take-over of older databases, `scsc demo` can be stopped, clean paths in the terminal, updated crates, new pictures | REQ-017, 018, 019, 020 | done with the tag `v0.1.1` |
 
 ## Risks
 
@@ -33,3 +34,5 @@
 | 2026-12-26 | Crash-safe | REQ-018 |
 | 2026-12-27 | Finish everything, up to the public release | step 5 |
 | 2026-12-27 | More work side by side: up to eight subagents | AGENTS.md |
+| 2026-12-28 | Each release takes over older databases, so that no data is lost | REQ-020, D-020, step 6 |
+| 2026-12-28 | Maintenance without mutation tests, crate updates, new pictures, public release | step 6 |

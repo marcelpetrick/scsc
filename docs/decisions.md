@@ -21,3 +21,4 @@
 | D-017 | 2026-12-27 | coordinator | The license CDLA-Permissive-2.0 is allowed for `webpki-roots` only. | It covers the list of root certificates and is compatible. |
 | D-019 | 2026-12-27 | coordinator | The data limit of a check wins over a second try. | When a server hangs or refuses only some connections, data may already be on its way. Then the value is missing instead of the limit being exceeded. |
 | D-018 | 2026-12-27 | coordinator | CI builds the release archives on both kinds of processor on `main`, on `wip/v*` branches and on pull requests to `main`, with the same workflow file as the release. | Before, these builds ran for the first time after the tag was pushed. Other branches skip them to keep CI short. |
+| D-020 | 2026-12-28 | owner | Each release takes over the data of older versions (REQ-020). SCSC copies the file before it changes its format. | The measurements cannot be made again. The copy also allows a way back to the older version. |
