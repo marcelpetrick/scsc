@@ -371,8 +371,11 @@ fn fill_demo(file: &Path, stop: &Stop) -> Outcome {
     let demo = demo::generate(now_ms(), &TimeZone::system(), DEMO_SEED);
     go_on()?;
     let mut store = Store::open(file, None)?;
-    store.insert_all(&demo.checks)?;
-    go_on()?;
+    // In parts, so that Ctrl-C need not wait for all of them.
+    for part in demo.checks.chunks(100) {
+        store.insert_all(part)?;
+        go_on()?;
+    }
     store.insert_pulses(&demo.pulses)?;
     go_on()?;
     print(&format!(
