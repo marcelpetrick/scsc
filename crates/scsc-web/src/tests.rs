@@ -11,10 +11,10 @@ use crate::format as f;
 use crate::pulses;
 use crate::scale::{axis_limit, heat_level, nice_axis, time_ticks};
 use crate::series::{
-    Mode, Point, bucket_at, count_visible, line_segments, lines, max_gap, mode, nearest, points,
-    visible,
+    Mode, Point, Stop, Tie, across, bucket_at, count_visible, line_segments, lines, max_gap, mode,
+    nearest, points, ties, visible,
 };
-use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters};
+use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters, name_of};
 use crate::table::{Column, Table, page_count};
 use crate::text;
 use crate::tiles::{Shown, Tile, Tone, tiles};
@@ -284,6 +284,90 @@ fn a_busy_computer_is_skipped_by_the_line_but_kept_as_a_point() {
         line_segments(&p, 3.0 * HOUR as f64),
         [vec![(p[0].t, 20.0), (p[2].t, 90.0)]]
     );
+}
+
+/// Hours and values at both ends of each dashed line.
+fn hours(ties: &[Tie]) -> Vec<[(f64, f64); 2]> {
+    let hour = |(t, v): (f64, f64)| ((t - T0) / HOUR as f64, v);
+    ties.iter().map(|tie| tie.map(hour)).collect()
+}
+
+const GAP: f64 = 2.5 * HOUR as f64;
+
+// REQ-026
+#[test]
+fn dashes_go_through_checks_under_load() {
+    let v = Some(90.0);
+    let mut p = series(&[(0, v), (1, Some(20.0)), (2, Some(30.0)), (3, v), (4, v)]);
+    (p[1].busy, p[2].busy) = (true, true);
+    assert_eq!(
+        hours(&ties(&p, &window(0.0, 1.0), Mode::Single, GAP)),
+        [
+            [(0.0, 90.0), (1.0, 20.0)],
+            [(1.0, 20.0), (2.0, 30.0)],
+            [(2.0, 30.0), (3.0, 90.0)]
+        ],
+        "from 3 to 4 the solid line is enough"
+    );
+    // A check under load without a value neither ends the solid line nor asks for a dash.
+    p[1].v = None;
+    p[2].v = None;
+    let wide = 3.5 * HOUR as f64;
+    assert!(ties(&p, &window(0.0, 1.0), Mode::Single, wide).is_empty());
+    assert_eq!(line_segments(&p, wide).len(), 1);
+}
+
+// REQ-026
+#[test]
+fn dashes_go_straight_over_breaks_and_never_to_zero() {
+    let v = Some(90.0);
+    let p = series(&[(0, v), (1, v), (2, None), (3, Some(70.0)), (9, v), (10, v)]);
+    assert_eq!(
+        hours(&ties(&p, &window(0.0, 1.0), Mode::Single, GAP)),
+        [[(1.0, 90.0), (3.0, 70.0)], [(3.0, 70.0), (9.0, 90.0)]]
+    );
+    // The window lies inside of a break, and the checks next to it have no value.
+    let p = series(&[(0, v), (1, None), (40, None), (50, Some(10.0)), (51, v)]);
+    let inside = window(0.5, 1.0);
+    assert_eq!(
+        hours(&ties(&p, &inside, Mode::Single, GAP)),
+        [[(0.0, 90.0), (50.0, 10.0)]]
+    );
+    // Before the first and after the last value there is nothing to connect.
+    assert!(ties(&p, &window(3.0, 4.0), Mode::Single, GAP).is_empty());
+    assert!(ties(&p, &window(-2.0, -1.0), Mode::Single, GAP).is_empty());
+    assert!(ties(&[], &inside, Mode::Single, GAP).is_empty());
+}
+
+// REQ-026
+#[test]
+fn dashes_connect_the_medians_of_long_times() {
+    let day = |day: i64, v: f64| (0..24).map(move |h| (day * 24 + h, Some(v + h as f64)));
+    let values: Vec<(i64, Option<f64>)> = day(0, 10.0)
+        .chain(day(1, 20.0))
+        .chain(day(9, 50.0))
+        .collect();
+    let mut p = series(&values);
+    let buckets = Mode::Buckets {
+        width_ms: 24 * HOUR,
+        offset_ms: 0,
+    };
+    let wanted = [[(36.0, 31.5), (9.0 * 24.0 + 12.0, 61.5)]];
+    let all = window(0.0, 10.0);
+    assert_eq!(hours(&ties(&p, &all, buckets, GAP)), wanted);
+    let seen = lines(&p, &all, buckets, GAP);
+    assert_eq!(across(&seen), ties(&p, &all, buckets, GAP));
+    // Nothing but the break is in sight: the same line, between the same medians.
+    let dashes = hours(&ties(&p, &window(4.0, 5.0), buckets, GAP));
+    assert!(dashes.contains(&wanted[0]), "{dashes:?}");
+    // Checks under load are in no median, so they are no place to start from.
+    for p in &mut p[48..] {
+        p.busy = true;
+    }
+    assert!(ties(&p, &all, buckets, GAP).is_empty());
+    // The same holds for a check without a value, also outside of the window.
+    p[47].v = None;
+    assert!(ties(&p, &window(4.0, 5.0), buckets, GAP).is_empty());
 }
 
 #[test]
@@ -778,6 +862,30 @@ fn pulse_lines_stop_at_losses_and_gaps() {
     );
 }
 
+// REQ-026
+#[test]
+fn dashes_connect_the_every_minute_lines() {
+    let stop = |(t, v, high): pulses::Triple| Stop {
+        t,
+        v,
+        low: v,
+        high,
+        slow: false,
+    };
+    let lines: Vec<Vec<Stop>> = pulses::lines(&some_pulses(), |b| &b.internet)
+        .into_iter()
+        .map(|line| line.into_iter().map(stop).collect())
+        .collect();
+    let minute = |tie: &Tie| tie.map(|(t, v)| ((t - T0) / 60_000.0, v));
+    let ties = across(&lines);
+    assert_eq!(
+        ties.iter().map(minute).collect::<Vec<_>>(),
+        [[(1.5, 20.0), (3.5, 20.0)], [(3.5, 20.0), (30.5, 20.0)]],
+        "over a lost ping and over a break"
+    );
+    assert!(across(&lines[..1]).is_empty() && across(&[]).is_empty());
+}
+
 #[test]
 fn outages_are_found_by_time() {
     let list = [outage(None)];
@@ -920,13 +1028,29 @@ fn themes_and_tabs_have_a_fixed_round() {
         Theme::System,
         Theme::System.next(),
         Theme::System.next().next(),
+        Theme::System.next().next().next(),
     ];
-    assert_eq!(round, [Theme::System, Theme::Light, Theme::Dark]);
-    assert_eq!(round[2].next(), Theme::System);
+    assert_eq!(
+        round,
+        [Theme::System, Theme::Light, Theme::Dark, Theme::Neon]
+    );
+    assert_eq!(round[3].next(), Theme::System);
     assert_eq!(
         round.map(Theme::label),
-        ["Theme: system", "Theme: light", "Theme: dark"]
+        [
+            "Theme: system",
+            "Theme: light",
+            "Theme: dark",
+            "Theme: neon"
+        ]
     );
+    // The page has this name in "data-theme", and the browser remembers it.
+    assert_eq!(name_of(&Theme::Neon), "neon");
+    let neon = Prefs {
+        theme: Theme::Neon,
+        ..Prefs::default()
+    };
+    assert_eq!(Prefs::parse(Some(&neon.to_json())), neon);
     assert_eq!(Tab::ALL.map(Tab::id), ["overview", "jitter", "checks"]);
     let mut p = Prefs {
         down_slots: vec!["d".into()],

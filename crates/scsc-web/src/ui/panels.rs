@@ -539,7 +539,8 @@ pub fn server_legend(app: &App) {
     with_id("server-legend", |list| {
         dom::clear(list);
         // The colours of the servers would contradict those of the two directions.
-        for id in ["key-down", "key-up"] {
+        // Lines without a colour of their own have no dashes (REQ-026).
+        for id in ["key-down", "key-up", "key-dashed"] {
             show(id, app.prefs.color_by.is_none());
         }
         let Some(phase) = app.prefs.color_by else {

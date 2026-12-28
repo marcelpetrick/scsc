@@ -94,6 +94,90 @@
   --h0: #0e3d7e; --h1: #1757ac; --h2: #2370cd; --h3: #338ced; --h4: #6aabf1; --h5: #9dc8f7; --h6: #cce3fd;
 }
 
+/* Theme "Neon" (REQ-025): lights behind panels that are nearly clear. The tests in palette.rs
+   read these values. The canvas needs #rrggbb for all colours that it draws with. */
+:root[data-theme="neon"] {
+  color-scheme: dark;
+  --ink: #f3f6ff;
+  --ink-2: #c3cce8;
+  --surface: #0a0e22;
+  --grid: #262f55;
+  --axis: #56639a;
+  --glass: rgba(16, 20, 44, 0.32);
+  --glass-solid: #10142c;
+  --glass-filter: blur(28px) saturate(1.5);
+  --sheen: rgba(255, 255, 255, 0.08);
+  --chart: rgba(8, 11, 28, 0.5);
+  --dialog: rgba(13, 17, 40, 0.92);
+  --tip: rgba(13, 17, 40, 0.9);
+  --edge: rgba(214, 226, 255, 0.3);
+  --control: rgba(255, 255, 255, 0.07);
+  --control-on: #9be7ff;
+  --control-on-ink: #06121f;
+  --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 0 36px rgba(168, 190, 255, 0.05), 0 18px 48px rgba(0, 0, 0, 0.5);
+  --bg: #060814;
+  --blob-1: #3b1a8f;
+  --blob-2: #0a4276;
+  --blob-3: #6e1457;
+  --blob-4: #064b49;
+  --down: #2fa8ff;
+  --up: #ff8a3d;
+  --net: #2af0c8;
+  --isp: #ffb51f;
+  --gateway: #b08cff;
+  --loaded: #a3a9b8;
+  --other: #a3a9b8;
+  --critical: #ff4d5e;
+  --good-ink: #6cf08a;
+  --bad-ink: #ffb3ba;
+  --h0: #1b2a6b; --h1: #2145a5; --h2: #2467d6; --h3: #2f8bf5; --h4: #5cb0ff; --h5: #96cfff; --h6: #d2ebff;
+}
+:root[data-theme="neon"] body::before {
+  background:
+    radial-gradient(75vmax 65vmax at 4% -5%, var(--blob-1), transparent 72%),
+    radial-gradient(70vmax 60vmax at 104% 14%, var(--blob-2), transparent 72%),
+    radial-gradient(70vmax 60vmax at 88% 106%, var(--blob-3), transparent 72%),
+    radial-gradient(65vmax 60vmax at 6% 100%, var(--blob-4), transparent 72%),
+    var(--bg);
+}
+/* The light falls from above: it is brightest at the top edge and ends after a short way. */
+:root[data-theme="neon"] :is(.glass, .tip) {
+  background: linear-gradient(var(--sheen), transparent 88px), var(--glass);
+  border: 1px solid var(--edge);
+  border-radius: 26px;
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+}
+:root[data-theme="neon"] dialog.glass { background: linear-gradient(var(--sheen), transparent 88px), var(--dialog); }
+:root[data-theme="neon"] dialog::backdrop { background: rgba(3, 5, 14, 0.55); }
+:root[data-theme="neon"] .tip { background: linear-gradient(var(--sheen), transparent 40px), var(--tip); border-radius: 18px; }
+:root[data-theme="neon"] canvas { background: var(--chart); border-radius: 18px; }
+:root[data-theme="neon"] :is(button, select, input) { border-color: var(--edge); border-radius: 14px; }
+:root[data-theme="neon"] :is(button, select) { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22); }
+:root[data-theme="neon"] button:hover { border-color: var(--ink-2); }
+:root[data-theme="neon"] :is(button[aria-pressed="true"], button[aria-selected="true"]) {
+  border-color: transparent;
+  box-shadow: 0 0 18px rgba(155, 231, 255, 0.35);
+}
+:root[data-theme="neon"] .checks th button { border-color: transparent; box-shadow: none; }
+:root[data-theme="neon"] .choices { border-color: var(--edge); border-radius: 14px; }
+@media (max-width: 560px) {
+  :root[data-theme="neon"] .glass { border-radius: 20px; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-theme="neon"] {
+    --glass: rgba(16, 20, 44, 0.97);
+    --chart: rgba(10, 14, 34, 0.97);
+    --dialog: rgba(16, 20, 44, 0.97);
+    --tip: rgba(16, 20, 44, 0.97);
+    --glass-filter: none;
+  }
+}
+@media (forced-colors: active) {
+  :root[data-theme="neon"] .glass { border-color: CanvasText; }
+}
+/* End of the theme "Neon". */
+
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html { background: var(--bg); }
@@ -239,6 +323,7 @@ canvas { display: block; width: 100%; background: var(--surface); border-radius:
 .k-gateway { border-color: var(--gateway); }
 .k-loaded { border-color: var(--loaded); }
 .k-ref { border-top: 2px dashed var(--ink-2); border-radius: 0; }
+.k-dashed { width: 22px; border-top: 1px dashed var(--ink-2); border-radius: 0; }
 .k-outage { height: 12px; border: 0; background: color-mix(in srgb, var(--critical) 28%, transparent); }
 .mark { font-style: normal; font-size: 0.75rem; line-height: 1; }
 .m-slow, .m-lost { color: var(--critical); }

@@ -4,9 +4,12 @@
 //! Only `ui` needs a browser. All other modules are pure and tested natively.
 
 mod csv;
+mod curve;
 mod data;
 mod details;
 mod format;
+#[cfg(test)]
+mod palette;
 mod pulses;
 mod scale;
 mod series;

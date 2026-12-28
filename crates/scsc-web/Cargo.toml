@@ -23,7 +23,7 @@ console_error_panic_hook = "0.1"
 version = "0.3"
 features = [
   "AbortController", "AbortSignal", "AddEventListenerOptions", "Blob", "BlobPropertyBag",
-  "CanvasRenderingContext2d", "CssStyleDeclaration", "CustomEvent", "Document", "DocumentFragment",
+  "CanvasGradient", "CanvasRenderingContext2d", "CssStyleDeclaration", "CustomEvent", "Document", "DocumentFragment",
   "DomRect", "DomRectReadOnly", "DomTokenList", "Element", "Event", "EventTarget", "File", "Headers",
   "HtmlAnchorElement", "HtmlButtonElement", "HtmlCanvasElement", "HtmlCollection",
   "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "HtmlOptionElement", "HtmlSelectElement",
