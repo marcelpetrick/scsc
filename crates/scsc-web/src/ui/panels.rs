@@ -18,6 +18,7 @@ use crate::table::{Column, PAGE, connection, page_count};
 use crate::text::{self, Mood};
 use crate::tiles::{Shown, Tone, tiles};
 use crate::time;
+use crate::totals;
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -28,6 +29,7 @@ pub fn render(app: &mut App) {
     show("nomatch", app.shown.is_empty());
     show("results", !app.shown.is_empty());
     headline(app);
+    since_the_beginning(app);
     tabs(app);
     heat_map(app);
     servers(app);
@@ -81,7 +83,9 @@ fn state(app: &App) {
             info.db_path
         );
         set_text("storage", &text);
+        set_text("about-version", &format!("Version {}", info.version));
     }
+    show("about-version", app.info.is_some());
 }
 
 pub fn theme(app: &App) {
@@ -327,6 +331,24 @@ fn render_tiles(app: &App) {
             };
             add(&card, &make("span", class, &format!("{icon}{}", tile.note)));
             add(parent, &card);
+        }
+    });
+}
+
+/// Only new data changes these numbers, never a filter.
+fn since_the_beginning(app: &App) {
+    let info = app.info.as_ref();
+    let strip = info.and_then(|i| totals::strip(&i.totals, &dom::offset));
+    show("totals", strip.is_some());
+    let Some(strip) = strip else { return };
+    set_text("totals-since", &strip.since);
+    with_id("totals-numbers", |list| {
+        dom::clear(list);
+        for (label, value) in &strip.numbers {
+            let pair = make("div", "", "");
+            add(&pair, &make("dt", "", label));
+            add(&pair, &make("dd", "", value));
+            add(list, &pair);
         }
     });
 }
@@ -756,9 +778,7 @@ pub fn open_details(app: &mut App, id: i64) {
         samples: Samples::Loading,
     });
     render_samples(app);
-    if let Some(dialog) = by_id::<HtmlDialogElement>("details").filter(|d| !d.open()) {
-        let _ = dialog.show_modal();
-    }
+    open_dialog("details");
     net::load_samples(id);
     app.redraw();
 }
@@ -786,7 +806,12 @@ pub fn open_settings(app: &App) {
     contract_choices(app);
     set_input("s-slow", &format!("{:.0}", set.slow_share() * 100.0));
     set_input("s-jitter", &set.jitter_limit().to_string());
-    if let Some(dialog) = by_id::<HtmlDialogElement>("settings").filter(|d| !d.open()) {
+    open_dialog("settings");
+}
+
+/// The browser closes it with Escape and gives the focus back.
+pub fn open_dialog(id: &str) {
+    if let Some(dialog) = by_id::<HtmlDialogElement>(id).filter(|d| !d.open()) {
         let _ = dialog.show_modal();
     }
 }

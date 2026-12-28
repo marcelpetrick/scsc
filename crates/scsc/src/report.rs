@@ -8,7 +8,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use scsc_core::{Measurement, Outage, Status};
+use scsc_core::{Measurement, Outage, Status, Totals};
 
 use crate::store::{Cleanup, Info};
 
@@ -149,9 +149,7 @@ pub fn summary(m: &Measurement) -> String {
     if let Some(error) = &m.error {
         rows.push(("Problem", clean(error)));
     }
-    rows.iter()
-        .map(|(title, text)| format!("  {title:<11} {text}\n"))
-        .collect()
+    lines(&rows)
 }
 
 fn computer(m: &Measurement) -> String {
@@ -178,6 +176,41 @@ pub fn outage(o: &Outage) -> String {
         local_time(o.last_lost_ms),
         o.lost_pings
     )
+}
+
+/// What was done since the beginning, several lines for `scsc status`.
+pub fn totals(t: &Totals) -> String {
+    let Some(since) = t.since_ms else {
+        return "  nothing yet\n".into();
+    };
+    // Rounded to one digit this is 1000.0 MB, so it is written as 1.0 GB.
+    const GB_FROM: u64 = 999_950_000;
+    let moved = |bytes: u64| {
+        let (unit, name) = if bytes >= GB_FROM {
+            (1e9, "GB")
+        } else {
+            (1e6, "MB")
+        };
+        let amount = bytes as f64 / unit;
+        format!("{amount:.1} {name}, only for the checks of SCSC")
+    };
+    lines(&[
+        ("Since", local_time(since)),
+        ("Checks", t.checks.to_string()),
+        ("Download", moved(t.download_bytes)),
+        ("Upload", moved(t.upload_bytes)),
+        (
+            "Pings",
+            format!("{} sent, {} without a reply", t.pings_sent, t.pings_lost),
+        ),
+        ("Watched", format!("{} minutes", t.watched_minutes)),
+    ])
+}
+
+fn lines(rows: &[(&str, String)]) -> String {
+    rows.iter()
+        .map(|(title, text)| format!("  {title:<11} {text}\n"))
+        .collect()
 }
 
 /// `None` when nothing was deleted.
@@ -278,6 +311,32 @@ mod tests {
         assert!(outage(&o).contains("did not answer either"));
         o.gateway_lost = Some(false);
         assert!(outage(&o).contains("2 pings lost, the own router answered"));
+    }
+
+    #[test]
+    fn totals_have_all_numbers_with_a_fitting_unit() {
+        assert_eq!(totals(&Totals::default()), "  nothing yet\n");
+        let mut t = Totals {
+            checks: 11,
+            download_bytes: 999_900_000,
+            upload_bytes: 20_500_000_000,
+            pings_sent: 22,
+            pings_lost: 3,
+            watched_minutes: 44,
+            since_ms: Some(0),
+        };
+        let wanted = format!(
+            "  Since       {}\n  Checks      11\n  \
+             Download    999.9 MB, only for the checks of SCSC\n  \
+             Upload      20.5 GB, only for the checks of SCSC\n  \
+             Pings       22 sent, 3 without a reply\n  \
+             Watched     44 minutes\n",
+            local_time(0)
+        );
+        assert_eq!(totals(&t), wanted);
+        // Never "1000.0 MB".
+        t.download_bytes = 999_950_000;
+        assert!(totals(&t).contains("Download    1.0 GB,"));
     }
 
     #[test]

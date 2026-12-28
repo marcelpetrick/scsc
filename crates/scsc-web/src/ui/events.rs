@@ -599,6 +599,7 @@ fn table_and_dialogs() {
     on_id("details", "close", |_: Event| {
         with(|app| app.detail = None);
     });
+    on_click("about-open", |_| panels::open_dialog("about"));
     on_click("settings-open", |app| panels::open_settings(app));
     on_id("settings", "close", |_: Event| {
         let saved = by_id::<HtmlDialogElement>("settings").filter(|d| d.return_value() == "save");

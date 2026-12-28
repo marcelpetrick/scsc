@@ -251,6 +251,42 @@ fn a_contract_replaces_the_usual_speed_and_few_checks_give_no_verdict() {
     page.assert_clean();
 }
 
+// REQ-024
+#[test]
+fn the_about_screen_names_the_program_and_its_page() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("about-open");
+    page.wait_visible("about", true);
+    page.wait_text("about", "SCSC, simple continuous speed check");
+    page.wait_text("about", "Made by Marcel Petrick");
+    let info = scsc.get("/api/info");
+    let version = info["version"].as_str().expect("a version");
+    assert_eq!(page.text("about-version"), format!("Version {version}"));
+    // Only read: a click would leave this computer.
+    for (link, address) in [
+        ("about-project", "https://github.com/marcelpetrick/scsc"),
+        (
+            "about-issues",
+            "https://github.com/marcelpetrick/scsc/issues",
+        ),
+    ] {
+        let seen = page.eval(&format!(
+            "(() => {{ const a = document.querySelector('[data-testid={link}]'); \
+             return [a.href, a.target, a.rel].join(' '); }})()"
+        ));
+        assert_eq!(seen, format!("{address} _blank noopener noreferrer"));
+    }
+    page.key("Escape");
+    page.wait_visible("about", false);
+    let focused = page.eval("document.activeElement.id");
+    assert_eq!(focused, "about-open", "the focus comes back");
+    page.click("about-open");
+    page.click("about-close");
+    page.wait_visible("about", false);
+    page.assert_clean();
+}
+
 // REQ-012
 #[test]
 fn presets_wheel_drag_keys_and_buttons_change_the_time() {
@@ -307,6 +343,51 @@ fn presets_wheel_drag_keys_and_buttons_change_the_time() {
     page.key("+");
     page.key("0");
     page.wait_span("zero key", |s| near(s.hours(), all.hours(), 0.01));
+    page.assert_clean();
+}
+
+// REQ-023
+#[test]
+fn the_totals_ignore_the_filters_and_grow_with_new_data() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    // Each later answer of the server has 20000 checks more, as if a lot had happened.
+    page.before_load(
+        "let more = 0; const ask = window.fetch; window.fetch = async (...a) => { \
+         const r = await ask(...a); if (String(a[0]) !== '/api/info') return r; \
+         const d = await r.json(); d.totals.checks += more; more += 20000; \
+         return new Response(JSON.stringify(d)); };",
+    );
+    page.go();
+    page.wait_visible("totals", true);
+    let checks = scsc.checks();
+    let before = page.text("totals");
+    let gigabytes = |bytes: fn(&Measurement) -> Option<i64>| {
+        let sum: i64 = checks.iter().filter_map(bytes).sum();
+        format!("{} GB", shown(sum as f64 / 1e9))
+    };
+    for part in [
+        "Since the beginning".to_string(),
+        format!("Checks{}", checks.len()),
+        format!("Download{}", gigabytes(|m| m.download_bytes)),
+        format!("Upload{}", gigabytes(|m| m.upload_bytes)),
+        "not those of the whole computer".to_string(),
+    ] {
+        assert!(before.contains(&part), "{part}: {before}");
+    }
+
+    page.choose("f-conn", "Cable");
+    let cable = checks.iter().filter(|m| m.conn_type == ConnType::Ethernet);
+    page.click("range-all");
+    wait_count(&mut page, cable.count());
+    assert_eq!(page.text("totals"), before);
+
+    // The page looks once a minute. Its clock goes ahead, so that the test need not wait.
+    page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
+    page.wait_text(
+        "totals",
+        &format!("Checks21\u{a0}{:03}", checks.len() % 1_000),
+    );
     page.assert_clean();
 }
 
@@ -618,6 +699,10 @@ fn a_phone_needs_no_sideways_scrolling() {
     page.wait_visible("d-pings", true);
     assert_dialog_fits(&mut page, "details");
     page.click("details-close");
+    page.click("about-open");
+    page.wait_visible("about", true);
+    assert_dialog_fits(&mut page, "about");
+    page.click("about-close");
     page.click("settings-open");
     page.wait_visible("settings", true);
     assert_dialog_fits(&mut page, "settings");
@@ -779,6 +864,7 @@ fn an_empty_database_says_what_to_do() {
     page.wait_visible("state-empty", true);
     page.wait_text("state-empty", "scsc run");
     assert!(!page.visible("headline"), "no verdict without data");
+    assert!(!page.visible("totals"), "and nothing to add up");
     page.wait_text("storage", "0 checks");
     page.assert_clean();
 }

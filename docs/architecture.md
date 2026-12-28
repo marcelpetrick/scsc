@@ -43,7 +43,7 @@ flowchart TB
 
     subgraph scsc["SCSC [Software system]"]
         collector["<b>Collector</b><br/>[Container: Rust, scsc run or scsc once]<br/>Plans, measures and stores"]
-        db[("<b>Database</b><br/>[Container: SQLite file]<br/>Checks, samples, pings and the size limit")]
+        db[("<b>Database</b><br/>[Container: SQLite file]<br/>Checks, samples, pings, the size limit and totals")]
         server["<b>Dashboard server</b><br/>[Container: Rust, scsc run --serve or scsc serve]<br/>Only on 127.0.0.1"]
         page["<b>Dashboard</b><br/>[Container: WebAssembly, HTML and CSS in the browser]<br/>Analyses and draws"]
     end
@@ -64,6 +64,7 @@ flowchart TB
 - The server listens on 127.0.0.1 only and is read-only. It rejects requests whose `Host` header is not a loopback name (protection against DNS rebinding).
 - The server is a small one of our own on the standard library. It answers one request per connection, never reads a body, and limits the size and time of a request and the number of connections, so that no other local program or web page can block or crash the collector.
 - The database holds at most 100 MB by default. `run` and `once` change the limit with `--max-mb`, and the database remembers it. When it reaches the limit, one insert deletes the oldest 10 % of the checks once, with their samples, and the file is compacted.
+- The totals since the beginning are the sum of what is stored and what was deleted. Before the clean-up deletes checks and pings, it adds their numbers to the table `settings` (`gone_checks` and so on), in the same transaction. Reading takes both parts from one view of the file, so a clean-up at that moment changes no total. The totals hold the transfers and pings of SCSC, not those of the whole computer. A transfer that failed is not counted, because its amount of data is not stored; pings during a transfer are not stored one by one and not counted either ([D-024](decisions.md)).
 - Lock files next to the database allow one collector (`.lock`) and one check at a time (`.check.lock`). The system frees them after a crash.
 - The file carries the number of its format. `Store::open` brings an older one to the current format in one transaction, after a complete copy of the file ([REQ-020](requirements.md)). Released steps never change; reading works without an update.
 
@@ -111,4 +112,4 @@ The page says "not enough data" or nothing rather than something that may be wro
 
 ## HTTP API
 
-`GET /api/info`, `GET /api/pulses?from=&to=`, `GET /api/measurements?from=&to=` and `GET /api/measurements/<id>/samples` return the `Api*` types from `scsc_core::model` as JSON.
+`GET /api/info`, `GET /api/pulses?from=&to=`, `GET /api/measurements?from=&to=` and `GET /api/measurements/<id>/samples` return the `Api*` types from `scsc_core::model` as JSON. `/api/info` also holds the totals since the beginning.

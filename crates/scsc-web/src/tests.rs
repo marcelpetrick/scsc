@@ -1096,6 +1096,16 @@ fn names_are_complete() {
     names.dedup();
     assert_eq!(names.len(), Origin::ALL.len());
     assert_eq!(f::megabytes(12_400_000), "12.4 MB");
+    assert_eq!(f::amount(0), "0 MB");
+    assert_eq!(f::amount(12_400_000), "12.4 MB");
+    // Never "1000 MB".
+    assert_eq!(f::amount(999_499_999), "999 MB");
+    assert_eq!(f::amount(999_500_000), "1 GB");
+    assert_eq!(f::amount(23_440_000_000), "23.4 GB");
+    assert_eq!(f::amount(1_234_000_000_000), "1234 GB");
+    assert_eq!(f::count(9_999), "9999");
+    assert_eq!(f::count(10_000), "10\u{a0}000");
+    assert_eq!(f::count(1_002_003), "1\u{a0}002\u{a0}003");
     assert_eq!(
         [f::duration(HOUR), f::duration(24 * HOUR), f::duration(5)],
         ["1 h", "1 d", "less than 1 min"]

@@ -19,6 +19,7 @@
     <div class="buttons">
       <button type="button" id="theme" data-testid="theme">Theme: system</button>
       <button type="button" id="settings-open" data-testid="settings-open">Settings</button>
+      <button type="button" id="about-open" data-testid="about-open">About</button>
     </div>
   </header>
 
@@ -83,6 +84,13 @@
 
       <div id="results">
         <section id="tiles" class="tiles" data-testid="tiles" aria-label="Key numbers"></section>
+
+        <section id="totals" class="glass totals" data-testid="totals" aria-labelledby="totals-title" hidden>
+          <h2 id="totals-title">Since the beginning</h2>
+          <p id="totals-since" class="muted"></p>
+          <dl id="totals-numbers"></dl>
+          <p class="muted hint">Only the transfers of SCSC, not those of the whole computer. Filters do not change these numbers, and checks that were deleted at the size limit still count.</p>
+        </section>
 
         <section class="glass navigator" aria-label="Time axis">
           <div class="nav-row">
@@ -225,6 +233,19 @@
       <label class="field"><span>Slow is below, % of the contract or median. Against the median, a check must also be slower than the usual scatter.</span><input type="number" id="s-slow" data-testid="s-slow" min="5" max="100" step="1" required></label>
       <label class="field"><span>High jitter is above, ms</span><input type="number" id="s-jitter" data-testid="s-jitter" min="0.1" max="1000" step="any" required></label>
       <div class="buttons"><button type="submit" value="save" id="settings-save" data-testid="settings-save">Save</button><button type="submit" value="cancel" formnovalidate>Cancel</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="about" class="glass" data-testid="about" aria-labelledby="about-title">
+    <form method="dialog" id="about-form">
+      <h2 id="about-title">About</h2>
+      <div><p><strong>SCSC, simple continuous speed check</strong></p><p id="about-version" class="muted" data-testid="about-version" hidden></p></div>
+      <p>Is the line slow, or does it only feel like that? SCSC measures all day long, so that you can see when the connection is slow and why it jitters, instead of guessing from a single speed test.</p>
+      <p>Made by Marcel Petrick</p>
+      <p>Project page: <a href="https://github.com/marcelpetrick/scsc" target="_blank" rel="noopener noreferrer" data-testid="about-project">github.com/marcelpetrick/scsc</a></p>
+      <p>Questions and mistakes: <a href="https://github.com/marcelpetrick/scsc/issues" target="_blank" rel="noopener noreferrer" data-testid="about-issues">github.com/marcelpetrick/scsc/issues</a></p>
+      <p class="muted">Free software under the GNU GPL v3 or later. The measurements stay on this computer.</p>
+      <div class="buttons"><button type="submit" value="close" id="about-close" data-testid="about-close">Close</button></div>
     </form>
   </dialog>
 </body>
