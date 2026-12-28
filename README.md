@@ -17,6 +17,12 @@ The dashboard, with made-up demo data:
 
 ![Dashboard with a plain answer, filters, key values and the speed chart](docs/img/dashboard.png)
 
+The same page in the theme "Neon", and the about screen in it:
+
+![Dashboard in the theme Neon: glowing curves on dark, half transparent panels](docs/img/neon.png)
+
+![About screen: version, purpose, author, project page and license](docs/img/about.png)
+
 Each check opens with its speed curve and every single ping, here in the dark theme with made-up demo data:
 
 ![One check with its curves, the place where the jitter starts, and all measured values](docs/img/check-dark.png)
@@ -41,7 +47,7 @@ One real check by hand, and what is stored so far. Some lines are left out:
 - **Where jitter starts:** each check pings your router, the first router of your provider and the test server side by side.
 - **Context for every result:** connection type, provider, wifi signal and band, and test server.
 - **How busy the computer is,** in every check and every minute: processor use, memory, swap, and how many tasks wait for a processor or the disk. A check on a busy computer is marked and does not count for the verdicts on speed. For jitter it counts, unless you tick "Hide checks under load".
-- **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, light and dark.
+- **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, and the themes light, dark and Neon. Dashed lines show where the computer was busy or nothing was measured.
 - **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
 - **Keeps your data across updates:** a new version takes over the database of every older one, and copies it before it changes the file format.
 - **Totals since the beginning:** checks, data down and up, pings and minutes watched, in the dashboard and in `scsc status`. Deleted checks still count; transfers that failed do not.
