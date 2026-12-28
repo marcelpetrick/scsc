@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Writes the pictures for the documents: `docs/img/dashboard.png` and `docs/img/jitter.png`.
+//! Writes the pictures of the dashboard for the documents into `docs/img`.
 //!
 //! Run `cargo xtask build` first, then `cargo run -p scsc-e2e --example screenshots`.
 
@@ -23,6 +23,12 @@ fn main() {
     page.click("tab-jitter");
     page.scroll_to("tab-jitter");
     save(&mut page, &scsc, &folder.join("jitter.png"));
+    page.prefer("dark");
+    page.click("tab-checks");
+    page.click("row");
+    page.wait_visible("d-pings", true);
+    page.pixels("d-pings", "net");
+    save(&mut page, &scsc, &folder.join("check-dark.png"));
 }
 
 fn save(page: &mut Page, scsc: &Scsc, path: &Path) {

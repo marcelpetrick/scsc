@@ -3,6 +3,9 @@
 [![CI](https://github.com/marcelpetrick/scsc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/marcelpetrick/scsc/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/marcelpetrick/scsc)](https://github.com/marcelpetrick/scsc/releases/latest)
+[![Line coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmarcelpetrick%2Fscsc%2Fbadges%2Fline.json)](docs/testing.md#line-and-branch-coverage)
+[![Branch coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmarcelpetrick%2Fscsc%2Fbadges%2Fbranch.json)](docs/testing.md#line-and-branch-coverage)
+[![Share of Rust](https://img.shields.io/github/languages/top/marcelpetrick/scsc)](https://github.com/marcelpetrick/scsc/search?l=rust)
 
 SCSC checks your internet connection about once an hour while it runs in a terminal. It keeps the results in one local file and shows them in a dashboard in your browser. It answers two questions: is the line slower than usual, and where does the jitter start?
 
@@ -14,9 +17,17 @@ The dashboard, with made-up demo data:
 
 ![Dashboard with a plain answer, filters, key values and the speed chart](docs/img/dashboard.png)
 
+Each check opens with its speed curve and every single ping, here in the dark theme with made-up demo data:
+
+![One check with its curves, the place where the jitter starts, and all measured values](docs/img/check-dark.png)
+
 "Why does it jitter?", with made-up demo data:
 
 ![Share of checks by the place where the jitter starts, and what goes together with it](docs/img/jitter.png)
+
+One real check by hand, and what is stored so far. The computer was busy, and SCSC says so (some lines left out):
+
+![Terminal with one check: speeds, ping, jitter, connection and load, then the state of the database](docs/img/check.png)
 
 ## What it does
 
@@ -27,6 +38,7 @@ The dashboard, with made-up demo data:
 - **Context for every result:** connection type, provider, wifi signal and band, test server, and whether the computer was busy.
 - **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, light and dark.
 - **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
+- **Keeps your data across updates:** a new version takes over the database of every older one, and copies it before it changes the file format.
 - **Limited size:** when the database reaches 100 MB, the oldest 10 % of the checks are deleted.
 
 ## Install
