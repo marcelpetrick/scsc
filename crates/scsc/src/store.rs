@@ -1820,6 +1820,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_opened_collects_no_copies() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rights = |mode| {
+            std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let path = dir.path().join("a.db");
+        drop(released_file(&path, 1));
+        rights(0o300);
+        // Nothing is forbidden to root.
+        let forbidden = std::fs::File::open(dir.path()).is_err();
+        let tries = [Store::open(&path, None), Store::open(&path, None)];
+        rights(0o700);
+        if forbidden {
+            assert!(tries.iter().all(|t| t.is_err()));
+            drop(tries);
+            assert_eq!(names(dir.path()), ["a.db"]);
+        }
+    }
+
+    #[test]
     fn a_copy_has_the_rights_of_the_file_and_any_name() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;

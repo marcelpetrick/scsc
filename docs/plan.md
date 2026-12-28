@@ -18,6 +18,13 @@
 - Public test servers can go away. Answer: several servers; an error is stored as an error.
 - Wifi drivers and provider routers do not reveal everything. Answer: "not measured".
 
+## Open points
+
+| Point | Why it waits |
+|---|---|
+| No test notices when `run` or `once` forget to look at the file format again under the lock | It needs two program versions with different formats. Add the test with format 4. |
+| If the system fails to sync the folder of a copy, the copy stays, and each new try adds one | Only with a defective disk; the database is unchanged and no data is lost. |
+
 ## Feedback log
 
 | Date | Wish | Handled in |
