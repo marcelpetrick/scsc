@@ -235,3 +235,16 @@ pub fn positive(text: &str) -> Option<f64> {
         .ok()
         .filter(|v: &f64| v.is_finite() && *v > 0.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rust reads these words as numbers, but no line has such a speed.
+    #[test]
+    fn an_endless_number_is_no_value() {
+        for text in ["inf", "Infinity", "NaN", "1e999", "-inf", "-5"] {
+            assert_eq!(positive(text), None, "{text}");
+        }
+    }
+}

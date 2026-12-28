@@ -122,3 +122,20 @@ pub fn overview_drag(w: &Window, part: Part, dx: f64, width: f64, bounds: &Windo
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Callers may give the ends in any order.
+    #[test]
+    fn a_window_puts_its_ends_in_order() {
+        let day = 86_400_000.0;
+        let ordered = Window {
+            from: day,
+            to: 3.0 * day,
+        };
+        assert_eq!(Window::new(day, 3.0 * day), ordered);
+        assert_eq!(Window::new(3.0 * day, day), ordered);
+    }
+}

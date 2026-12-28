@@ -97,3 +97,32 @@ pub fn page_state(has_checks: bool, answered: bool, failed: bool) -> &'static st
         _ => "loading",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::check;
+
+    /// A queue in the wifi or the own router is no reason to limit the speed of the line.
+    #[test]
+    fn a_queue_at_home_is_not_a_queue_on_the_line() {
+        let facts = |ping_to_router_ms| {
+            let checks: Vec<Measurement> = (0..5)
+                .map(|i| {
+                    let mut m = check(i, i * 3_600_000, Some(90.0));
+                    m.ping_jitter_ms = Some(10.0);
+                    m.gateway_jitter_ms = Some(9.0);
+                    m.ping_ms = Some(10.0);
+                    m.loaded_ping_ms = Some(300.0);
+                    m.gateway_ping_ms = Some(1.0);
+                    m.gateway_loaded_ping_ms = Some(ping_to_router_ms);
+                    m
+                })
+                .collect();
+            let all: Vec<&Measurement> = checks.iter().collect();
+            jitter_facts(&all, Origin::HomeNetwork, &Settings::default())
+        };
+        assert!(!facts(280.0).queue_on_line, "the router is slow as well");
+        assert!(facts(2.0).queue_on_line, "the router answers at once");
+    }
+}

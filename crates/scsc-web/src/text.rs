@@ -590,3 +590,56 @@ pub fn outages(s: &OutageSummary) -> String {
     }
     parts.join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_sentence_gets_no_second_full_stop() {
+        assert_eq!(
+            heat_readout(None, 2),
+            "Point at a field, or use the arrow keys. Local time, without checks under load. \
+             2 connections are mixed here: choose one in the filters to compare hours."
+        );
+    }
+
+    /// Nobody should look for a setting that is off already, or that is not known.
+    #[test]
+    fn the_wifi_hint_names_power_saving_only_when_it_is_on() {
+        let hint = |power_save| {
+            let facts = JitterFacts {
+                conn: Some(ConnType::Wifi),
+                power_save,
+                queue_on_line: false,
+            };
+            hint(Origin::HomeNetwork, &facts).unwrap()
+        };
+        let cable =
+            "Try a network cable for a day and compare, or move closer to the access point.";
+        assert_eq!(hint(false), cable);
+        assert_eq!(
+            hint(true),
+            format!("{cable} Wifi power saving is on: try to turn it off.")
+        );
+    }
+
+    #[test]
+    fn outages_name_only_the_places_that_had_some() {
+        let say = |home, provider, unknown| {
+            outages(&OutageSummary {
+                count: home + provider + unknown,
+                total_ms: 0,
+                home,
+                provider,
+            })
+        };
+        assert_eq!(say(2, 0, 0), "2 in the home network");
+        assert_eq!(say(0, 3, 0), "3 at the provider or beyond");
+        assert_eq!(say(0, 0, 1), "1 at an unknown place");
+        assert_eq!(
+            say(2, 3, 1),
+            "2 in the home network, 3 at the provider or beyond, 1 at an unknown place"
+        );
+    }
+}

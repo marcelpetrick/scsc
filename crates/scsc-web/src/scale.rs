@@ -156,3 +156,25 @@ pub fn heat_level(v: f64, min: f64, max: f64) -> usize {
     let share = ((v - min) / (max - min)).clamp(0.0, 1.0);
     ((share * HEAT_LEVELS as f64) as usize).min(HEAT_LEVELS - 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_are_one_two_or_five() {
+        let steps = [1.0, 1.49, 1.5, 2.99, 3.0, 6.99, 7.0, 9.0].map(nice_step);
+        assert_eq!(steps, [1.0, 1.0, 2.0, 2.0, 5.0, 5.0, 10.0, 10.0]);
+        assert_eq!(nice_axis(4.0, 4), (4.0, vec![0.0, 1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(nice_axis(16.0, 4), (20.0, vec![0.0, 5.0, 10.0, 15.0, 20.0]));
+    }
+
+    /// An endless axis would have endless ticks.
+    #[test]
+    fn an_axis_without_a_real_maximum_ends_at_one() {
+        for max in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -5.0] {
+            let (top, ticks) = nice_axis(max, 4);
+            assert_eq!((top, ticks.len()), (1.0, 6), "{max}");
+        }
+    }
+}

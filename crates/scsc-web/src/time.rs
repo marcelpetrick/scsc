@@ -141,3 +141,18 @@ pub fn parse_date(text: &str) -> Option<i64> {
 pub fn day_start(days: i64, off: Offset) -> i64 {
     to_utc(days * DAY, off)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// These are real dates, but a date input can hold them while a year is being typed.
+    #[test]
+    fn years_outside_of_the_range_are_no_dates() {
+        assert_eq!(parse_date("1970-01-01"), Some(0));
+        assert_eq!(parse_date("9999-12-31"), Some(2_932_896));
+        for text in ["1969-12-31", "0202-01-01", "10000-01-01"] {
+            assert_eq!(parse_date(text), None, "{text}");
+        }
+    }
+}

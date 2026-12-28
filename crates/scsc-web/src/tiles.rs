@@ -229,3 +229,36 @@ pub fn tiles(shown: &Shown) -> Vec<Tile> {
     tiles.push(outage_tile(shown));
     tiles
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::check;
+    use scsc_core::Phase;
+
+    /// Only one direction was measured: the other one would only say that there is no data.
+    #[test]
+    fn the_direction_with_more_checks_gives_the_reason() {
+        let checks: Vec<Measurement> = (0..6)
+            .map(|i| {
+                let mut m = check(i, i * 3_600_000, None);
+                m.upload_mbps = Some(40.0);
+                m.isp = Some("Net".into());
+                m
+            })
+            .collect();
+        let all: Vec<&Measurement> = checks.iter().collect();
+        let of = |phase| summarize(&all, Some(&[]), phase, &Settings::default());
+        let (none, six) = (of(Phase::Download), of(Phase::Upload));
+        assert_eq!((none.measured, six.measured), (0, 6));
+        for speeds in [[&none, &six], [&six, &none]] {
+            let tile = slow_tile(speeds);
+            assert_eq!(tile.value, "");
+            assert!(
+                tile.note.starts_with("too little earlier data"),
+                "{}",
+                tile.note
+            );
+        }
+    }
+}

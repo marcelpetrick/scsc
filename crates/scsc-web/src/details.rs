@@ -334,3 +334,51 @@ fn computer_rows(m: &Measurement) -> Vec<(&'static str, String)> {
     rows.extend(m.load_reason.clone().map(|r| ("Reason", r)));
     rows
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::check;
+
+    #[test]
+    fn a_bucket_without_busy_checks_does_not_mention_them() {
+        let checks = [check(1, 0, Some(50.0)), check(2, 60_000, Some(50.0))];
+        let all: Vec<&Measurement> = checks.iter().collect();
+        assert_eq!(
+            bucket_tip(&all, 0, 3_600_000, &|_| 0).notes,
+            [
+                "Median (10 % to 90 %) of 2 checks",
+                "Zoom in to see single checks"
+            ]
+        );
+    }
+
+    /// The pointer can be on an outage where the chart has no pings.
+    #[test]
+    fn an_outage_has_a_tooltip_without_pings() {
+        let outage = Outage {
+            first_lost_ms: 600_000,
+            last_lost_ms: 720_000,
+            lost_pings: 3,
+            gateway_lost: Some(false),
+        };
+        let tip = pulse_tip(None, 60_000, Some(&outage), &|_| 0);
+        assert_eq!(
+            tip,
+            Tip {
+                title: String::new(),
+                lines: Vec::new(),
+                notes: vec![
+                    "Outage from 1 Jan 1970, 00:10, about 3 min (provider or internet)".into()
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn a_transfer_shows_its_time_without_its_size() {
+        assert_eq!(amount(None, None), "not measured");
+        let only_time = amount(None, Some(3200));
+        assert!(only_time.ends_with(" in 3.2 s"), "{only_time}");
+    }
+}

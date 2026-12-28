@@ -82,3 +82,19 @@ pub fn export(checks: &[&Measurement]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An export of an empty time still opens as a table with the usual columns.
+    #[test]
+    fn an_export_without_checks_is_only_the_head() {
+        assert_eq!(
+            export(&[]),
+            "\u{feff}started_utc,id,started_at_ms,utc_offset_min,status,download_mbps,upload_mbps,\
+             ping_ms,ping_jitter_ms,packet_loss_pct,download_server,upload_server,conn_type,ssid,\
+             isp\r\n"
+        );
+    }
+}
