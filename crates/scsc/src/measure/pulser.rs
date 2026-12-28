@@ -323,7 +323,11 @@ mod tests {
             let system = System::fake(dir.path(), &never, |program, args| {
                 answer((gateway, true, true, true), program, args)
             });
-            let computer = Pulser::new().ping_on(&system).computer;
+            let mut pulser = Pulser {
+                internet_v4: "127.0.0.1:1".parse().unwrap(),
+                ..Pulser::new()
+            };
+            let computer = pulser.ping_on(&system).computer;
             assert_eq!(
                 (computer.tasks_waiting, computer.tasks_blocked),
                 (Some(4), Some(2)),
