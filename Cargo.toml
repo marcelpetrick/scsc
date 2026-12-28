@@ -4,7 +4,7 @@ members = ["crates/scsc-core", "crates/scsc", "crates/scsc-web", "crates/scsc-e2
 default-members = ["crates/scsc-core", "crates/scsc"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
