@@ -795,6 +795,24 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_is_set_back_does_not_delay_the_next_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = collector(dir.path(), fake(1), false);
+        c.store.break_inserts(true);
+        while c.unstored.is_empty() {
+            c.step();
+        }
+        c.store_waiting();
+        c.store.break_inserts(false);
+        // Without the change of the clock it is too early.
+        c.store_waiting();
+        assert_eq!(c.unstored.len(), 1);
+        c.host.now -= HOUR;
+        c.store_waiting();
+        assert!(c.unstored.is_empty());
+    }
+
+    #[test]
     fn memory_keeps_the_last_48_checks() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = collector(dir.path(), fake(50), false);
@@ -899,6 +917,17 @@ mod tests {
 
     fn plan() -> Plan {
         Plan::random(&mut fastrand::Rng::new(), &Limits::default())
+    }
+
+    #[test]
+    fn without_the_watch_there_are_no_pings() {
+        let engine = Engine {
+            measure: |_, _| None,
+            pulser: || panic!("nobody asked for pings"),
+        };
+        let mut system = system(engine, Arc::default(), false);
+        system.start_pulse();
+        assert!(system.finished_pulses().is_empty());
     }
 
     #[test]

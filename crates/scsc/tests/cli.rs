@@ -332,6 +332,16 @@ fn collector_is_alone_and_ends_on_a_signal() {
 }
 
 #[test]
+fn serve_works_without_a_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("none.db");
+    let args = ["serve", "--port", "0", "--db", db.to_str().unwrap()];
+    let (running, _, _rest) = Running::start(&args, "Dashboard: http://127.0.0.1:");
+    running.terminate("-TERM");
+    assert!(!db.exists(), "showing nothing creates nothing");
+}
+
+#[test]
 fn serve_opens_the_browser_and_ends_on_a_signal() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
