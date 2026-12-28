@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use scsc_core::{ConnType, Measurement, Phase, PingPoint, PingSample, Status, ThroughputSample};
 
 use crate::plan::{Plan, Server, Transfer};
@@ -485,7 +485,7 @@ fn os_name(os_release: &str, kernel: &str) -> String {
 fn blank(system: &System) -> Measurement {
     let read = |path: &str| system.read(path).unwrap_or_default();
     let hostname = read("proc/sys/kernel/hostname").trim().to_string();
-    let now = Zoned::now();
+    let now = ZonedDateTime::now();
     let started_at_ms = now.timestamp().as_millisecond();
     Measurement {
         id: 0,

@@ -14,7 +14,7 @@ use crate::store::{Cleanup, Info};
 pub fn local_time(ms: i64) -> String {
     match Timestamp::from_millisecond(ms) {
         Ok(t) => {
-            let local = t.to_zoned(TimeZone::system());
+            let local = t.to_zoned_datetime(TimeZone::system());
             local.strftime("%Y-%m-%d %H:%M:%S").to_string()
         }
         Err(_) => format!("{ms} ms"),

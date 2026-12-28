@@ -18,7 +18,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 [dev-dependencies]
 scsc = { path = "../scsc" }
 # Only for the time zone that the demo data asks for; the same version as in `scsc`.
-jiff = "0.2"
+jiff = "1"
 
 [lints]
 workspace = true

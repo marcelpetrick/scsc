@@ -118,7 +118,7 @@ impl Line {
     fn new(rng: &mut fastrand::Rng, started: i64, zone: &TimeZone, new_provider: bool) -> Self {
         let local = Timestamp::from_millisecond(started)
             .unwrap_or_default()
-            .to_zoned(zone.clone());
+            .to_zoned_datetime(zone.clone());
         let weekend = matches!(local.weekday(), Weekday::Saturday | Weekday::Sunday);
         let at_desk = !weekend && (8..17).contains(&local.hour());
         let ethernet = at_desk || rng.f64() < 0.3;
