@@ -206,6 +206,9 @@ fn parse_survey(text: &str) -> Option<Counters> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     const LINK: &str = "Connected to 02:00:5E:00:A1:B2 (on wlp0s20f3)
@@ -225,6 +228,41 @@ mod tests {
         assert_eq!(link.freq_mhz, Some(2462));
         assert_eq!(link.rate_mbps, Some(219.3));
         assert_eq!(link.access_point().as_deref(), Some("a1:b2"));
+    }
+
+    #[test]
+    fn a_damaged_address_is_no_access_point() {
+        // The last one has 17 bytes, but not 17 characters.
+        for address in [
+            "",
+            "02:00:5e:00:a1",
+            "02:00:5e:00:a1:b2:c3",
+            "02:00:5e:00:a1:é",
+        ] {
+            let link = parse_link(&format!("Connected to {address} (on wlan0)\n"));
+            assert_eq!(link.access_point(), None, "{address}");
+            assert_eq!(roamed(&link, &parse_link(LINK)), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn the_name_from_the_driver_comes_first() {
+        let never = AtomicBool::new(false);
+        let snapshot = |link: &'static str| {
+            let system = System::fake(Path::new("/none"), &never, move |program, args| {
+                match (program, args) {
+                    ("iw", [.., "link"]) => Some(link.into()),
+                    ("nmcli", _) => Some("yes:Older name\n".into()),
+                    _ => None,
+                }
+            });
+            super::snapshot(&system, "wlan0").link.ssid
+        };
+        assert_eq!(snapshot(LINK).as_deref(), Some("Café: 5\\6 signal: 1 "));
+        assert_eq!(
+            snapshot("Connected to 02:00:5e:00:a1:b2 (on wlan0)\n").as_deref(),
+            Some("Older name")
+        );
     }
 
     #[test]

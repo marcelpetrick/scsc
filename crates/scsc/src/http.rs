@@ -332,6 +332,8 @@ fn phrase(status: u16) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
+
     use super::*;
 
     const QUICK: Timing = Timing {
@@ -433,6 +435,36 @@ mod tests {
         let mut silent = connect(server.address);
         assert!(answer(&mut silent).contains(" 408 "));
         server.stop();
+    }
+
+    #[test]
+    fn a_broken_connection_gets_no_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = connect(listener.local_addr().unwrap());
+        let (mut stream, _) = listener.accept().unwrap();
+        // A client that goes away with an unread byte resets the connection.
+        stream.write_all(b"x").unwrap();
+        client.peek(&mut [0]).unwrap();
+        drop(client);
+        let deadline = Instant::now() + QUICK.read;
+        assert_eq!(read_request(&mut stream, deadline), None);
+
+        // Reading from a listening socket fails each time. Trying again until the deadline
+        // would end with 408.
+        let mut broken = TcpStream::from(OwnedFd::from(listener));
+        let deadline = Instant::now() + QUICK.read;
+        assert_eq!(read_request(&mut broken, deadline), None);
+    }
+
+    #[test]
+    fn nothing_is_sent_after_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = connect(listener.local_addr().unwrap());
+        let (mut stream, _) = listener.accept().unwrap();
+        let error = write_until(&mut stream, b"late", Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        drop(stream);
+        assert_eq!(answer(&mut client), "");
     }
 
     #[test]

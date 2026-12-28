@@ -220,8 +220,9 @@ mod tests {
     #[test]
     fn lowest_metric_wins() {
         let json = r#"[{"dst":"default","gateway":"192.168.0.1","dev":"wlp0s20f3","metric":600,"flags":[]},
-            {"dst":"default","gateway":"10.0.0.1","dev":"enp3s0","metric":100,"flags":[]},
-            {"dst":"default","gateway":"10.0.9.1","dev":"enp4s0","metric":50,"flags":["linkdown"]}]"#;
+            {"dst":"default","gateway":"10.0.0.1","dev":"enp3s0","metric":100,"flags":["onlink"]},
+            {"dst":"default","gateway":"10.0.9.1","dev":"enp4s0","metric":50,"flags":["linkdown"]},
+            {"dst":"default","gateway":"10.0.8.1","dev":"enp5s0","metric":20,"flags":["dead"]}]"#;
         let route = best_route(json).unwrap();
         assert_eq!(route.dev, "enp3s0");
         assert_eq!(route.gateway, Some("10.0.0.1".parse().unwrap()));
@@ -253,6 +254,16 @@ mod tests {
         assert_eq!(proc_route("Iface\n"), None);
     }
 
+    #[test]
+    fn half_of_all_addresses_is_no_default_route() {
+        // Some VPNs add 0.0.0.0/1 and 128.0.0.0/1 beside the default route.
+        let text = "Iface\n\
+            tun0\t00000000\t0100080A\t0003\t0\t0\t0\t00000080\t0\t0\t0\n\
+            tun0\t00000080\t0100080A\t0003\t0\t0\t0\t00000080\t0\t0\t0\n\
+            eth0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        assert_eq!(proc_route(text).unwrap().dev, "eth0");
+    }
+
     fn interface(root: &Path, name: &str, arp_type: &str, uevent: &str, entries: &[&str]) {
         let dir = root.join("sys/class/net").join(name);
         fs::create_dir_all(&dir).unwrap();
@@ -281,6 +292,7 @@ mod tests {
         interface(sys, "lan-bridge", "1", "DEVTYPE=bridge\n", &[]);
         interface(sys, "vethaadd944", "1", "", &[]);
         interface(sys, "wwan0", "65534", "DEVTYPE=wwan\n", &["device"]);
+        interface(sys, "modem", "65534", "DEVTYPE=wwan\n", &["device"]);
         interface(sys, "tun0", "65534", "", &[]);
         interface(sys, "tap0", "1", "", &[]);
         interface(sys, "home", "65534", "DEVTYPE=wireguard\n", &[]);
@@ -294,6 +306,7 @@ mod tests {
             ("lan-bridge", ConnType::Other),
             ("vethaadd944", ConnType::Other),
             ("wwan0", ConnType::Cellular),
+            ("modem", ConnType::Cellular),
             ("tun0", ConnType::Vpn),
             ("tap0", ConnType::Vpn),
             ("home", ConnType::Vpn),
@@ -387,6 +400,10 @@ mod tests {
         assert_eq!(
             ping_target("fe80::1".parse().unwrap(), "wlan0"),
             "fe80::1%wlan0"
+        );
+        assert_eq!(
+            ping_target("2001:db8::1".parse().unwrap(), "wlan0"),
+            "2001:db8::1"
         );
         assert_eq!(
             ping_target("192.168.0.1".parse().unwrap(), "wlan0"),

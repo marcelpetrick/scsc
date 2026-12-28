@@ -414,6 +414,22 @@ fn upload_body_ends_when_the_time_is_up() {
 }
 
 #[test]
+fn a_body_that_is_sent_completely_ends_without_an_error() {
+    let server = TestServer::start(Mode::Normal);
+    let job = Job::new(&upload(&server, MIB, 60_000, 1), 1);
+    job.stop.store(true, Ordering::Relaxed);
+    let mut moved = 1000;
+    let mut body = RandomBody {
+        job: &job,
+        left: 0,
+        moved: &mut moved,
+    };
+    // The time is up while the answer of the server is on its way.
+    assert_eq!(body.read(&mut [0; 600]).unwrap(), 0);
+    assert_eq!(moved, 1000);
+}
+
+#[test]
 fn nothing_planned_and_empty_answers() {
     let server = TestServer::start(Mode::Text(""));
     assert!(measure(&sized(&server, 0, 1000, 1), Phase::Download).is_err());
@@ -462,6 +478,19 @@ fn closed_port_and_wrong_kind() {
         measure(&closed, Phase::Download),
         Err("the server is of the wrong kind".into())
     );
+}
+
+/// Takes as long as the limit for the connections.
+#[test]
+fn a_server_that_never_answers_ends_with_the_time_for_connecting() {
+    let server = TestServer::start(Mode::SlowHead(CONNECT_LIMIT * 2));
+    let begin = Instant::now();
+    let result = measure(&sized(&server, MIB, 1000, 2), Phase::Download);
+    assert_eq!(result, failed("timed out"));
+    assert!(begin.elapsed() < CONNECT_LIMIT * 3 / 2);
+    let requests = server.requests();
+    let only_heads = requests.iter().all(|r| r.starts_with("head "));
+    assert!(only_heads, "no data without a connection: {requests:?}");
 }
 
 #[test]
@@ -558,6 +587,38 @@ fn the_first_stream_that_is_done_ends_the_window() {
     let window = course.window.unwrap();
     assert!(course.points.iter().any(|p| p.at == window));
     assert!(window < course.points.last().unwrap().at);
+}
+
+/// Two streams that end without a failure after they have asked for all bytes.
+fn course_of_two_streams(end: impl Fn(&Job)) -> Course<'static> {
+    let server = TestServer::start(Mode::Normal);
+    let job = Job::new(&sized(&server, MIB, 60_000, 2), 2);
+    let never = AtomicBool::new(false);
+    let system = System::real(&never);
+    let mut course = Course::new(&system, None);
+    let (sender, receiver) = mpsc::channel();
+    while job.claim(MIB).is_some() {}
+    end(&job);
+    sender.send(None).unwrap();
+    sender.send(None).unwrap();
+    watch(&system, &job, &receiver, 2, &mut course);
+    assert_eq!((course.running, course.failures.len()), (0, 0));
+    course
+}
+
+#[test]
+fn a_stream_that_was_cut_off_leaves_the_transfer_incomplete() {
+    assert!(course_of_two_streams(|_| {}).complete);
+    let cut_off = |job: &Job| assert_eq!(job.cut_off(), None);
+    assert!(!course_of_two_streams(cut_off).complete);
+}
+
+#[test]
+fn streams_that_end_with_the_transfer_do_not_end_the_window() {
+    assert!(course_of_two_streams(|_| {}).window.is_some());
+    // All of them filled the line until the end.
+    let over = |job: &Job| job.stop.store(true, Ordering::Relaxed);
+    assert_eq!(course_of_two_streams(over).window, None);
 }
 
 fn upload_over_a_line(server: &TestServer, transfer: &Transfer) -> Report {

@@ -239,7 +239,8 @@ fn resolve(system: &System, host: &str, port: u16) -> Vec<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicBool;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
     use super::*;
@@ -315,6 +316,12 @@ rtt min/avg/max/mdev = 10.000/23.400/48.200/17.000 ms
     }
 
     #[test]
+    fn only_the_summary_tells_how_many_were_sent() {
+        assert_eq!(times("4 pings are 80% done\n"), []);
+        assert_eq!(times("4 sent, 0 received, 100% lost\n"), [None; 4]);
+    }
+
+    #[test]
     fn no_pings_means_no_loss_value() {
         assert_eq!(stats(&[]), Stats::default());
     }
@@ -339,6 +346,29 @@ rtt min/avg/max/mdev = 10.000/23.400/48.200/17.000 ms
     }
 
     #[test]
+    fn an_ipv6_server_is_version_6() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return; // This computer has no IPv6.
+        };
+        let address = listener.local_addr().unwrap();
+        let setup = setup(&System::real(&NEVER), "::1", address.port());
+        assert_eq!((setup.address, setup.ip_version), (Some(address), Some(6)));
+    }
+
+    #[test]
+    fn nothing_is_reached_after_a_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = AtomicBool::new(true);
+        let system = System::real(&stop);
+        assert_eq!(tcp_series(&system, address, 2, Instant::now()), []);
+        assert_eq!(
+            setup(&system, "127.0.0.1", address.port()),
+            Setup::default()
+        );
+    }
+
+    #[test]
     fn a_name_has_a_lookup_time() {
         // From the hosts file, so nothing leaves the computer.
         let setup = setup(&System::real(&NEVER), "localhost", 1);
@@ -360,6 +390,40 @@ rtt min/avg/max/mdev = 10.000/23.400/48.200/17.000 ms
         let activity = Activity::default();
         activity.end();
         assert!(while_active(&System::real(&NEVER), &activity, &probe).is_empty());
+    }
+
+    /// Pings under load; `at_second` runs while the second ping is on its way.
+    fn loaded(stop: &AtomicBool, activity: &Activity, at_second: impl Fn() + Sync) -> Vec<f64> {
+        let calls = AtomicUsize::new(0);
+        let system = System::fake(Path::new("/none"), stop, |_, _| {
+            let call = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            match call {
+                1 => {}
+                2 => at_second(),
+                // Ends the pings also when nothing else does.
+                _ => activity.end(),
+            }
+            Some(format!(
+                "64 bytes from x: icmp_seq=1 ttl=60 time={call} ms\n"
+            ))
+        });
+        activity.begin();
+        while_active(&system, activity, &Probe::Icmp("192.0.2.1".into()))
+    }
+
+    #[test]
+    fn a_reply_after_the_transfer_is_no_loaded_ping() {
+        let activity = Activity::default();
+        assert_eq!(loaded(&NEVER, &activity, || activity.end()), [1.0]);
+    }
+
+    #[test]
+    fn loaded_ping_ends_at_a_stop_while_the_transfer_still_runs() {
+        let stop = AtomicBool::new(false);
+        let activity = Activity::default();
+        let times = loaded(&stop, &activity, || stop.store(true, Ordering::Relaxed));
+        assert_eq!(times, [1.0, 2.0]);
+        assert!(activity.is_running(), "no third ping");
     }
 
     #[test]

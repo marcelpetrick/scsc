@@ -492,6 +492,93 @@ fn a_silent_server_is_not_a_loss_of_the_line() {
 }
 
 #[test]
+fn a_silent_spare_server_is_not_named_as_used() {
+    let root = tempfile::tempdir().unwrap();
+    cable(root.path());
+    let system = System::fake(root.path(), &NEVER, |_, _| None);
+    let server = TestServer::start(Mode::Normal);
+    let mut plan = local_plan(&server, &server);
+    let closed = 1;
+    plan.download.server.port = closed;
+    plan.download.spares = spare_of(plan.download.server.kind.clone(), closed);
+    plan.download.spares[0].host = "localhost".into();
+    let connection = netinfo::connection(&system).unwrap();
+    let (mut m, mut errors) = (blank(&system), Vec::new());
+    let idle = idle_test(&plan, &system, &connection, &mut m, &mut errors);
+    assert_eq!(errors, ["ping: local down: no reply"]);
+    assert_eq!(idle.server, None);
+    // The values stay those of the planned server.
+    assert_eq!(m.ping_target.as_deref(), Some("127.0.0.1 (icmp)"));
+    assert_eq!((m.dns_ms, m.packet_loss_pct), (None, Some(100.0)));
+}
+
+#[test]
+fn lost_pings_stay_when_tcp_is_silent_too() {
+    let system = System::fake(Path::new("/none"), &NEVER, |_, _| None);
+    let lost: Vec<Reply> = (0..5)
+        .map(|n| Reply {
+            t_ms: n * 200,
+            rtt_ms: None,
+        })
+        .collect();
+    let closed = Some("127.0.0.1:1".parse().unwrap());
+    let fallback = |icmp| with_tcp_fallback(&system, icmp, closed, 5, Instant::now());
+    assert_eq!(fallback(lost.clone()), (lost, None));
+    // Without the ping tool only the TCP connects show the loss.
+    let (tcp, probe) = fallback(Vec::new());
+    assert_eq!((ping::stats(&tcp).loss_pct, probe), (Some(100.0), None));
+}
+
+#[test]
+fn the_speed_of_a_tunnel_is_not_the_speed_of_the_link() {
+    let root = tempfile::tempdir().unwrap();
+    laptop(root.path());
+    // The kernel invents a speed for a tunnel.
+    fs::create_dir_all(root.path().join("sys/class/net/tun0")).unwrap();
+    fs::write(root.path().join("sys/class/net/tun0/speed"), "10\n").unwrap();
+    let system = System::fake(root.path(), &NEVER, |_, _| None);
+    let speed = |conn_type, interface: &str| {
+        let connection = Connection {
+            conn_type,
+            interface: interface.into(),
+            lower: "eth0".into(),
+            gateway: None,
+            vpn_active: conn_type == ConnType::Vpn,
+        };
+        let mut m = blank(&system);
+        fill_connection(&mut m, &system, &connection, None);
+        assert_eq!(m.interface.as_deref(), Some(interface));
+        m.link_speed_mbps
+    };
+    assert_eq!(speed(ConnType::Vpn, "tun0"), None);
+    assert_eq!(speed(ConnType::Ethernet, "eth0"), Some(1000.0));
+}
+
+#[test]
+fn the_plan_decides_which_transfer_is_first() {
+    let system = System::fake(Path::new("/none"), &NEVER, |_, _| None);
+    let refusing = TestServer::start(Mode::Status(503));
+    let mut plan = local_plan(&refusing, &refusing);
+    let idle = Idle {
+        samples: Vec::new(),
+        server: None,
+        gateway: None,
+    };
+    let mut order = |upload_first| {
+        plan.upload_first = upload_first;
+        let (mut m, mut errors) = (blank(&system), Vec::new());
+        transfers(&plan, &system, "none", &idle, &mut m, &mut errors);
+        errors
+    };
+    let (down, up) = (
+        "download: local down: HTTP 503",
+        "upload: local up: HTTP 503",
+    );
+    assert_eq!(order(false), [down, up]);
+    assert_eq!(order(true), [up, down]);
+}
+
+#[test]
 fn a_crash_of_a_transfer_ends_its_pings() {
     let stop = AtomicBool::new(false);
     let system = System::fake(Path::new("/none"), &stop, |_, _| None);

@@ -107,6 +107,9 @@ mod tests {
             "100.64.0.1",
             "100.127.9.9",
             "169.254.1.1",
+            "127.0.0.1",
+            "0.1.2.3",
+            "224.0.0.1",
         ];
         let mut hops: Vec<Option<IpAddr>> = hops.iter().map(|a| a.parse().ok()).collect();
         assert_eq!(first_public(&hops), None);
