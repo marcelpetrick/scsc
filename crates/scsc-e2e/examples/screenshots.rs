@@ -10,7 +10,7 @@ use scsc_e2e::{Page, Scsc};
 
 const WIDTH: u32 = 1440;
 /// High enough for the whole chart of the speeds.
-const HEIGHT: u32 = 1140;
+const HEIGHT: u32 = 1260;
 
 fn main() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/img");
@@ -32,6 +32,19 @@ fn main() {
     page.wait_visible("d-pings", true);
     page.pixels("d-pings", "net");
     save(&mut page, &scsc, &folder.join("check-dark.png"));
+    page.click("details-close");
+    page.click("tab-overview");
+    for _ in ["light", "dark", "neon"] {
+        page.click("theme");
+    }
+    page.wait_text("theme", "neon");
+    page.wait_pulses();
+    page.eval("scrollTo(0, 0)");
+    save(&mut page, &scsc, &folder.join("neon.png"));
+    page.click("about-open");
+    page.wait_visible("about", true);
+    // The path in the footer is already replaced.
+    fs::write(folder.join("about.png"), page.screenshot()).expect("a picture");
 }
 
 fn save(page: &mut Page, scsc: &Scsc, path: &Path) {
