@@ -20,7 +20,7 @@ readonly SCSC=target/release/scsc
 # In the order of "LC_ALL=C sort".
 readonly ARCHIVE_FILES=(LICENSE README.md RUST-LIBRARY-LICENSES.html THIRD-PARTY-LICENSES.txt scsc)
 
-# Line coverage: the smallest share in percent, and all that is left out of it (D-010).
+# Line and branch coverage: the smallest share of each in percent, and all that is left out (D-010).
 readonly COVERAGE_MIN=99
 # Build steps. They are not part of the program, and the build part runs them for real.
 readonly COVERAGE_EXCLUDED_CRATES=(xtask)
@@ -331,12 +331,28 @@ browser_glue() {
 }
 
 # Reads an lcov report and compares whole numbers, so nothing is rounded up to the minimum.
+# Also writes the two values for the badges of the README (D-021).
 check_coverage() {
-    local report=$1
+    local report=$1 results=target/coverage
+    mkdir -p "$results"
     test_code >"$workdir/test_code"
     browser_glue >"$workdir/glue"
     sed 's/^/not counted, browser glue: /' "$workdir/glue"
-    awk -F '\t' -v root="$PWD/" -v min="$COVERAGE_MIN" '
+    awk -F '\t' -v root="$PWD/" -v min="$COVERAGE_MIN" -v results="$results" '
+        function is_test(file, line,    n) {
+            for (n = 1; n <= ranges[file]; n++)
+                if (line >= first[file, n] && line <= last[file, n]) return 1
+            return 0
+        }
+        # Cuts and never rounds up: 98.999 must not look like 99.
+        function result(name, hit, all,    share) {
+            if (!all) { print "error: the report holds no " name " of the project"; exit 1 }
+            printf "%s coverage: %d of %d, minimum %d %%\n", name, hit, all, min
+            share = sprintf("%.1f", int(hit * 1000 / all) / 10)
+            printf "{\"schemaVersion\":1,\"label\":\"%s coverage\",\"message\":\"%s %%\",\"color\":\"%s\"}\n", \
+                name, share, (hit * 100 < all * min ? "red" : "brightgreen") > (results "/" name ".json")
+            if (hit * 100 < all * min) { print "error: " name " coverage is too low"; failed = 1 }
+        }
         FILENAME == ARGV[1] { n = ++ranges[$1]; first[$1, n] = $2; last[$1, n] = $3; next }
         FILENAME == ARGV[2] { glue[$1] = 1; next }
         /^SF:/ {
@@ -349,12 +365,19 @@ check_coverage() {
         counts && /^DA:/ {
             split(substr($0, 4), part, ",")
             line = part[1] + 0
-            for (n = 1; n <= ranges[file]; n++)
-                if (line >= first[file, n] && line <= last[file, n]) next
+            if (is_test(file, line)) next
             if (!((file, line) in hits)) { eligible++; hits[file, line] = 0 }
             if (part[2] > 0 && !hits[file, line]) { executed++; hits[file, line] = 1 }
             if (!(file in seen)) { seen[file] = 1; files[++file_count] = file }
             if (line > longest[file]) longest[file] = line
+        }
+        # The same branch can stand there several times: once for each program that holds it.
+        counts && /^BRDA:/ {
+            split(substr($0, 6), part, ",")
+            if (is_test(file, part[1] + 0)) next
+            key = file SUBSEP part[1] SUBSEP part[2] SUBSEP part[3]
+            if (!(key in taken)) { branches++; taken[key] = 0; place[branches] = key }
+            if (part[4] != "-" && part[4] > 0 && !taken[key]) { taken_count++; taken[key] = 1 }
         }
         END {
             for (n = 1; n <= file_count; n++) {
@@ -364,9 +387,14 @@ check_coverage() {
                     if ((file, line) in hits && !hits[file, line]) missed = missed " " line
                 if (missed != "") print "not executed: " file ":" missed
             }
-            if (!eligible) { print "error: the report holds no line of the project"; exit 1 }
-            printf "line coverage: %d of %d lines, minimum %d %%\n", executed, eligible, min
-            if (executed * 100 < eligible * min) { print "error: line coverage is too low"; exit 1 }
+            for (n = 1; n <= branches; n++) {
+                if (taken[place[n]]) continue
+                split(place[n], part, SUBSEP)
+                print "branch not taken: " part[1] ":" part[2] " (" part[4] ")"
+            }
+            result("line", executed, eligible)
+            result("branch", taken_count, branches)
+            exit failed
         }
     ' "$workdir/test_code" "$workdir/glue" "$report"
 }
@@ -375,11 +403,14 @@ run_tests() {
     local crate excluded=(--exclude scsc-e2e)
     step "tests"
     cargo test --locked --workspace --exclude scsc-e2e
-    step "line coverage"
+    step "line and branch coverage"
     for crate in "${COVERAGE_EXCLUDED_CRATES[@]}"; do
         excluded+=(--exclude "$crate")
     done
-    cargo llvm-cov --locked --workspace "${excluded[@]}" --lcov --output-path "$workdir/lcov.info"
+    # Stable Rust cannot count branches yet. This variable allows it in the pinned version, and
+    # only for this measurement: tests and releases are built without it (D-021).
+    RUSTC_BOOTSTRAP=1 cargo llvm-cov --branch --locked --workspace "${excluded[@]}" \
+        --lcov --output-path "$workdir/lcov.info"
     check_coverage "$workdir/lcov.info"
 }
 

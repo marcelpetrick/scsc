@@ -29,7 +29,7 @@ To remove the fetched tools, delete the folder `.pipeline-tools`.
 | `supply` | cargo-deny | A dependency has a license that is not in `deny.toml`, a known security problem, or another source than crates.io |
 | `sbom` | cargo-cyclonedx | The list of all dependencies (SBOM) cannot be written to `target/sbom` |
 | `test` | Tests | A unit or integration test fails |
-| `test` | Line coverage | Fewer than 99 % of the lines ran in the tests |
+| `test` | Line and branch coverage | Fewer than 99 % of the lines ran in the tests, or they took fewer than 99 % of the branches |
 | `build` | `cargo xtask build` | The dashboard does not have exactly its four files, or the program reports another version than `Cargo.toml` |
 | `build` | Smoke test | The release program cannot write demo data, or its server does not return the four files and `/api/info`, or it accepts a foreign `Host` header (REQ-015) |
 | `build` | License texts | A crate in the program or the dashboard has no license text and no written exception in `xtask/src/licenses.rs` |
@@ -66,9 +66,9 @@ cargo test --package scsc -- --ignored
 
 This does a real speed check and transfers data. There are no mutation tests ([D-009](decisions.md)).
 
-## Line coverage
+## Line and branch coverage
 
-The script divides the executed lines by the lines that can be executed, without rounding: 9899 of 10000 lines fail. It lists each line that did not run. The minimum and the exceptions stand together at the top of `localPipeline.sh`. The one for `build.rs` stands only in this table:
+The script divides the executed lines by the lines that can be executed, without rounding: 9899 of 10000 lines fail. It lists each line that did not run. The same rule holds for branches: each condition must have been true in one test and false in another. The script lists the line of each branch that no test took. Stable Rust cannot count branches yet, so the script sets `RUSTC_BOOTSTRAP=1` for this measurement alone ([D-021](decisions.md)). The minimum and the exceptions stand together at the top of `localPipeline.sh`. The one for `build.rs` stands only in this table:
 
 | Not counted | Reason |
 |---|---|
@@ -84,6 +84,8 @@ Put calculations of the dashboard next to `ui`, not into it, so that they count.
 `.github/workflows/ci.yml` runs on every push to a branch and on every pull request, with four jobs side by side: `lint`, `dependencies` (`supply` and `sbom`), `test`, and `build` (`build` and `e2e`). It needs no secrets.
 
 On `main`, on branches that start with `wip/v` and on pull requests to `main`, it also runs `.github/workflows/program.yml`. This builds, tests and packs the program on x86_64 and on aarch64. The release uses the same file, so a broken release build shows up before the tag. The archives of such a run stay on its page for 7 days; CI never publishes them.
+
+After a green run on `main`, `.github/workflows/badges.yml` writes the measured coverage to the branch `badges`. The README shows the values from there. Nobody edits this branch by hand.
 
 ## Release
 
