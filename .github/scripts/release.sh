@@ -31,7 +31,7 @@ check_tag() {
 
 package() {
     local target=$1 out=$2 name box time file
-    local files=(README.md LICENSE target/licenses/{THIRD-PARTY-LICENSES.txt,RUST-LIBRARY-LICENSES.html})
+    local files=(README.md LICENSE packaging/scsc.service target/licenses/{THIRD-PARTY-LICENSES.txt,RUST-LIBRARY-LICENSES.html})
     for file in target/release/scsc "${files[@]}"; do
         [[ -s $file ]] || die "$file is missing"
     done

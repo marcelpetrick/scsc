@@ -95,7 +95,7 @@ After a green run on `main`, `.github/workflows/badges.yml` writes the measured 
 
 The workflow stops at once if the tag differs from the version in `Cargo.toml`. It publishes only after all CI jobs passed on the tagged commit and both programs passed the smoke test on their own kind of processor. The programs are built on Ubuntu 22.04 and need glibc 2.35 or newer. The changelog comes from the Conventional Commits since the version tag before.
 
-Each archive holds the program, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES.txt` with the license texts of all crates in the program and the dashboard, and `RUST-LIBRARY-LICENSES.html` for the standard library of Rust. `cargo xtask licenses` writes the last two into `target/licenses`.
+Each archive holds the program, `scsc.service`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES.txt` with the license texts of all crates in the program and the dashboard, and `RUST-LIBRARY-LICENSES.html` for the standard library of Rust. `cargo xtask licenses` writes the last two into `target/licenses`.
 
 If a job fails for a reason outside the project, such as a lost connection, use "Re-run failed jobs" on the page of the run. If the last job already created a release, delete that release first, but keep the tag.
 

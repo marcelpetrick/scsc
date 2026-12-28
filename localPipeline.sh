@@ -18,7 +18,7 @@ readonly RELEASE_TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 readonly DASHBOARD_FILES=(index.html style.css scsc_web.js scsc_web_bg.wasm)
 readonly SCSC=target/release/scsc
 # In the order of "LC_ALL=C sort".
-readonly ARCHIVE_FILES=(LICENSE README.md RUST-LIBRARY-LICENSES.html THIRD-PARTY-LICENSES.txt scsc)
+readonly ARCHIVE_FILES=(LICENSE README.md RUST-LIBRARY-LICENSES.html THIRD-PARTY-LICENSES.txt scsc scsc.service)
 
 # Line and branch coverage: the smallest share of each in percent, and all that is left out (D-010).
 readonly COVERAGE_MIN=99
@@ -238,7 +238,7 @@ check_spdx() {
             printf 'no SPDX header: %s\n' "$file" >&2
             missing=1
         fi
-    done < <(project_files '*.rs' '*.sh' '*.html' '*.css' '*.yml' '*.yaml')
+    done < <(project_files '*.rs' '*.sh' '*.html' '*.css' '*.yml' '*.yaml' '*.service')
     ((missing == 0)) || die "each source file starts with SPDX-License-Identifier: GPL-3.0-or-later"
 }
 

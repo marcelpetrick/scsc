@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Lets SCSC collect in the background from each login on. Only if you want that: see README.md.
+
+[Unit]
+Description=SCSC, simple continuous speed check: collector and dashboard
+Documentation=https://github.com/marcelpetrick/scsc
+
+[Service]
+ExecStart=%h/.local/bin/scsc run --serve
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
