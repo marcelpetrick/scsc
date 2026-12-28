@@ -12,7 +12,7 @@
 | 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | done with the tag `v0.1.0` |
 | 6 | v0.2.0: safe take-over of older databases, `scsc demo` can be stopped, clean paths in the terminal, updated crates, new pictures | REQ-017, 018, 019, 020 | done with the tag `v0.2.0` |
 | 7 | v0.3.0: state of the computer in every minute, waiting tasks, memory and swap; two new charts; service for the background | REQ-005, 020, 021, 022 | done with the tag `v0.3.0` |
-| 8 | v0.4.0: all-time totals, about screen, theme "Neon", lines over gaps, clear errors for files without write permission | REQ-018, 023, 024, 025, 026 | in work |
+| 8 | v0.4.0: all-time totals, about screen, theme "Neon", lines over gaps, clear errors for files without write permission | REQ-018, 023, 024, 025, 026 | done with the tag `v0.4.0` |
 
 ## Risks
 
