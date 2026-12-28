@@ -200,7 +200,7 @@ fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
     print(&format!(
         "SCSC collects into {}\n\
          Limits: {} MB for the database, {} MiB down and {} MiB up per check\n",
-        db.display(),
+        report::path(db),
         max_bytes / 1_000_000,
         args.check.max_down_mib,
         args.check.max_up_mib,
@@ -274,7 +274,7 @@ fn tell_address(dashboard: &Dashboard) {
 }
 
 fn status(db_path: &Path) -> Outcome {
-    let path = db_path.display();
+    let path = report::path(db_path);
     let Some(db) = Db::open_read_only(db_path)? else {
         print(&format!(
             "No data yet ({path}).\n\nNext steps:\n{}",
@@ -345,7 +345,7 @@ fn fill_demo(file: &Path) -> Outcome {
     print(&format!(
         "Wrote {} made-up checks. To see them: scsc serve --open --db {}\n",
         demo.checks.len(),
-        file.display()
+        report::path(file)
     ));
     Ok(())
 }

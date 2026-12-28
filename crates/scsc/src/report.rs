@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -25,6 +26,11 @@ pub fn local_time(ms: i64) -> String {
 /// without sequences that control the terminal.
 fn clean(text: &str) -> String {
     text.replace(char::is_control, " ")
+}
+
+/// The path of a file for the terminal.
+pub fn path(path: &Path) -> String {
+    clean(&path.display().to_string())
 }
 
 /// Prints one line to stderr. The reason of an error may hold a path or stored text.

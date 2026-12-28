@@ -196,6 +196,24 @@ fn demo_that_fails_leaves_no_file() {
 }
 
 #[test]
+fn paths_do_not_control_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("my\x1b[2J.db");
+    let db = db.to_str().unwrap();
+    for command in [
+        &["status", "--db", db][..],
+        &["demo", db],
+        &["status", "--db", db],
+    ] {
+        let out = text(&output(command).stdout);
+        assert!(
+            out.contains("my [2J.db") && !out.contains('\x1b'),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn errors_do_not_control_the_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let notes = dir.path().join("my\x1b[2J\nnotes.txt");
