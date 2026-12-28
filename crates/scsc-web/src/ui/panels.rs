@@ -81,6 +81,7 @@ fn state(app: &App) {
             info.db_path
         );
         set_text("storage", &text);
+        set_text("version", &format!("v{}", info.version));
     }
 }
 

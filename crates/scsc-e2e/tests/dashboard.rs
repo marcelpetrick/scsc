@@ -780,6 +780,7 @@ fn an_empty_database_says_what_to_do() {
     page.wait_text("state-empty", "scsc run");
     assert!(!page.visible("headline"), "no verdict without data");
     page.wait_text("storage", "0 checks");
+    page.wait_text("version", concat!("v", env!("CARGO_PKG_VERSION")));
     page.assert_clean();
 }
 
