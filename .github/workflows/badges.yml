@@ -35,7 +35,8 @@ jobs:
           REPO: ${{ github.repository }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [ "$(gh api "repos/$REPO/commits/main" --jq .sha)" != "$COMMIT" ]; then
+          tip=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [ "$tip" != "$COMMIT" ]; then
             echo "main has moved on; its own run publishes the values"
             exit 0
           fi
