@@ -156,6 +156,31 @@ fn status_shows_the_outages_of_the_last_day() {
 }
 
 #[test]
+fn status_shows_the_totals_also_of_deleted_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    let status = || text(&output(&["status", "--db", db.to_str().unwrap()]).stdout);
+    assert!(!status().contains("Since the beginning"), "no database");
+    // Every insert deletes what is too much.
+    let mut store = Store::open(&db, Some(1)).unwrap();
+    assert!(status().contains("\nSince the beginning:\n  nothing yet\n"));
+    let mut checks = demo::generate(now_ms(), &jiff::tz::TimeZone::UTC, 1).checks;
+    for (check, bytes) in checks
+        .iter_mut()
+        .zip([700_000_000, 800_000_000, 900_000_000])
+    {
+        check.measurement.download_bytes = Some(bytes);
+        check.measurement.upload_bytes = None;
+        store.insert(check).unwrap();
+    }
+    let status = status();
+    assert!(status.contains("Checks:   1\n"), "{status}");
+    assert_eq!(status.matches("Since the beginning:\n").count(), 1);
+    assert!(status.contains("  Checks      3\n"), "{status}");
+    assert!(status.contains("  Download    2.4 GB,"), "{status}");
+}
+
+#[test]
 fn status_in_a_folder_without_write_permission_shows_all_data() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

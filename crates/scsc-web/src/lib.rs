@@ -17,5 +17,6 @@ mod tests;
 mod text;
 mod tiles;
 mod time;
+mod totals;
 mod ui;
 mod view;

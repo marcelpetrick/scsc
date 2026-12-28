@@ -173,6 +173,7 @@ fn samples(api: &str, db: Option<&Db>) -> Result<Reply, StoreError> {
 
 fn info(db: Option<&Db>, path: &Path) -> Result<ApiInfo, StoreError> {
     let info = db.map(Db::info).transpose()?;
+    let totals = db.map(Db::totals).transpose()?;
     Ok(ApiInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         db_path: path.display().to_string(),
@@ -181,6 +182,7 @@ fn info(db: Option<&Db>, path: &Path) -> Result<ApiInfo, StoreError> {
         measurement_count: info.as_ref().map_or(0, |i| i.count),
         first_ms: info.as_ref().and_then(|i| i.first_ms),
         last_ms: info.as_ref().and_then(|i| i.last_ms),
+        totals: totals.unwrap_or_default(),
     })
 }
 
@@ -231,7 +233,7 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use crate::testutil::full;
-    use scsc_core::{ApiPulses, ApiSamples, Pulse, PulseReply};
+    use scsc_core::{ApiPulses, ApiSamples, Pulse, PulseReply, Totals};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -302,6 +304,7 @@ mod tests {
         let info: ApiInfo = site.get("/api/info").json();
         assert_eq!((info.measurement_count, info.db_size_bytes), (0, 0));
         assert_eq!((info.db_max_bytes, info.first_ms), (100_000_000, None));
+        assert_eq!(info.totals, Totals::default());
         let list: ApiMeasurements = site.get("/api/measurements").json();
         assert!(list.measurements.is_empty());
         let pulses: ApiPulses = site.get("/api/pulses?from=1").json();
@@ -348,6 +351,21 @@ mod tests {
         assert_eq!((info.measurement_count, info.last_ms), (3, Some(30)));
         assert!(info.db_size_bytes > 0);
         assert_eq!(info.db_max_bytes, 7_000_000);
+        let done = Totals {
+            checks: 3,
+            download_bytes: 27,
+            upload_bytes: 39,
+            pings_sent: 279,
+            pings_lost: 15,
+            watched_minutes: 3,
+            since_ms: Some(10),
+        };
+        assert_eq!(info.totals, done);
+        // Deleted checks still count, but only here.
+        store.set_limit(1).unwrap();
+        store.insert(&full(40)).unwrap();
+        let info: ApiInfo = site.get("/api/info").json();
+        assert_eq!((info.measurement_count, info.totals.checks), (3, 4));
     }
 
     #[test]

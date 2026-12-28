@@ -44,6 +44,7 @@ One real check by hand, and what is stored so far. Some lines are left out:
 - **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, light and dark.
 - **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
 - **Keeps your data across updates:** a new version takes over the database of every older one, and copies it before it changes the file format.
+- **Totals since the beginning:** checks, data down and up, pings and minutes watched, in the dashboard and in `scsc status`. Deleted checks still count; transfers that failed do not.
 - **Limited size:** when the database reaches 100 MB, the oldest 10 % of the checks are deleted.
 
 ## Install

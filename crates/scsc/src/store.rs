@@ -13,7 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, ffi, 
 use scsc_core::pulse::{MAX_GAP_MS, PulseSummary};
 use scsc_core::{
     ApiPulses, ApiSamples, Computer, Measurement, Phase, PingPoint, PingSample, Pulse, PulseReply,
-    ThroughputSample,
+    ThroughputSample, Totals,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +34,16 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
 /// The first version with the table `settings`.
 const WITH_SETTINGS: i64 = 2;
+/// The settings that hold what the deleted checks and pings had added to the totals.
+const GONE: [&str; 6] = [
+    "gone_checks",
+    "gone_download_bytes",
+    "gone_upload_bytes",
+    "gone_pings_sent",
+    "gone_pings_lost",
+    "gone_watched_minutes",
+];
+const GONE_SINCE: &str = "gone_since_ms";
 /// The first version that knows how busy the computer was in each minute.
 const WITH_COMPUTER: i64 = 4;
 
@@ -309,17 +319,21 @@ impl Db {
     /// The largest size this database may have.
     pub fn limit(&self) -> Result<u64> {
         self.named(|| {
-            if self.version < WITH_SETTINGS {
-                return Ok(DEFAULT_MAX_BYTES);
-            }
-            let mut stmt = self
-                .conn
-                .prepare_cached("SELECT value FROM settings WHERE name = 'max_bytes'")?;
-            let stored = stmt.query_map([], |r| r.get::<_, i64>(0))?.next();
-            Ok(stored
-                .transpose()?
-                .map_or(DEFAULT_MAX_BYTES, i64::unsigned_abs))
+            let stored = self.setting("max_bytes")?;
+            Ok(stored.map_or(DEFAULT_MAX_BYTES, i64::unsigned_abs))
         })
+    }
+
+    /// `None` when nobody has stored it.
+    fn setting(&self, name: &str) -> Result<Option<i64>> {
+        if self.version < WITH_SETTINGS {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM settings WHERE name = ?1")?;
+        let stored = stmt.query_map([name], |r| r.get(0))?.next();
+        Ok(stored.transpose()?)
     }
 
     /// Checks that started in the given range, both ends included, oldest first.
@@ -513,6 +527,37 @@ impl Db {
                 last_ms,
                 max_bytes: self.limit()?,
             })
+        })
+    }
+
+    /// What was done since the beginning: the deleted part and the stored one.
+    pub fn totals(&self) -> Result<Totals> {
+        self.named(|| {
+            // One view of the file: a clean-up between two queries would count its checks twice
+            // or not at all.
+            let _view = self.conn.unchecked_transaction()?;
+            let mut gone = [0; GONE.len()];
+            for (number, name) in gone.iter_mut().zip(GONE) {
+                *number = self.setting(name)?.map_or(0, i64::unsigned_abs);
+            }
+            let [
+                checks,
+                download_bytes,
+                upload_bytes,
+                pings_sent,
+                pings_lost,
+                watched_minutes,
+            ] = gone;
+            let gone = Totals {
+                checks,
+                download_bytes,
+                upload_bytes,
+                pings_sent,
+                pings_lost,
+                watched_minutes,
+                since_ms: self.setting(GONE_SINCE)?,
+            };
+            Ok(gone + sum_checks(&self.conn, ALL)? + sum_pulses(&self.conn, ALL)?)
         })
     }
 
@@ -799,36 +844,116 @@ impl Store {
     }
 
     /// Deletes the oldest tenth of the checks, rounded up, and the pulses from before the
-    /// rest. The newest check always stays; without others, the oldest pulses go.
+    /// rest. The newest check always stays; without others, the oldest pulses go. What they
+    /// had added to the totals is kept.
     fn delete_oldest(&mut self, cleanup: &mut Cleanup) -> Result<()> {
         let tx = self
             .db
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let checks = tx.execute(
-            "DELETE FROM measurements WHERE id IN (
-                SELECT id FROM measurements ORDER BY started_at_ms, id
-                LIMIT (SELECT MAX(MIN((COUNT(*) + 9) / 10, COUNT(*) - 1), 0) FROM measurements))",
-            [],
-        )?;
-        let pulses = if checks > 0 {
-            tx.execute(
-                "DELETE FROM pulses WHERE at_ms < (SELECT MIN(started_at_ms) FROM measurements)",
-                [],
-            )?
+        let old = "id IN (
+            SELECT id FROM measurements ORDER BY started_at_ms, id
+            LIMIT (SELECT MAX(MIN((COUNT(*) + 9) / 10, COUNT(*) - 1), 0) FROM measurements))";
+        keep_totals(&tx, &sum_checks(&tx, old)?)?;
+        let checks = tx.execute(&format!("DELETE FROM measurements WHERE {old}"), [])?;
+        // Only now, because the first condition is about the checks that are left.
+        let old = if checks > 0 {
+            "at_ms < (SELECT MIN(started_at_ms) FROM measurements)"
         } else {
-            tx.execute(
-                "DELETE FROM pulses WHERE at_ms IN (
-                    SELECT at_ms FROM pulses ORDER BY at_ms
-                    LIMIT (SELECT (COUNT(*) + 9) / 10 FROM pulses))",
-                [],
-            )?
+            "at_ms IN (
+                SELECT at_ms FROM pulses ORDER BY at_ms
+                LIMIT (SELECT (COUNT(*) + 9) / 10 FROM pulses))"
         };
+        keep_totals(&tx, &sum_pulses(&tx, old)?)?;
+        let pulses = tx.execute(&format!("DELETE FROM pulses WHERE {old}"), [])?;
         tx.commit()?;
         cleanup.deleted += checks;
         cleanup.deleted_pulses += pulses;
         Ok(())
     }
+}
+
+/// Adds this to what the deleted checks and pings had done.
+fn keep_totals(conn: &Connection, t: &Totals) -> Result<()> {
+    let numbers = [
+        t.checks,
+        t.download_bytes,
+        t.upload_bytes,
+        t.pings_sent,
+        t.pings_lost,
+        t.watched_minutes,
+    ];
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO settings (name, value) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET value = value + excluded.value",
+    )?;
+    for (name, number) in GONE.into_iter().zip(numbers) {
+        stmt.execute(params![name, number.cast_signed()])?;
+    }
+    // Without a row there is no time.
+    conn.execute(
+        "INSERT INTO settings (name, value) SELECT ?1, ?2 WHERE ?2 IS NOT NULL
+         ON CONFLICT (name) DO UPDATE SET value = MIN(value, excluded.value)",
+        params![GONE_SINCE, t.since_ms],
+    )?;
+    Ok(())
+}
+
+/// A condition that every row fits.
+const ALL: &str = "TRUE";
+
+/// What the checks did that fit this condition.
+fn sum_checks(conn: &Connection, which: &str) -> Result<Totals> {
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(download_bytes), 0), COALESCE(SUM(upload_bytes), 0),
+                MIN(started_at_ms)
+         FROM measurements WHERE {which}"
+    );
+    let checks = conn.query_row(&sql, [], |r| {
+        Ok(Totals {
+            checks: count(r, 0)?,
+            download_bytes: count(r, 1)?,
+            upload_bytes: count(r, 2)?,
+            since_ms: r.get(3)?,
+            ..Totals::default()
+        })
+    })?;
+    let sql = format!(
+        "SELECT COUNT(*), COUNT(*) - COUNT(rtt_ms) FROM ping_samples
+         WHERE measurement_id IN (SELECT id FROM measurements WHERE {which})"
+    );
+    let pings = conn.query_row(&sql, [], |r| {
+        Ok(Totals {
+            pings_sent: count(r, 0)?,
+            pings_lost: count(r, 1)?,
+            ..Totals::default()
+        })
+    })?;
+    Ok(checks + pings)
+}
+
+/// The same for the every-minute watch, which stores one row a minute.
+fn sum_pulses(conn: &Connection, which: &str) -> Result<Totals> {
+    let sql = format!(
+        "SELECT COUNT(*), COUNT(gateway) + COUNT(isp_hop) + COUNT(internet),
+                COUNT(*) FILTER (WHERE gateway < 0) + COUNT(*) FILTER (WHERE isp_hop < 0)
+                    + COUNT(*) FILTER (WHERE internet < 0),
+                MIN(at_ms)
+         FROM pulses WHERE {which}"
+    );
+    Ok(conn.query_row(&sql, [], |r| {
+        Ok(Totals {
+            watched_minutes: count(r, 0)?,
+            pings_sent: count(r, 1)?,
+            pings_lost: count(r, 2)?,
+            since_ms: r.get(3)?,
+            ..Totals::default()
+        })
+    })?)
+}
+
+fn count(r: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(r.get::<_, i64>(column)?.unsigned_abs())
 }
 
 /// The answer when the watch has stored nothing in the wanted time.
@@ -1635,6 +1760,221 @@ mod tests {
             .query_row("SELECT MIN(at_ms) FROM pulses", [], |r| r.get(0))
             .unwrap();
         assert_eq!(first, 1_000);
+    }
+
+    /// Makes the file just too large and cleans up, without new data.
+    fn clean_up_now(store: &mut Store) -> Cleanup {
+        assert!(store.checkpoint().unwrap());
+        store.set_limit(store.size().unwrap()).unwrap();
+        store.clean_up()
+    }
+
+    /// No number of a check or a ping is like that of its neighbours.
+    fn varied(store: &mut Store, checks: i64, pulses: i64) {
+        let checks: Vec<_> = (1..=checks)
+            .map(|i| {
+                let mut o = if i % 4 == 0 {
+                    empty(i * 10)
+                } else {
+                    full(i * 10)
+                };
+                o.measurement.download_bytes = (i % 3 != 0).then_some(1_000 + i);
+                o.measurement.upload_bytes = (i % 5 != 0).then_some(2_000 + 7 * i);
+                o.pings.truncate(90 - i as usize);
+                o
+            })
+            .collect();
+        store.insert_all(&checks).unwrap();
+        let pulses: Vec<_> = (0..pulses)
+            .map(|i| {
+                let lost = |every| match i % every {
+                    0 => PulseReply::Lost,
+                    1 => PulseReply::NotTried,
+                    _ => PulseReply::Ms(1.0),
+                };
+                Pulse {
+                    gateway: lost(7),
+                    isp_hop: lost(3),
+                    internet: lost(5),
+                    ..pulse(i)
+                }
+            })
+            .collect();
+        store.insert_pulses(&pulses).unwrap();
+    }
+
+    #[test]
+    fn totals_count_what_is_known() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        assert_eq!(store.totals().unwrap(), Totals::default());
+        // The second check measured nothing. One ping to each of the three points got lost.
+        store.insert_all(&[full(500), empty(400)]).unwrap();
+        let checks = Totals {
+            checks: 2,
+            download_bytes: 9,
+            upload_bytes: 13,
+            pings_sent: 90,
+            pings_lost: 3,
+            watched_minutes: 0,
+            since_ms: Some(400),
+        };
+        assert_eq!(store.totals().unwrap(), checks);
+        let silent = Pulse {
+            gateway: PulseReply::NotTried,
+            internet: PulseReply::Lost,
+            ..pulse(300)
+        };
+        store.insert_pulses(&[pulse(600), silent]).unwrap();
+        let all = Totals {
+            pings_sent: 93,
+            pings_lost: 4,
+            watched_minutes: 2,
+            since_ms: Some(300),
+            ..checks
+        };
+        assert_eq!(store.totals().unwrap(), all);
+    }
+
+    #[test]
+    fn totals_stay_the_same_over_many_clean_ups() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        varied(&mut store, 30, 500);
+        let before = store.totals().unwrap();
+        assert_eq!((before.checks, before.watched_minutes), (30, 500));
+        let (mut with_checks, mut only_pulses) = (0, 0);
+        for _ in 0..25 {
+            let cleanup = clean_up_now(&mut store);
+            assert_eq!(cleanup.warning, None);
+            match (cleanup.deleted, cleanup.deleted_pulses) {
+                (0, 0) => panic!("nothing was deleted"),
+                (0, _) => only_pulses += 1,
+                _ => with_checks += 1,
+            }
+            assert_eq!(store.totals().unwrap(), before);
+        }
+        assert!(with_checks > 5 && only_pulses > 2);
+        assert_eq!(store.info().unwrap().count, 1);
+        // New data comes on top, and all of it is still there for the next program.
+        store.set_limit(u64::MAX).unwrap();
+        store.insert(&full(1_000)).unwrap();
+        drop(store);
+        let after = Db::open_read_only(&path).unwrap().unwrap().totals();
+        let new = Totals {
+            checks: 31,
+            download_bytes: before.download_bytes + 9,
+            upload_bytes: before.upload_bytes + 13,
+            pings_sent: before.pings_sent + 90,
+            pings_lost: before.pings_lost + 3,
+            ..before
+        };
+        assert_eq!(after.unwrap(), new);
+    }
+
+    #[test]
+    fn totals_stay_the_same_when_only_pings_are_deleted() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        varied(&mut store, 0, 500);
+        let before = store.totals().unwrap();
+        assert_eq!((before.watched_minutes, before.since_ms), (500, Some(0)));
+        for _ in 0..3 {
+            let cleanup = clean_up_now(&mut store);
+            assert!(cleanup.deleted == 0 && cleanup.deleted_pulses > 0);
+            assert_eq!(cleanup.warning, None);
+            assert_eq!(store.totals().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_failed_clean_up_changes_no_total() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        varied(&mut store, 30, 500);
+        let before = store.totals().unwrap();
+        let settings = rows(&store, "settings");
+        // The checks are deleted already when this fails.
+        let broken = "CREATE TEMP TRIGGER broken BEFORE DELETE ON main.pulses
+                      BEGIN SELECT RAISE(ABORT, 'broken'); END";
+        store.conn.execute_batch(broken).unwrap();
+        for _ in 0..2 {
+            let cleanup = clean_up_now(&mut store);
+            assert!(cleanup.warning.unwrap().contains("broken"));
+            assert_eq!((cleanup.deleted, cleanup.deleted_pulses), (0, 0));
+            assert_eq!(rows(&store, "measurements"), 30);
+            assert_eq!(rows(&store, "settings"), settings);
+            assert_eq!(store.totals().unwrap(), before);
+        }
+        store.conn.execute_batch("DROP TRIGGER broken").unwrap();
+        // Deleted, but the file could not be made smaller.
+        store.break_compaction();
+        for deleted in [3, 0] {
+            assert_eq!(clean_up_now(&mut store).deleted, deleted);
+            assert_eq!(store.totals().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn files_of_every_format_have_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        for version in 1..=RELEASED_FORMATS.len() {
+            let path = dir.path().join(format!("{version}.db"));
+            let conn = released_file(&path, version);
+            let total = || {
+                Db::open_read_only(&path)
+                    .unwrap()
+                    .unwrap()
+                    .totals()
+                    .unwrap()
+            };
+            assert_eq!(total(), Totals::default(), "format {version}");
+            insert_old(&conn, 5, Some(1.0), Some(1.0));
+            conn.execute_batch(
+                "UPDATE measurements SET download_bytes = 70;
+                 INSERT INTO ping_samples VALUES (1, 0, 0, 1.5), (1, 2, 0, NULL);
+                 INSERT INTO pulses (at_ms, gateway, isp_hop, internet) VALUES (7, -1, NULL, 3)",
+            )
+            .unwrap();
+            drop(conn);
+            let wanted = Totals {
+                checks: 1,
+                download_bytes: 70,
+                upload_bytes: 0,
+                pings_sent: 4,
+                pings_lost: 2,
+                watched_minutes: 1,
+                since_ms: Some(5),
+            };
+            assert_eq!(total(), wanted, "format {version}");
+            let updated = Store::open(&path, None).unwrap();
+            assert_eq!(updated.totals().unwrap(), wanted, "format {version}");
+        }
+    }
+
+    /// A clean-up between two queries of the same answer would count its checks twice or not
+    /// at all.
+    #[test]
+    fn totals_never_shrink_while_old_checks_are_deleted() {
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, SMALL).unwrap();
+        let reader = Db::open_read_only(&path).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                for i in 0..150 {
+                    store.insert(&full(i)).unwrap();
+                }
+            });
+            let mut last = Totals::default();
+            while !writer.is_finished() {
+                let now = reader.totals().unwrap();
+                assert!(now.checks >= last.checks, "{last:?}, then {now:?}");
+                assert_eq!(now.pings_sent, now.checks * 90);
+                last = now;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        });
+        assert_eq!(reader.totals().unwrap().checks, 150);
     }
 
     #[test]

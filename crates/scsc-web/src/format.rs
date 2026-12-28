@@ -54,3 +54,28 @@ pub fn signed_pct(v: f64) -> String {
 pub fn megabytes(bytes: u64) -> String {
     format!("{} MB", number(bytes as f64 / 1e6))
 }
+
+/// In MB, or in GB where MB would have four digits.
+pub fn amount(bytes: u64) -> String {
+    // From here on, `number` would round to 1000 MB.
+    const GB_FROM: u64 = 999_500_000;
+    if bytes < GB_FROM {
+        return megabytes(bytes);
+    }
+    format!("{} GB", number(bytes as f64 / 1e9))
+}
+
+/// From five digits on in groups of three, which stay on one line.
+pub fn count(n: u64) -> String {
+    if n < 10_000 {
+        return n.to_string();
+    }
+    groups(n)
+}
+
+fn groups(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    format!("{}\u{a0}{:03}", groups(n / 1_000), n % 1_000)
+}

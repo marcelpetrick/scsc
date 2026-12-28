@@ -2,6 +2,8 @@
 
 //! What one speed check records.
 
+use std::ops::Add;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,6 +180,40 @@ pub struct PingSample {
     pub rtt_ms: Option<f64>,
 }
 
+/// What SCSC did since the beginning: all that is stored, and all that was deleted at the size
+/// limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    /// All of them, also those that measured nothing.
+    pub checks: u64,
+    /// Of the checks only. How much a failed transfer moved is not known, so it is not in here.
+    pub download_bytes: u64,
+    pub upload_bytes: u64,
+    /// The single pings of the checks and those of the every-minute watch, without `NotTried`.
+    pub pings_sent: u64,
+    pub pings_lost: u64,
+    /// Minutes in which the watch had a look.
+    pub watched_minutes: u64,
+    /// The first check or look of the watch. `None`: there was none yet.
+    pub since_ms: Option<i64>,
+}
+
+impl Add for Totals {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            checks: self.checks + other.checks,
+            download_bytes: self.download_bytes + other.download_bytes,
+            upload_bytes: self.upload_bytes + other.upload_bytes,
+            pings_sent: self.pings_sent + other.pings_sent,
+            pings_lost: self.pings_lost + other.pings_lost,
+            watched_minutes: self.watched_minutes + other.watched_minutes,
+            since_ms: [self.since_ms, other.since_ms].into_iter().flatten().min(),
+        }
+    }
+}
+
 /// `GET /api/info`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiInfo {
@@ -188,6 +224,8 @@ pub struct ApiInfo {
     pub measurement_count: u64,
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
+    #[serde(default)]
+    pub totals: Totals,
 }
 
 /// `GET /api/measurements?from=<ms>&to=<ms>` (both optional, inclusive), oldest first.

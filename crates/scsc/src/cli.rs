@@ -319,6 +319,8 @@ fn status(db_path: &Path) -> Outcome {
     if let Some(last) = db.last()? {
         text += &format!("\nLast check:\n{}", report::summary(&last));
     }
+    text += "\nSince the beginning:\n";
+    text += &report::totals(&db.totals()?);
     text += "\nOutages in the last 24 hours:\n";
     let watch = db.pulses(Some(now_ms() - DAY_MS), None)?;
     if watch.buckets.is_empty() {
