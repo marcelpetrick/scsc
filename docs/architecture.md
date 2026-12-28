@@ -24,7 +24,7 @@ flowchart TB
     fixed["<b>1.1.1.1</b><br/>[External system]<br/>Fixed point in the internet"]
     isp["<b>ipinfo.io</b><br/>[External system]<br/>Knows the provider of an address"]
 
-    user -->|"starts and stops it in a terminal, reads the dashboard in a browser"| scsc
+    user -->|"starts and stops it in a terminal or as a service, reads the dashboard in a browser"| scsc
     scsc -->|"reads route, wifi and load; sends pings with it"| tools
     scsc -->|"pings in each check and once a minute"| near
     scsc -->|"downloads, uploads and pings in each check [HTTPS, ICMP or TCP]"| servers
@@ -48,7 +48,7 @@ flowchart TB
         page["<b>Dashboard</b><br/>[Container: WebAssembly, HTML and CSS in the browser]<br/>Analyses and draws"]
     end
 
-    user -->|"starts and stops [terminal]"| collector
+    user -->|"starts and stops [terminal or systemd]"| collector
     user -->|"looks at results [browser]"| page
     collector -->|"measures"| outside
     collector -->|"writes checks and pings, deletes the oldest [SQL]"| db
@@ -81,7 +81,7 @@ Each check pings three points at the same time: the own router, the first public
 
 ## Every-minute watch
 
-Between the hourly checks, one ping a minute goes to the same three points, with a fixed address as the point in the internet: 1.1.1.1, or 2606:4700:4700::1111 where there is only IPv6. It finds short outages and spikes that an hourly check cannot see. Each of these pings also notes how busy the computer is: use of the processors since the ping before, memory and swap, tasks that wait for a processor or the disk at that moment, and the share of the last minute in which a task had to wait for a processor or for memory. The last two come from `/proc/pressure`; without it they are not known. The second within the minute varies. The watch pauses while a check runs, because the check itself delays pings. When old checks are deleted, the pings from before the oldest remaining check go with them.
+Between the hourly checks, one ping a minute goes to the same three points, with a fixed address as the point in the internet: 1.1.1.1, or 2606:4700:4700::1111 where there is only IPv6. It finds short outages and spikes that an hourly check cannot see. Each of these pings also notes how busy the computer is: use of the processors since the ping before, memory and swap, tasks that wait for a processor or the disk at that moment, and the share of the last minute in which a task had to wait for a processor or for memory. The last two come from `/proc/pressure`; without it they are not known. The first ping after a check also counts the work of the check itself. The second within the minute varies. The watch pauses while a check runs, because the check itself delays pings. When old checks are deleted, the pings from before the oldest remaining check go with them.
 
 The server sums the pings up for the page. The buckets of the chart get wider with the chosen time, so nothing is judged by them. The jitter comes from the single pings of each clock hour (mean difference of neighbours, at least 20 of them), and the same pings give the same answer for every chosen time. The answer also says how long the internet was really watched, because "no outage" means nothing for a time without pings.
 

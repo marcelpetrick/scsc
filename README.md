@@ -57,7 +57,7 @@ SCSC uses the programs `ip`, `ping` and, for wifi details, `iw`.
 3. Copy the program `scsc` into a folder of your `PATH`, for example `~/.local/bin`.
 4. Run `scsc --version`. It prints the version.
 
-To update, end SCSC with Ctrl-C and replace the program. The new version goes on with your data. If it needs another file format, it first writes a complete copy next to the database, with a name like `scsc.db.format-3.….bak`, and tells you so. An older version cannot open the updated file, but it can open the copy. Delete the copy when you no longer need it.
+To update, end SCSC with Ctrl-C and replace the program. If it runs [in the background](#run-in-the-background), end it with `systemctl --user stop scsc.service`, replace the program, and use `start` instead of `stop`. The new version goes on with your data. If it needs another file format, it first writes a complete copy next to the database, with a name like `scsc.db.format-3.….bak`, and tells you so. An older version cannot open the updated file, but it can open the copy. Delete the copy when you no longer need it.
 
 ## Use
 
@@ -85,7 +85,7 @@ With this, SCSC starts at each login and comes back after a crash. You need syst
 | Command | What it does |
 |---|---|
 | `journalctl --user -u scsc.service -f` | Shows each check as it ends |
-| `systemctl --user restart scsc.service` | Starts the new version after an update |
+| `systemctl --user stop scsc.service` | Ends SCSC until the next login or `start`, for example to update it |
 | `systemctl --user disable --now scsc.service` | Ends SCSC and the start at login |
 
 It ends when you log out. To let it go on without a login, run `loginctl enable-linger`.
@@ -94,7 +94,7 @@ It ends when you log out. To let it go on without a login, run `loginctl enable-
 
 - A check transfers at most 10 MiB down and 20 MiB up, about 23 GB a month if it runs all the time. Change this with `--max-down-mib` and `--max-up-mib`. With 10 MiB, single download results scatter on a fast line; look at the medians, or raise the limit.
 - Results stay on your computer. The dashboard can be opened only from this computer.
-- The checks contact public test servers (Cloudflare, wtnet, Vultr, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off). Like every server you contact, they see your public IP address.
+- The checks contact public test servers (Cloudflare, wtnet, Vultr, Scaleway, Clouvider), and 1.1.1.1 once a minute (`--no-watch` turns that off, and with it the look at the computer in every minute). Like every server you contact, they see your public IP address.
 - SCSC uses an HTTP proxy if the environment names one (`https_proxy`, `http_proxy`, `all_proxy`). The speed is then that of the way through the proxy. For the direct way, start SCSC without these variables.
 - The name and network number of your provider and the country come from ipinfo.io. `--no-isp-lookup` turns that off.
 - SCSC does not store your public IP address, your city or your coordinates. It does store the country, your provider, and the names of your wifi and your computer. All of these are also in a CSV export, so look at it before you share it or the database.
