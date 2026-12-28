@@ -11,6 +11,7 @@
 | 4 | End-to-end tests and screenshots | REQ-009, 010, 012, 013, 014 | done |
 | 5 | README with screenshots of collector and dashboard; repository public; first release v0.1.0 | REQ-019 | done with the tag `v0.1.0` |
 | 6 | v0.2.0: safe take-over of older databases, `scsc demo` can be stopped, clean paths in the terminal, updated crates, new pictures | REQ-017, 018, 019, 020 | done with the tag `v0.2.0` |
+| 7 | v0.3.0: state of the computer in every minute, waiting tasks, memory and swap; two new charts; service for the background | REQ-005, 020, 021, 022 | done with the tag `v0.3.0` |
 
 ## Risks
 
@@ -22,7 +23,7 @@
 
 | Point | Why it waits |
 |---|---|
-| No test notices when `run` or `once` forget to look at the file format again under the lock | It needs two program versions with different formats. Add the test with format 4. |
+| No test notices when `run` or `once` forget to look at the file format again under the lock | The file would have to change between two steps of the running program, and nothing outside can hit that moment reliably. |
 | If the system fails to sync the folder of a copy, the copy stays, and each new try adds one | Only with a defective disk; the database is unchanged and no data is lost. |
 
 ## Feedback log
@@ -43,3 +44,6 @@
 | 2026-12-27 | More work side by side: up to eight subagents | AGENTS.md |
 | 2026-12-28 | Each release takes over older databases, so that no data is lost | REQ-020, D-020, step 6 |
 | 2026-12-28 | Maintenance without mutation tests, crate updates, new pictures, public release | step 6 |
+| 2026-12-28 | Run in the background and start by itself (systemd) | step 7, D-022, REQ-022 |
+| 2026-12-28 | More data; record whether memory is tight, processors are used up, and how many processes wait | step 7, D-023, REQ-005, REQ-021 |
+| 2026-12-28 | New release, README refreshed | step 7 |

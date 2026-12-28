@@ -7,7 +7,7 @@
 [![Branch coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmarcelpetrick%2Fscsc%2Fbadges%2Fbranch.json)](docs/testing.md#line-and-branch-coverage)
 [![Share of Rust](https://img.shields.io/github/languages/top/marcelpetrick/scsc)](https://github.com/marcelpetrick/scsc/search?l=rust)
 
-SCSC checks your internet connection about once an hour while it runs in a terminal. It keeps the results in one local file and shows them in a dashboard in your browser. It answers two questions: is the line slower than usual, and where does the jitter start?
+SCSC checks your internet connection about once an hour while it runs, in a terminal or in the background. It keeps the results in one local file and shows them in a dashboard in your browser. It answers two questions: is the line slower than usual, and where does the jitter start?
 
 The collector in the terminal, with real checks (some lines left out):
 
@@ -25,7 +25,11 @@ Each check opens with its speed curve and every single ping, here in the dark th
 
 ![Share of checks by the place where the jitter starts, and what goes together with it](docs/img/jitter.png)
 
-One real check by hand, and what is stored so far. The computer was busy, and SCSC says so (some lines left out):
+Was it the line, or was the computer busy? Every minute SCSC also notes processor use, memory and waiting tasks (made-up demo data):
+
+![Charts of the every-minute pings, of processor use and memory, and of the tasks that wait](docs/img/computer.png)
+
+One real check by hand, and what is stored so far. Some lines are left out:
 
 ![Terminal with one check: speeds, ping, jitter, connection and load, then the state of the database](docs/img/check.png)
 
@@ -35,7 +39,8 @@ One real check by hand, and what is stored so far. The computer was busy, and SC
 - **One ping a minute** in between, to find outages of about two minutes or more.
 - **Varied checks:** minute, test server, amount of data, connections and order change at random. The results then show normal use rather than a test that a provider could recognise. This makes the checks harder to spot, not invisible.
 - **Where jitter starts:** each check pings your router, the first router of your provider and the test server side by side.
-- **Context for every result:** connection type, provider, wifi signal and band, test server, and whether the computer was busy.
+- **Context for every result:** connection type, provider, wifi signal and band, and test server.
+- **How busy the computer is,** in every check and every minute: processor use, memory, swap, and how many tasks wait for a processor or the disk. A check on a busy computer is marked and does not count for the verdicts.
 - **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, light and dark.
 - **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
 - **Keeps your data across updates:** a new version takes over the database of every older one, and copies it before it changes the file format.
@@ -67,7 +72,23 @@ For a first try, start `scsc run --serve` and leave it open: the first verdicts 
 | `scsc status` | Shows what is stored, and the outages of the last 24 hours |
 | `scsc demo demo.db` | Writes made-up data, to try the dashboard with `scsc serve --open --db demo.db` |
 
-SCSC installs no background service: it collects only while it runs. `scsc help run` lists all options. For scripts: `scsc once` ends with exit code 1 when nothing could be measured.
+SCSC collects only while it runs, and installs nothing by itself. `scsc help run` lists all options. For scripts: `scsc once` ends with exit code 1 when nothing could be measured.
+
+## Run in the background
+
+With this, SCSC starts at each login and comes back after a crash. You need systemd. The program must be in `~/.local/bin`, and no other collector may run.
+
+1. Copy `scsc.service` from the archive to `~/.config/systemd/user/`. Create the folder if it is missing.
+2. Run `systemctl --user daemon-reload`, then `systemctl --user enable --now scsc.service`.
+3. Run `systemctl --user status scsc.service`. It says `active (running)`, and the dashboard is at <http://127.0.0.1:8737/>.
+
+| Command | What it does |
+|---|---|
+| `journalctl --user -u scsc.service -f` | Shows each check as it ends |
+| `systemctl --user restart scsc.service` | Starts the new version after an update |
+| `systemctl --user disable --now scsc.service` | Ends SCSC and the start at login |
+
+It ends when you log out. To let it go on without a login, run `loginctl enable-linger`.
 
 ## Data use and privacy
 
