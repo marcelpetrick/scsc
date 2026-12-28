@@ -234,6 +234,44 @@ fn paths_do_not_control_the_terminal() {
 }
 
 #[test]
+fn an_update_of_the_database_is_told_with_a_clean_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("my\x1b[2J.db");
+    database_of_this_hour(&db);
+    // Back to format 2, which lacks this column.
+    let old = rusqlite::Connection::open(&db).unwrap();
+    old.execute_batch(
+        "ALTER TABLE measurements DROP COLUMN gateway_loaded_ping_up_ms;
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    drop(old);
+    let mut child = scsc(&["run", "--no-watch", "--db", db.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = child.stderr.take().unwrap();
+    let running = Running(child);
+    let mut line = String::new();
+    while !line.contains("Next check: ") {
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "ended early");
+    }
+    running.terminate("-INT");
+    let mut told = String::new();
+    stderr.read_to_string(&mut told).unwrap();
+    assert!(
+        line.contains("my [2J.db") && !line.contains('\x1b'),
+        "{line:?}"
+    );
+    assert!(
+        told.contains("my [2J.db.format-2.") && !told.contains('\x1b'),
+        "{told:?}"
+    );
+}
+
+#[test]
 fn errors_do_not_control_the_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let notes = dir.path().join("my\x1b[2J\nnotes.txt");

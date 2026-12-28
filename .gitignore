@@ -6,5 +6,6 @@
 *.db-wal
 *.db-shm
 *.db.*.bak
+*.db.part
 *.db.lock
 *.db.check.lock

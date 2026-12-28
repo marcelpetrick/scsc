@@ -111,7 +111,8 @@ Each release must take over the database of every older release without losing d
 
 - Never change a step in `MIGRATIONS`; only append one. Keep each old value, or write in the release notes what is converted and why.
 - For a release with a new file format, add a small database written by the version before it to `crates/scsc/tests/data`, and list it in `RELEASED_DATABASES`. The tests open each of them.
-- Never remove the copy that SCSC makes before it updates a file.
+- Never remove the copy that SCSC makes before it updates a file. Only when the update fails and the file is unchanged, the copy goes too.
+- Never update a file while a collector or a check runs on it: an older program would go on writing the old format.
 
 ## Releases (this project)
 

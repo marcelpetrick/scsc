@@ -24,7 +24,7 @@ use crate::demo;
 use crate::plan::{Limits, MAX_CAP_MIB, MIB, Plan};
 use crate::report::{self, Terminal};
 use crate::server::{DEFAULT_PORT, Dashboard};
-use crate::store::{Db, Store, StoreError};
+use crate::store::{Db, Store};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -185,7 +185,13 @@ fn default_db(xdg_data: Option<OsString>, home: Option<PathBuf>) -> Option<PathB
     Some(data.join("scsc/scsc.db"))
 }
 
-fn open_store(db: &Path) -> Result<Store, StoreError> {
+/// Opens the database for writing. Nobody who knows only an older format may write to it while
+/// the format changes, or after.
+fn open_store(db: &Path) -> Result<Store, Box<dyn std::error::Error>> {
+    let _alone = match Store::is_older(db)? {
+        true => Some((lock_collector(db)?, lock_check(db)?)),
+        false => None,
+    };
     let store = Store::open(db, None)?;
     if let Some(copy) = &store.old_copy {
         report::warn(&format!(
@@ -196,10 +202,18 @@ fn open_store(db: &Path) -> Result<Store, StoreError> {
     Ok(store)
 }
 
+fn lock_collector(db: &Path) -> Result<CollectorLock, Box<dyn std::error::Error>> {
+    let lock = CollectorLock::acquire(db)?;
+    Ok(lock.ok_or_else(|| format!("another collector is running for {}", db.display()))?)
+}
+
+fn lock_check(db: &Path) -> Result<CheckLock, Box<dyn std::error::Error>> {
+    Ok(CheckLock::acquire(db)?.ok_or("a check is running; try again in a minute")?)
+}
+
 fn collect(db: &Path, args: &RunArgs, engine: Engine) -> Outcome {
     let store = open_store(db)?;
-    let _lock = CollectorLock::acquire(db)?
-        .ok_or_else(|| format!("another collector is running for {}", db.display()))?;
+    let _lock = lock_collector(db)?;
     let dashboard = match args.serve {
         true => Some(Dashboard::start(db.into(), args.port)?),
         false => None,
@@ -240,7 +254,7 @@ fn once(db: &Path, keep: bool, args: &CheckArgs, engine: Engine) -> Outcome {
     };
     // Without a database there is no collector either.
     let _lock = match db.exists() {
-        true => Some(CheckLock::acquire(db)?.ok_or("a check is running; try again in a minute")?),
+        true => Some(lock_check(db)?),
         false => None,
     };
     let began = now_ms();
@@ -495,6 +509,40 @@ mod tests {
         let last = Db::open_read_only(&db).unwrap().unwrap().last().unwrap();
         let bytes = last.unwrap().download_bytes.unwrap();
         assert!((786_432..=1_048_576).contains(&bytes));
+    }
+
+    #[test]
+    fn an_older_database_is_copied_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let old = rusqlite::Connection::open(&db).unwrap();
+        old.execute_batch(testutil::RELEASED_FORMATS[0]).unwrap();
+        old.execute_batch("PRAGMA application_id = 0x53435343; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(old);
+        let once = || {
+            let line = format!("scsc once --db {}", db.display());
+            run(parse(&line).unwrap(), engine())
+        };
+        // An older program that still runs would go on writing the old format.
+        for (lock, reason) in [("a.db.lock", "collector"), ("a.db.check.lock", "a check")] {
+            let held = fs::File::create(dir.path().join(lock)).unwrap();
+            held.lock().unwrap();
+            let error = once().unwrap_err().to_string();
+            assert!(
+                error.contains(reason) && error.contains("is running"),
+                "{error}"
+            );
+            assert!(Store::is_older(&db).unwrap());
+        }
+        once().unwrap();
+        let names = fs::read_dir(dir.path()).unwrap();
+        let copies = names
+            .filter(|f| f.as_ref().unwrap().path().extension() == Some("bak".as_ref()))
+            .count();
+        assert_eq!(copies, 1);
+        let count = |db: Db| db.info().unwrap().count;
+        assert_eq!(Db::open_read_only(&db).unwrap().map(count), Some(1));
     }
 
     #[test]

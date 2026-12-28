@@ -4,10 +4,11 @@
 
 use std::fmt;
 use std::ops::Deref;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
 use scsc_core::pulse::{MAX_GAP_MS, PulseSummary};
 use scsc_core::{
@@ -485,6 +486,15 @@ impl Deref for Store {
 }
 
 impl Store {
+    /// True when opening this file would change its format.
+    pub fn is_older(path: &Path) -> Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok((1..MIGRATIONS.len() as i64).contains(&schema_version(&conn, path)?))
+    }
+
     /// Opens the database, creates it if there is none, or updates its format. A given
     /// size limit is stored in it; without one, the stored limit stays.
     pub fn open(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
@@ -772,43 +782,68 @@ fn migrate(
     if steps.is_empty() {
         return Ok(None);
     }
-    // Nobody else can write now, so the copy holds everything.
-    let copy = (version > 0).then(|| {
-        let mut name = path.as_os_str().to_owned();
-        let now = jiff::Timestamp::now().as_millisecond();
-        name.push(format!(".format-{version}.{now}.bak"));
-        PathBuf::from(name)
-    });
-    if let Some(copy) = &copy {
-        copy_to(path, copy)?;
+    if version == 0 {
+        return update(tx, steps).map(|()| None);
     }
+    // Nobody else can write now, so the copy holds everything.
+    let now = jiff::Timestamp::now().as_millisecond();
+    let copy = beside(path, &format!(".format-{version}.{now}.bak"));
+    copy_to(path, &copy)?;
+    if let Err(e) = update(tx, steps) {
+        // Nothing has changed, so the copy is of no use, and each new try would leave one more.
+        if schema_version(conn, path).is_ok_and(|v| v == version) {
+            let _ = std::fs::remove_file(&copy);
+        }
+        return Err(e);
+    }
+    Ok(Some(copy))
+}
+
+fn update(tx: rusqlite::Transaction, steps: &[&str]) -> Result<()> {
     for step in steps {
         tx.execute_batch(step)?;
     }
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
-    tx.commit()?;
-    Ok(copy)
+    Ok(tx.commit()?)
+}
+
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ending);
+    name.into()
 }
 
 /// Writes the database to a new file, which gets its name only when it is complete.
 fn copy_database(from: &Path, to: &Path) -> Result<()> {
-    let mut part = to.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let failed = |e| StoreError::Io(to.into(), e);
-    let written = connect(from, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|conn| Ok(conn.execute("VACUUM INTO ?1", [part.to_string_lossy()])?))
-        .and_then(|_| {
-            std::fs::File::open(&part)
-                .and_then(|f| f.sync_all())
-                .map_err(failed)
-        })
-        .and_then(|()| std::fs::rename(&part, to).map_err(failed));
+    let part = beside(from, ".part");
+    let written = write_copy(from, &part)
+        .and_then(|()| finish_copy(&part, to).map_err(|e| StoreError::Io(to.into(), e)));
     if written.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     written
+}
+
+fn write_copy(from: &Path, part: &Path) -> Result<()> {
+    // Left over from a crash.
+    let _ = std::fs::remove_file(part);
+    // The same people may read it as the database, from the first byte on.
+    std::fs::File::create_new(part)
+        .and_then(|f| f.set_permissions(std::fs::metadata(from)?.permissions()))
+        .map_err(|e| StoreError::Io(part.into(), e))?;
+    // The name need not be UTF-8.
+    let name = ValueRef::Text(part.as_os_str().as_bytes());
+    connect(from, OpenFlags::SQLITE_OPEN_READ_ONLY)?.execute("VACUUM INTO ?1", [name])?;
+    Ok(())
+}
+
+/// After this, the copy survives a power cut.
+fn finish_copy(part: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::File::open(part)?.sync_all()?;
+    std::fs::rename(part, to)?;
+    let folder = to.canonicalize()?;
+    std::fs::File::open(folder.parent().unwrap_or(&folder))?.sync_all()
 }
 
 fn insert_one(conn: &Connection, outcome: &Outcome) -> Result<()> {
@@ -1317,6 +1352,7 @@ mod tests {
         assert_eq!(all.buckets[0].isp_hop.sent, 0);
         assert_eq!(all.buckets[5].internet.lost, 1);
         assert_eq!(all.outages.len(), 1);
+        assert_eq!(micros(PulseReply::Ms(f64::INFINITY)), None, "no number");
         // The router answers outside of the range, so its silence means something.
         let part = store.pulses(Some(5 * MINUTE), Some(6 * MINUTE)).unwrap();
         assert_eq!(part.buckets.len(), 2);
@@ -1709,6 +1745,84 @@ mod tests {
             None,
             "a new file"
         );
+    }
+
+    fn names(folder: &Path) -> Vec<std::ffi::OsString> {
+        let files = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.retain(|n| !n.to_string_lossy().ends_with("-wal"));
+        names.retain(|n| !n.to_string_lossy().ends_with("-shm"));
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind() {
+        let (dir, path) = temp();
+        drop(Store::open(&path, None).unwrap());
+        // The name is taken by a folder, so the finished copy cannot get it.
+        std::fs::create_dir_all(dir.path().join("copy").join("full")).unwrap();
+        let before = names(dir.path());
+        assert!(copy_database(&path, &dir.path().join("copy")).is_err());
+        assert_eq!(names(dir.path()), before);
+    }
+
+    #[test]
+    fn a_failed_update_leaves_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        drop(released_file(&path, 1));
+        let mut conn = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let pages: i64 = conn
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        // As if the disk were full.
+        conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
+            .unwrap();
+        for _ in 0..2 {
+            let error = migrate(&mut conn, &path, copy_database).unwrap_err();
+            assert!(error.to_string().contains("full"), "{error}");
+            assert_eq!(names(dir.path()), ["a.db"]);
+        }
+        assert!(Store::is_older(&path).unwrap());
+    }
+
+    #[test]
+    fn a_copy_has_the_rights_of_the_file_and_any_name() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Not UTF-8, as old file systems have it.
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.db"));
+        insert_old(&released_file(&path, 2), 5, Some(1.0), Some(1.0));
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::write(beside(&path, ".part"), "left over from a crash").unwrap();
+        let copy = Store::open(&path, None).unwrap().old_copy.clone().unwrap();
+        assert_eq!(names(dir.path()).len(), 2, "the file and its copy");
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let count = Db::open_read_only(&copy)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .count;
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_format_that_never_existed_is_not_ours() {
+        for version in [0, -1] {
+            let (_dir, path) = temp();
+            let store = Store::open(&path, None).unwrap();
+            store
+                .conn
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            drop(store);
+            let error = Store::open(&path, None).err().unwrap();
+            assert!(matches!(error, StoreError::NotOurs(_)), "{error}");
+        }
     }
 
     #[test]
