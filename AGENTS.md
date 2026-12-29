@@ -72,7 +72,7 @@ Keep editable Mermaid blocks in version-controlled Markdown. State each diagramâ
 
 ## Subagent workflow (this project)
 
-Run implementation and review tasks as subagents, up to eight at a time (owner, 2026-12-27; four before). Think before you use brute force: find the cause or the best way first, then run only what gives an answer.
+Run implementation and review tasks as subagents, up to eight at a time for each coordinator (owner, 2026-12-27 and 2026-12-29; four before). Think before you use brute force: find the cause or the best way first, then run only what gives an answer.
 
 1. **Plan.** Write each group of owner wishes into [docs/plan.md](docs/plan.md): what each task delivers, the order, open decisions and risks.
 2. **Prepare.** Create a git worktree on a `wip/<task>` branch from `main`.
