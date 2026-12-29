@@ -58,6 +58,8 @@ cargo xtask build
 cargo run --package scsc-e2e --example screenshots
 ```
 
+The test of a read-only mount, `a_database_on_a_read_only_mount_can_be_read`, needs user namespaces. Where the system forbids them, it passes without a check and prints a line that starts with "skipped". To see it, run `cargo test --package scsc --test cli read_only_mount`.
+
 Tests never use the internet. Tests that need it are marked `#[ignore]` and run only by hand:
 
 ```sh
@@ -112,7 +114,7 @@ To see the changelog of a local tag: `.github/scripts/release.sh changelog v<ver
 
 | What | Where it is pinned |
 |---|---|
-| Rust | `rust-toolchain.toml` |
+| Rust | `rust-toolchain.toml`; `rust-version` in `Cargo.toml` must fit, and `localPipeline.sh` compares them |
 | Crates | `Cargo.lock` |
 | Checking tools, with checksums | `check_tools` in `localPipeline.sh` |
 | Actions, as full commit IDs | `.github/workflows/` |

@@ -147,6 +147,8 @@ need_rust() {
     wanted=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
     found=$(rustc --version | cut -d ' ' -f 2)
     [[ -n $wanted && $found == "$wanted" ]] || die "Rust $wanted is needed, but $found is active"
+    grep -qxF "rust-version = \"${wanted%.*}\"" Cargo.toml ||
+        die "rust-version in Cargo.toml does not fit Rust $wanted in rust-toolchain.toml"
     [[ -d $(rustc --print target-libdir --target "$WEB_TARGET") ]] ||
         die "the Rust target $WEB_TARGET is missing"
     printf 'Rust %s with %s\n' "$found" "$WEB_TARGET"
@@ -314,7 +316,7 @@ test_code() {
             return file
         }
         FNR == 1 { marked = 0; head = 0; body = 0 }
-        body { if ($0 == indent "}") { print FILENAME, start, FNR; body = 0 } next }
+        body { if ($0 == indent "}" || index($0, indent "} //") == 1) { print FILENAME, start, FNR; body = 0 } next }
         /^ *#\[cfg\(test\)\]$/ { marked = FNR; head = 0; indent = $0; sub(/#.*/, "", indent); next }
         marked && /^ *(#\[|\/\/)/ { next }
         marked && /^(pub(\([a-z]+\))? )?mod [a-z0-9_]+;$/ {
