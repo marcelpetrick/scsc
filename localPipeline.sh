@@ -5,13 +5,13 @@
 # See docs/testing.md.
 #
 #   ./localPipeline.sh                             everything
-#   PIPELINE_PART="lint test" ./localPipeline.sh   only these parts: lint supply sbom test build e2e
+#   PIPELINE_PART="lint test" ./localPipeline.sh   only these parts: lint supply sbom unit test build e2e
 #   PIPELINE_INSTALL=0 ./localPipeline.sh          download no tools, fail if one is missing
 
 set -Eeuo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-readonly ALL_PARTS="lint supply sbom test build e2e"
+readonly ALL_PARTS="lint supply sbom unit test build e2e"
 readonly TOOLS_DIR=$PWD/.pipeline-tools
 readonly WEB_TARGET=wasm32-unknown-unknown
 readonly RELEASE_TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
@@ -27,7 +27,8 @@ readonly COVERAGE_EXCLUDED_CRATES=(xtask)
 # Browser glue: drawing and events. It runs only in a browser, so the end-to-end tests cover it.
 # All other modules of scsc-web are pure and count.
 readonly COVERAGE_GLUE='crates/scsc-web/src/ui/*.rs'
-# Tests are left out as well: files and modules behind #[cfg(test)], see test_code.
+# Tests are left out as well: files, modules, functions and impl blocks behind #[cfg(test)], see
+# test_code.
 
 parts=${PIPELINE_PART:-$ALL_PARTS}
 parts=${parts//,/ }
@@ -302,7 +303,8 @@ run_sbom() {
 # --- Tests ---
 
 # Prints "file, first line, last line" for all test code. Relies on the layout of rustfmt: a
-# module at the top level ends with a brace in the first column.
+# module, function or impl block ends with a brace that is indented like its #[cfg(test)]. What
+# does not look like that counts as production code, so that nothing is left out by mistake.
 test_code() {
     # shellcheck disable=SC2016 # awk, not the shell, reads the dollar signs
     project_files 'crates/*.rs' | xargs -0 awk -v OFS='\t' '
@@ -311,17 +313,26 @@ test_code() {
             else sub(/\.rs$/, "", file)
             return file
         }
-        FNR == 1 { marked = 0; start = 0 }
-        start { if ($0 == "}") { print FILENAME, start, FNR; start = 0 } next }
-        $0 == "#[cfg(test)]" { marked = FNR; next }
-        marked && /^#\[/ { next }
+        FNR == 1 { marked = 0; head = 0; body = 0 }
+        body { if ($0 == indent "}") { print FILENAME, start, FNR; body = 0 } next }
+        /^ *#\[cfg\(test\)\]$/ { marked = FNR; head = 0; indent = $0; sub(/#.*/, "", indent); next }
+        marked && /^ *(#\[|\/\/)/ { next }
         marked && /^(pub(\([a-z]+\))? )?mod [a-z0-9_]+;$/ {
             name = $NF
             sub(/;$/, "", name)
             print module_dir(FILENAME) "/" name ".rs", 1, 1e9
             print module_dir(FILENAME) "/" name "/mod.rs", 1, 1e9
         }
-        marked && /^(pub(\([a-z]+\))? )?mod [a-z0-9_]+ \{$/ { start = marked }
+        marked && /^ *(pub(\([a-z]+\))? )?((const |async )*fn |impl[ <]|mod )/ { head = 1; start = marked }
+        # The head of a function can take several lines, and its body can be empty.
+        head && substr($0, 1, length(indent)) == indent {
+            text = substr($0, length(indent) + 1)
+            if (!marked && text !~ /^( |[)>{]|where$)/) head = 0
+            else if (text ~ /^ /) next
+            else if (text ~ /\{$/) { head = 0; body = 1 }
+            else if (text ~ /\}$/) { head = 0; print FILENAME, start, FNR }
+            else if (text ~ /;$/) head = 0
+        }
         { marked = 0 }
     '
 }
@@ -399,10 +410,13 @@ check_coverage() {
     ' "$workdir/test_code" "$workdir/glue" "$report"
 }
 
-run_tests() {
-    local crate excluded=(--exclude scsc-e2e)
+run_unit() {
     step "tests"
     cargo test --locked --workspace --exclude scsc-e2e
+}
+
+run_coverage() {
+    local crate excluded=(--exclude scsc-e2e)
     step "line and branch coverage"
     for crate in "${COVERAGE_EXCLUDED_CRATES[@]}"; do
         excluded+=(--exclude "$crate")
@@ -532,7 +546,9 @@ check_tools
 if has_part lint; then run_lint; fi
 if has_part supply; then run_supply; fi
 if has_part sbom; then run_sbom; fi
-if has_part test; then run_tests; fi
+# "test" is "unit" plus the coverage, so "unit test" does not run "unit" twice.
+if has_part unit || has_part test; then run_unit; fi
+if has_part test; then run_coverage; fi
 if has_part build || has_part e2e; then run_build; fi
 if has_part build; then
     run_smoke

@@ -28,7 +28,7 @@ To remove the fetched tools, delete the folder `.pipeline-tools`.
 | `lint` | cargo fmt, clippy | The format differs, or clippy warns; for the native crates, and for the dashboard on WebAssembly |
 | `supply` | cargo-deny | A dependency has a license that is not in `deny.toml`, a known security problem, or another source than crates.io |
 | `sbom` | cargo-cyclonedx | The list of all dependencies (SBOM) cannot be written to `target/sbom` |
-| `test` | Tests | A unit or integration test fails |
+| `unit`, `test` | Unit and integration tests | A unit or integration test fails. `unit` runs only this step and needs no checking tool; with both parts, the step runs once. |
 | `test` | Line and branch coverage | Fewer than 99 % of the lines ran in the tests, or they took fewer than 99 % of the branches |
 | `build` | `cargo xtask build` | The dashboard does not have exactly its four files, or the program reports another version than `Cargo.toml` |
 | `build` | Smoke test | The release program cannot write demo data, or its server does not return the four files and `/api/info`, or it accepts a foreign `Host` header (REQ-015) |
@@ -74,7 +74,7 @@ The script divides the executed lines by the lines that can be executed, without
 |---|---|
 | `crates/scsc-web/src/ui/` | Drawing and events. This code runs only in a browser; the end-to-end tests cover it ([D-010](decisions.md)). All other modules of `scsc-web` are pure and count. |
 | `xtask` | Build steps, not part of the program. The `build` part runs them for real. |
-| Tests: modules behind `#[cfg(test)]` and `tests` folders | Tests are not production code. Counting them would make the result look better than it is. |
+| Tests: modules, functions and `impl` blocks behind `#[cfg(test)]`, and `tests` folders | Tests are not production code. Counting them would make the result look better than it is. |
 | `crates/scsc/build.rs` | Runs while building, where coverage cannot be measured. The smoke test compares the files that it embeds. |
 
 Put calculations of the dashboard next to `ui`, not into it, so that they count.
@@ -83,17 +83,20 @@ Put calculations of the dashboard next to `ui`, not into it, so that they count.
 
 `.github/workflows/ci.yml` runs on every push to a branch and on every pull request, with four jobs side by side: `lint`, `dependencies` (`supply` and `sbom`), `test`, and `build` (`build` and `e2e`). It needs no secrets.
 
-On `main`, on branches that start with `wip/v` and on pull requests to `main`, it also runs `.github/workflows/program.yml`. This builds, tests and packs the program on x86_64 and on aarch64. The release uses the same file, so a broken release build shows up before the tag. The archives of such a run stay on its page for 7 days; CI never publishes them.
+On `main`, on branches that start with `wip/v` and on pull requests to `main`, it also runs `.github/workflows/program.yml`. On x86_64 and on aarch64, this runs the unit and integration tests (`unit`), builds the program, runs the smoke test (`build`) and packs the program. The release uses the same file, so a failure on one of the two shows up before the tag. The archives of such a run stay on its page for 7 days; CI never publishes them.
+
+The end-to-end tests run only on x86_64. They test the dashboard in a browser, and the dashboard is WebAssembly: it is compiled for the browser, not for the processor of the program. What depends on the processor is the program, and on aarch64 the unit and integration tests and the smoke test check it. The smoke test also checks that the program delivers the files of the dashboard and answers `/api/info`.
 
 After a green run on `main`, `.github/workflows/badges.yml` writes the measured coverage to the branch `badges`. The README shows the values from there. Nobody edits this branch by hand.
 
 ## Release
 
 1. Set the version in the root `Cargo.toml`, run `./localPipeline.sh`, commit, and wait until CI is green on `main`, with both `program` jobs.
-2. Tag that commit `v<version>` and push the tag. This starts `.github/workflows/release.yml`.
-3. Open the release page. The release is complete when it lists two programs (`.tar.gz`), three SBOM files (`.cdx.json`), `CHANGELOG.md` and `SHA256SUMS`.
+2. Ask the owner for the release and wait for the yes. Without it, set no tag.
+3. Tag that commit `v<version>` and push the tag. This starts `.github/workflows/release.yml`.
+4. Open the release page. The release is complete when it lists two programs (`.tar.gz`), three SBOM files (`.cdx.json`), `CHANGELOG.md` and `SHA256SUMS`.
 
-The workflow stops at once if the tag differs from the version in `Cargo.toml`. It publishes only after all CI jobs passed on the tagged commit and both programs passed the smoke test on their own kind of processor. The programs are built on Ubuntu 22.04 and need glibc 2.35 or newer. The changelog comes from the Conventional Commits since the version tag before.
+The workflow stops at once if the tag differs from the version in `Cargo.toml`, or if the tagged commit is not on `main`. It publishes only after all CI jobs passed on the tagged commit, and after the unit and integration tests and the smoke test passed on both kinds of processor. The programs are built on Ubuntu 22.04 and need glibc 2.35 or newer. The changelog comes from the Conventional Commits since the version tag before.
 
 Each archive holds the program, `scsc.service`, `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES.txt` with the license texts of all crates in the program and the dashboard, and `RUST-LIBRARY-LICENSES.html` for the standard library of Rust. `cargo xtask licenses` writes the last two into `target/licenses`.
 

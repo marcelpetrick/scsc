@@ -5,6 +5,7 @@
 # program.yml in .github/workflows.
 #
 #   release.sh check-tag <tag>          fails unless the tag is v<version in Cargo.toml>
+#   release.sh check-main <commit>      fails unless the commit is on origin/main
 #   release.sh package <target> <dir>   packs target/release/scsc, scsc.service, README, LICENSE
 #                                       and the license texts from "cargo xtask licenses"
 #   release.sh changelog <tag>          prints the changes since the version tag before this one
@@ -27,6 +28,14 @@ check_tag() {
     [[ -n $version ]] || die "no version found in Cargo.toml"
     [[ $tag == "v$version" ]] || die "the tag is $tag, but Cargo.toml has version $version"
     printf 'Tag %s fits Cargo.toml\n' "$tag"
+}
+
+check_main() {
+    local commit=$1 main=refs/remotes/origin/main
+    git rev-parse --quiet --verify "$commit^{commit}" >/dev/null || die "there is no commit $commit"
+    git rev-parse --quiet --verify "$main^{commit}" >/dev/null || die "origin/main is missing; fetch the whole history"
+    git merge-base --is-ancestor "$commit" "$main" || die "the commit $commit is not on origin/main"
+    printf 'The commit %s is on origin/main\n' "$commit"
 }
 
 package() {
@@ -110,11 +119,12 @@ changelog() {
 }
 
 usage() {
-    die "usage: release.sh check-tag <tag> | package <target> <dir> | changelog <tag>"
+    die "usage: release.sh check-tag <tag> | check-main <commit> | package <target> <dir> | changelog <tag>"
 }
 
 case "${1:-} $#" in
     "check-tag 2") check_tag "$2" ;;
+    "check-main 2") check_main "$2" ;;
     "package 3") package "$2" "$3" ;;
     "changelog 2") changelog "$2" ;;
     *) usage ;;

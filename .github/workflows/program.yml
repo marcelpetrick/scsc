@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds and packs the program for each released kind of processor. release.yml calls this for
-# a version tag. ci.yml calls it before that, so that a broken build shows up before the tag.
+# Tests, builds and packs the program on each released kind of processor. release.yml calls this
+# for a version tag. ci.yml calls it before that, so that a failure shows up before the tag.
+# The browser tests run only in ci.yml, on x86_64. docs/testing.md says why.
 name: Program
 
 on:
@@ -29,9 +30,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and smoke test
+      - name: Unit and integration tests, build and smoke test
         env:
-          PIPELINE_PART: build
+          PIPELINE_PART: unit build
         run: ./localPipeline.sh
       - name: Pack
         env:
