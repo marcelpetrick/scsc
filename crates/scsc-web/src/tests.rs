@@ -18,7 +18,7 @@ use crate::pulses;
 use crate::scale::{axis_limit, heat_level, nice_axis, time_ticks};
 use crate::series::{
     Mode, Point, Stop, Tie, across, bucket_at, count_visible, heights, line_segments, lines, lone,
-    max_gap, mode, nearest, points, visible,
+    max_gap, mode, nearest, points, slow_spots, visible,
 };
 use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters, name_of};
 use crate::table::{Column, Table, page_count};
@@ -501,6 +501,22 @@ fn a_lone_group_has_its_dot_inside_of_the_window() {
     assert!(dots(&one, &before, Mode::Single).is_empty());
     let edge = Window::new(hour(0.0), hour(1.0));
     assert_eq!(dots(&one, &edge, Mode::Single), [(edge.to, 7.0)]);
+}
+
+// REQ-012
+#[test]
+fn the_newest_group_has_its_slow_mark_inside_of_the_window() {
+    let (mut p, buckets, w) = half_a_group();
+    let marks = |p: &[Point], w: &Window| slow_spots(&lines(p, w, buckets, GAP), w);
+    assert!(marks(&p, &w).is_empty());
+    p[..6].iter_mut().for_each(|p| p.slow = true);
+    p[60..66].iter_mut().for_each(|p| p.slow = true);
+    p[30 * 24..].iter_mut().for_each(|p| p.slow = true);
+    // The middle of the first one has gone, that of the last one is still to come.
+    let middle = (T0 + 2.625 * DAY, 100.0);
+    assert_eq!(marks(&p, &w), [(w.from, 100.0), middle, (w.to, 300.0)]);
+    let inner = window(0.25, 30.0);
+    assert_eq!(marks(&p, &inner), [middle], "the others only touch it");
 }
 
 #[test]
@@ -990,6 +1006,9 @@ fn pulse_lines_stop_at_losses_and_gaps() {
     let now = Window::new(T0 - 600_000.0, T0 + 130_000.0);
     assert_eq!(pulses::most_waiting(&p, &now), [1.0, 2.0, 3.0]);
     assert_eq!(pulses::heights(&p, &now).len(), 5);
+    // The first minute is over before this window begins, the second one is not.
+    let later = Window::new(T0 + 100_000.0, T0 + 700_000.0);
+    assert_eq!(pulses::most_waiting(&p, &later), [2.0, 3.0, 4.0]);
     let at = |t: f64| pulses::nearest(&p, t, &first_minutes).map(|b| b.start_ms);
     assert_eq!(at(T0 + 100_000.0), Some(MONDAY + MINUTE));
     assert_eq!(
@@ -997,6 +1016,23 @@ fn pulse_lines_stop_at_losses_and_gaps() {
         Some(MONDAY + 3 * MINUTE),
         "the last one is out of sight"
     );
+}
+
+// REQ-012
+#[test]
+fn the_newest_minutes_have_a_tooltip_inside_of_the_window() {
+    let p = some_pulses();
+    let found = |t: f64, w: &Window| {
+        let b = pulses::nearest(&p, t, w).expect("a bucket");
+        (b.start_ms, pulses::spot(b, p.bucket_ms, w))
+    };
+    // The third minute has begun ten seconds ago.
+    let now = Window::new(T0 - 600_000.0, T0 + 130_000.0);
+    assert_eq!(found(now.to, &now), (MONDAY + 2 * MINUTE, now.to));
+    assert_eq!(found(T0 + 95_000.0, &now), (MONDAY + MINUTE, T0 + 90_000.0));
+    // The second one ends soon after this window begins.
+    let later = Window::new(T0 + 100_000.0, T0 + 700_000.0);
+    assert_eq!(found(later.from, &later), (MONDAY + MINUTE, later.from));
 }
 
 // REQ-026

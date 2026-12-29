@@ -62,18 +62,11 @@ fn state(app: &App) {
     let clock = |ms: f64| time::clock(ms as i64, &dom::offset);
     let problem = app.failed.clone().unwrap_or_default();
     set_text("error-text", &problem);
-    let last = app.last_answer.map(clock).unwrap_or_default();
+    let last = app.last_answer.map(clock);
     show("offline", app.failed.is_some());
-    set_text(
-        "offline",
-        &format!("{problem} You see the data from {last}. Trying again every few seconds."),
-    );
-    let updated = if last.is_empty() {
-        String::new()
-    } else {
-        format!("Updated {last}")
-    };
-    set_text("updated", &updated);
+    set_text("offline", &text::offline(&problem, last.as_deref()));
+    let updated = last.map(|last| format!("Updated {last}"));
+    set_text("updated", &updated.unwrap_or_default());
     if let Some(info) = &app.info {
         let checks = info.measurement_count;
         let text = format!(

@@ -202,13 +202,18 @@ fn slope_between((w0, s0): (f64, f64), (w1, s1): (f64, f64)) -> f64 {
 /// The part of a straight line inside of the plot, and how long the part before it is: with
 /// that the dashes stay in their places while the chart moves. Without the cut, a break of a
 /// year would have millions of dashes far outside of the plot. It ends where it
-/// crosses the top of the plot: an end that is only lowered would change the slope.
+/// crosses the top of the plot: an end that is only lowered would change the slope. Between two
+/// values above the plot it runs along the top.
 pub fn cut(from: Place, to: Place, edges: &Edges) -> Option<(Place, Place, f64)> {
     let Edges {
         left, right, top, ..
     } = *edges;
     if to.0 <= left || from.0 >= right {
         return None;
+    }
+    if from.1 < top && to.1 < top {
+        let start = from.0.max(left);
+        return Some(((start, top), (to.0.min(right), top), start - from.0));
     }
     let dx = (to.0 - from.0).max(f64::MIN_POSITIVE);
     let at = |x: f64| (x, from.1 + (to.1 - from.1) * ((x - from.0) / dx));
@@ -418,12 +423,32 @@ mod tests {
         assert_eq!(end, to);
         let long = (start.0 - from.0).hypot(start.1 - from.1);
         assert!((before - long).abs() < 1e-9, "{before} {long}");
-        // Nothing of it is on the axis, or it lies on the top.
-        assert_eq!(cut((0.0, 15.0), (9.0, -80.0), &plot(500.0)), None);
+        // Nothing is left when only the part behind the crossing is in sight.
+        let far = Edges {
+            left: 100.0,
+            ..plot(500.0)
+        };
+        assert_eq!(cut((0.0, y(10.0)), (1000.0, y(300.0)), &far), None);
         let level = ((0.0, 16.0), (9.0, 16.0));
         assert_eq!(
             cut(level.0, level.1, &plot(500.0)),
             Some((level.0, level.1, 0.0))
+        );
+    }
+
+    // REQ-026
+    #[test]
+    fn a_dashed_line_between_two_values_above_the_axis_runs_along_the_top() {
+        let plot = Edges {
+            top: 16.0,
+            ..edges(100.0, 500.0)
+        };
+        let (from, to) = ((40.0, 15.0), (900.0, -80.0));
+        let along = ((100.0, 16.0), (500.0, 16.0), 60.0);
+        assert_eq!(cut(from, to, &plot), Some(along));
+        assert_eq!(
+            cut((200.0, -5.0), (300.0, -5.0), &plot),
+            Some(((200.0, 16.0), (300.0, 16.0), 0.0))
         );
     }
 

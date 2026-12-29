@@ -591,6 +591,16 @@ pub fn outages(s: &OutageSummary) -> String {
     parts.join(", ")
 }
 
+/// Above the old data, while the server does not answer. `last`: the clock time of the last whole
+/// answer, if there was one.
+pub fn offline(problem: &str, last: Option<&str>) -> String {
+    let data = last.map_or_else(
+        || "Some data may be missing.".to_string(),
+        |last| format!("You see the data from {last}."),
+    );
+    format!("{problem} {data} Trying again every few seconds.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +650,19 @@ mod tests {
         assert_eq!(
             say(2, 3, 1),
             "2 in the home network, 3 at the provider or beyond, 1 at an unknown place"
+        );
+    }
+
+    // REQ-012
+    #[test]
+    fn the_banner_is_whole_sentences_also_without_a_time() {
+        assert_eq!(
+            offline("No answer.", Some("14:05")),
+            "No answer. You see the data from 14:05. Trying again every few seconds."
+        );
+        assert_eq!(
+            offline("No answer.", None),
+            "No answer. Some data may be missing. Trying again every few seconds."
         );
     }
 }

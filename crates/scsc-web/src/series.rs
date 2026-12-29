@@ -145,14 +145,27 @@ impl Stop {
         }
         self.t - self.half < w.to && self.t + self.half > w.from
     }
+
+    /// Time and value for a dot or mark, if it is in sight. The time is that of the middle, or
+    /// the edge of the window if the middle lies outside.
+    fn spot(&self, w: &Window) -> Option<(f64, f64)> {
+        self.in_sight(w)
+            .then(|| (self.t.clamp(w.from, w.to), self.v))
+    }
 }
 
 /// Time and value of the dot for a line of one place, always inside of the window.
 pub fn lone(line: &[Stop], w: &Window) -> Option<(f64, f64)> {
     match line {
-        [s] if s.in_sight(w) => Some((s.t.clamp(w.from, w.to), s.v)),
+        [s] => s.spot(w),
         _ => None,
     }
+}
+
+/// Times and values of the groups with a mark for "slow", always inside of the window.
+pub fn slow_spots(lines: &[Vec<Stop>], w: &Window) -> Vec<(f64, f64)> {
+    let slow = lines.iter().flatten().filter(|s| s.slow);
+    slow.filter_map(|s| s.spot(w)).collect()
 }
 
 /// Two places with time and value that a dashed line connects.

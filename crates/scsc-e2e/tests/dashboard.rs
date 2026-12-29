@@ -739,8 +739,9 @@ fn the_glow_stays_inside_of_the_plot() {
         let over = page.eval(&painted(chart, 4, 1));
         assert_eq!(over, 0, "{chart}: nothing over the axis");
     };
-    // Mostly no ping is lost, so this line is at zero.
-    assert_glow(&mut page, "c-loss");
+    // Mostly no task waits, so these lines are at zero. The chart has no dots, which would have
+    // a clip of their own.
+    assert_glow(&mut page, "c-waiting");
     // With a cable the own router answers in less than a millisecond: its line is at the bottom.
     page.click("more");
     page.choose("f-status", "Complete");
@@ -1115,6 +1116,8 @@ fn a_failed_second_request_keeps_the_zoom() {
     );
     page.go();
     page.wait_visible("offline", true);
+    let banner = page.text("offline");
+    assert!(banner.contains("Some data may be missing."), "{banner}");
     let whole = page.span();
     page.focus("charts");
     page.key("+");

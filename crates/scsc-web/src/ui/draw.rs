@@ -21,7 +21,7 @@ use crate::scale::{Tick, axis_limit, nice_axis, time_ticks};
 use crate::series::visible;
 use crate::series::{
     Mode, Point, Stop, Tie, across, bucket_at, count_visible, extend_line, heights, lines, lone,
-    mode, nearest, ties,
+    mode, nearest, slow_spots, ties,
 };
 use crate::state::Theme;
 use crate::time;
@@ -719,9 +719,8 @@ fn dots(
 }
 
 fn slow_buckets(app: &App, plot: &Plot, segments: &[Vec<Stop>], top: f64) {
-    let inside = |s: &&Stop| app.view.contains(s.t) && s.slow;
-    for s in segments.iter().flatten().filter(inside) {
-        plot.slow_mark(plot.x(app.view.x_of(s.t, 1.0)), plot.y(s.v, top));
+    for (t, v) in slow_spots(segments, &app.view) {
+        plot.slow_mark(plot.x(app.view.x_of(t, 1.0)), plot.y(v, top));
     }
 }
 
@@ -887,7 +886,7 @@ fn computer_chart(app: &App, colors: &Colors, chart: &ComputerChart) -> Option<T
     }
     let h = app.hover.as_ref()?;
     let bucket = pulses::nearest(pulses, h.t, view)?;
-    let t = pulses::middle(bucket, pulses.bucket_ms);
+    let t = pulses::spot(bucket, pulses.bucket_ms, view);
     plot.crosshair(plot.x(view.x_of(t, 1.0)));
     (h.canvas == chart.id).then(|| computer_tip(bucket, pulses.bucket_ms, &dom::offset))
 }
@@ -938,7 +937,7 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
     }
     let h = app.hover.as_ref()?;
     let bucket = pulses::nearest(pulses, h.t, view);
-    let t = bucket.map_or(h.t, |b| pulses::middle(b, pulses.bucket_ms));
+    let t = bucket.map_or(h.t, |b| pulses::spot(b, pulses.bucket_ms, view));
     if view.contains(t) {
         plot.crosshair(x(t));
     }

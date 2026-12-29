@@ -51,6 +51,11 @@ fn in_sight(b: &PulseBucket, bucket_ms: i64, w: &Window) -> bool {
     start < w.to && start + bucket_ms as f64 > w.from
 }
 
+/// The middle of a bucket, or the edge of the window if the middle lies outside.
+pub fn spot(b: &PulseBucket, bucket_ms: i64, w: &Window) -> f64 {
+    middle(b, bucket_ms).clamp(w.from, w.to)
+}
+
 /// The 95 % values in sight, for the height of the axis.
 pub fn heights(p: &ApiPulses, w: &Window) -> Vec<f64> {
     p.buckets
@@ -79,7 +84,7 @@ pub fn nearest<'a>(p: &'a ApiPulses, t: f64, w: &Window) -> Option<&'a PulseBuck
         .into_iter()
         .flatten()
         .filter_map(|i| p.buckets.get(i))
-        .filter(|b| w.contains(middle(b, p.bucket_ms)))
+        .filter(|b| in_sight(b, p.bucket_ms, w))
         .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
