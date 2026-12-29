@@ -186,6 +186,13 @@ pub enum StoreError {
         /// Where it is known.
         path: Option<PathBuf>,
         detail: String,
+        /// Nothing was written before the damage was found.
+        untouched: bool,
+    },
+    /// The file was read as one that nobody changes, but perhaps somebody did.
+    InUse {
+        path: PathBuf,
+        detail: String,
     },
     NewerVersion {
         path: PathBuf,
@@ -216,10 +223,24 @@ impl fmt::Display for StoreError {
                 path.display(),
                 start_again(Some(path))
             ),
-            Self::Damaged { path, detail } => write!(
+            Self::Damaged {
+                path,
+                detail,
+                untouched,
+            } => write!(
                 f,
-                "the database is damaged ({detail}); it was left as it is. To go on, {}",
+                "the database is damaged ({detail}){}. To go on, {}",
+                if *untouched {
+                    "; it was left as it is"
+                } else {
+                    ""
+                },
                 start_again(path.as_deref())
+            ),
+            Self::InUse { path, detail } => write!(
+                f,
+                "{} could not be read ({detail}). It may be in use by another program; try again",
+                path.display()
             ),
             Self::NewerVersion { path, found } => write!(
                 f,
@@ -243,11 +264,40 @@ impl StoreError {
                 path: Some(path.into()),
                 error,
             },
-            Self::Damaged { detail, .. } => Self::Damaged {
+            Self::Damaged {
+                detail, untouched, ..
+            } => Self::Damaged {
                 path: Some(path.into()),
                 detail,
+                untouched,
             },
             e => e,
+        }
+    }
+
+    /// The same error when something was written before it.
+    fn after_writing(self) -> Self {
+        match self {
+            Self::Damaged { path, detail, .. } => Self::Damaged {
+                path,
+                detail,
+                untouched: false,
+            },
+            e => e,
+        }
+    }
+
+    /// The same error when the file was read as one that nobody changes. A change meanwhile looks
+    /// like damage, so nothing can be said about the file itself.
+    fn while_unchanging(self, path: &Path) -> Self {
+        let detail = match self {
+            Self::Sqlite { error, .. } => error.to_string(),
+            Self::Damaged { .. } => "its parts do not fit together".into(),
+            e => return e,
+        };
+        Self::InUse {
+            path: path.into(),
+            detail,
         }
     }
 }
@@ -266,6 +316,7 @@ impl From<rusqlite::Error> for StoreError {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Damaged {
                 path: None,
                 detail: e.to_string(),
+                untouched: true,
             },
             _ => Self::Sqlite {
                 path: None,
@@ -291,6 +342,8 @@ pub struct Db {
     conn: Connection,
     path: PathBuf,
     version: i64,
+    /// Opened as a file that nobody changes, so SQLite does not see when somebody does.
+    unchanging: bool,
 }
 
 impl Db {
@@ -299,18 +352,22 @@ impl Db {
         if !path.exists() {
             return Ok(None);
         }
-        let (conn, version) = connect_to_read(path).map_err(|e| e.of(path))?;
+        let (conn, version, unchanging) = connect_to_read(path).map_err(|e| e.of(path))?;
         // Reading copes with what older versions lack.
         Ok((version > 0).then(|| Self {
             conn,
             path: path.into(),
             version,
+            unchanging,
         }))
     }
 
     /// Errors of this work name the file.
     fn named<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        work().map_err(|e| e.of(&self.path))
+        work().map_err(|e| match self.unchanging {
+            true => e.while_unchanging(&self.path),
+            false => e.of(&self.path),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -656,7 +713,11 @@ impl Store {
             schema_version(&conn, path)?;
             let detail: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
             if detail != "ok" {
-                return Err(StoreError::Damaged { path: None, detail });
+                return Err(StoreError::Damaged {
+                    path: None,
+                    detail,
+                    untouched: true,
+                });
             }
         } else if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| StoreError::Io(dir.into(), e))?;
@@ -675,13 +736,17 @@ impl Store {
                 conn,
                 path: path.into(),
                 version: MIGRATIONS.len() as i64,
+                unchanging: false,
             },
             pulses_since_size_check: 0,
             old_copy,
             compact: |conn| conn.execute_batch("VACUUM"),
         };
         if let Some(max_bytes) = max_bytes {
-            store.set_limit(max_bytes)?;
+            // The update may be done already.
+            store
+                .set_limit(max_bytes)
+                .map_err(StoreError::after_writing)?;
         }
         Ok(store)
     }
@@ -784,7 +849,7 @@ impl Store {
         self.pulses_since_size_check = 0;
         let mut cleanup = Cleanup::default();
         if let Err(e) = self.enforce_limit(&mut cleanup) {
-            let e = e.of(&self.path);
+            let e = e.of(&self.path).after_writing();
             cleanup.warning = Some(format!("could not reduce the database size: {e}"));
         }
         cleanup
@@ -1010,19 +1075,25 @@ fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Opens the file read-only and returns its format version as well.
-fn connect_to_read(path: &Path) -> Result<(Connection, i64)> {
-    let open = |name: &Path, flags| -> Result<_> {
-        let conn = connect(name, OpenFlags::SQLITE_OPEN_READ_ONLY | flags)?;
-        let version = schema_version(&conn, path)?;
-        Ok((conn, version))
-    };
-    match open(path, OpenFlags::empty()) {
+/// Opens the file read-only. Also returns its format version, and whether it is read as a file
+/// that nobody changes.
+fn connect_to_read(path: &Path) -> Result<(Connection, i64, bool)> {
+    let opened = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| schema_version(&conn, path).map(|version| (conn, version, false)));
+    match opened {
         // SQLite reads it when told that nobody changes it meanwhile.
         Err(StoreError::Sqlite { error, .. })
             if is_whole(&error, log_exists(path), || write_refusal(path)) =>
         {
-            open(&unchanging(path), OpenFlags::SQLITE_OPEN_URI)
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+            let (conn, head) = connect(&unchanging(path), flags)
+                .and_then(|conn| {
+                    read_head(&conn)
+                        .map(|head| (conn, head))
+                        .map_err(Into::into)
+                })
+                .map_err(|e| e.while_unchanging(path))?;
+            Ok((conn, format_of(head, path)?, true))
         }
         opened => opened,
     }
@@ -1068,16 +1139,32 @@ fn unchanging(path: &Path) -> PathBuf {
 
 /// The format version; 0 for a file without content. An error if the file is not ours.
 fn schema_version(conn: &Connection, path: &Path) -> Result<i64> {
-    let read = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
-    let not_ours = |e: rusqlite::Error| match e.sqlite_error_code() {
+    let head = read_head(conn).map_err(|e| match e.sqlite_error_code() {
         Some(ErrorCode::NotADatabase) => StoreError::NotOurs(path.into()),
         _ => e.into(),
-    };
-    let tables = read("SELECT COUNT(*) FROM sqlite_schema").map_err(not_ours)?;
-    let application = read("PRAGMA application_id")?;
-    let version = read("PRAGMA user_version")?;
-    match (application, version) {
-        (0, 0) if tables == 0 => Ok(0),
+    })?;
+    format_of(head, path)
+}
+
+/// What tells whose file this is, and its format.
+struct Head {
+    tables: i64,
+    application: i64,
+    version: i64,
+}
+
+fn read_head(conn: &Connection) -> rusqlite::Result<Head> {
+    let read = |sql: &str| conn.query_row(sql, [], |r| r.get(0));
+    Ok(Head {
+        tables: read("SELECT COUNT(*) FROM sqlite_schema")?,
+        application: read("PRAGMA application_id")?,
+        version: read("PRAGMA user_version")?,
+    })
+}
+
+fn format_of(head: Head, path: &Path) -> Result<i64> {
+    match (head.application, head.version) {
+        (0, 0) if head.tables == 0 => Ok(0),
         (APPLICATION_ID, v) if v > MIGRATIONS.len() as i64 => Err(StoreError::NewerVersion {
             path: path.into(),
             found: v,
@@ -1866,6 +1953,32 @@ mod tests {
         assert_eq!(store.totals().unwrap(), all);
     }
 
+    /// These names are in the files of the users: with another one, their totals would be lost.
+    #[test]
+    fn the_stored_names_of_the_totals_never_change() {
+        let (_dir, path) = temp();
+        let store = Store::open(&path, NO_LIMIT).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO settings (name, value) VALUES
+                    ('gone_checks', 1), ('gone_download_bytes', 2), ('gone_upload_bytes', 3),
+                    ('gone_pings_sent', 4), ('gone_pings_lost', 5), ('gone_watched_minutes', 6),
+                    ('gone_since_ms', 7)",
+            )
+            .unwrap();
+        let wanted = Totals {
+            checks: 1,
+            download_bytes: 2,
+            upload_bytes: 3,
+            pings_sent: 4,
+            pings_lost: 5,
+            watched_minutes: 6,
+            since_ms: Some(7),
+        };
+        assert_eq!(store.totals().unwrap(), wanted);
+    }
+
     #[test]
     fn totals_stay_the_same_over_many_clean_ups() {
         let (_dir, path) = temp();
@@ -2462,6 +2575,42 @@ mod tests {
     }
 
     #[test]
+    fn damage_found_after_writing_does_not_say_that_the_file_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cleaned.db");
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        let checks: Vec<_> = (0..100).map(full).collect();
+        store.insert_all(&checks).unwrap();
+        store.compact = |_| {
+            let damaged = ffi::Error::new(ffi::SQLITE_CORRUPT);
+            Err(rusqlite::Error::SqliteFailure(damaged, None))
+        };
+        let cleanup = clean_up_now(&mut store);
+        assert_eq!(cleanup.deleted, 10);
+
+        // An index with a wrong entry for its row: found only when the row is deleted.
+        let updated = dir.path().join("updated.db");
+        released_file(&updated, 2)
+            .execute_batch(
+                "CREATE TABLE x (a); CREATE INDEX xi ON x (a + 1); INSERT INTO x VALUES (1);
+                 CREATE TRIGGER broken BEFORE INSERT ON settings BEGIN DELETE FROM x WHERE rowid = 1; END;
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE INDEX xi ON x (a)' WHERE name = 'xi';",
+            )
+            .unwrap();
+        let error = told(Store::open(&updated, SMALL));
+        assert!(!Store::is_older(&updated).unwrap(), "{error}");
+        for (path, error) in [(path, cleanup.warning.unwrap()), (updated, error)] {
+            assert!(error.contains("is damaged"), "{error}");
+            assert!(
+                error.contains(&format!("move {}", path.display())),
+                "{error}"
+            );
+            assert!(!error.contains(UNTOUCHED), "{error}");
+        }
+    }
+
+    #[test]
     fn a_damaged_file_of_an_older_version_is_told_once_to_be_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.db");
@@ -2509,6 +2658,7 @@ mod tests {
             ("interrupted", &path, told(store.interrupted())),
             ("starts", &path, told(store.starts_since(0))),
             ("info", &path, told(store.info())),
+            ("totals", &path, told(store.totals())),
             ("last", &path, told(store.last())),
             ("set_limit", &path, told(store.set_limit(1))),
             ("begin", &path, told(store.begin_check(1))),
@@ -2562,6 +2712,74 @@ mod tests {
         let count = Db::open_read_only(&path).map(|db| db.unwrap().info().unwrap().count);
         rights(0o700);
         assert_eq!(count.unwrap(), 1);
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_not_called_damaged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rights = |mode| {
+            std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let path = dir.path().join("a.db");
+        let checks: Vec<_> = (0..50).map(full).collect();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        store.insert_all(&checks).unwrap();
+        store.conn.execute_batch("DROP TABLE settings").unwrap();
+        drop(store);
+        let whole = std::fs::read(&path).unwrap();
+        let change = |from: usize, to: usize| {
+            let mut bytes = whole.clone();
+            bytes[from..to].fill(0x5a);
+            std::fs::write(&path, bytes).unwrap();
+        };
+        rights(0o500);
+        // Nothing is forbidden to root: SQLite reads there in the usual way.
+        let forbidden = std::fs::File::create(dir.path().join("new")).is_err();
+        let reader = Db::open_read_only(&path).unwrap().unwrap();
+        let missing = told(reader.limit());
+        // Asks for the limit, too.
+        let nested = told(reader.info());
+        change(4_096, whole.len());
+        let changed = told(reader.range(None, None));
+        // The list of the tables, behind the head of the file.
+        change(100, 400);
+        let unclear = told(Db::open_read_only(&path));
+        std::fs::write(&path, &whole).unwrap();
+        let again = Db::open_read_only(&path).unwrap().unwrap().last();
+        rights(0o700);
+        assert!(again.unwrap().is_some());
+        if forbidden {
+            assert!(missing.contains("no such table: settings"), "{missing}");
+            assert_eq!(nested, missing);
+            for error in [missing, changed, unclear] {
+                assert_eq!(error.matches("a.db").count(), 1, "{error}");
+                assert!(error.contains("could not be read"), "{error}");
+                assert!(error.contains("may be in use"), "{error}");
+                assert!(error.contains("try again"), "{error}");
+                for wrong in ["damaged", "malformed", "move ", UNTOUCHED] {
+                    assert!(!error.contains(wrong), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_foreign_file_in_a_folder_without_write_permission_is_not_ours() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rights = |mode| {
+            std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let path = dir.path().join("a.db");
+        let other = Connection::open(&path).unwrap();
+        other.pragma_update(None, "journal_mode", "WAL").unwrap();
+        other.execute_batch("CREATE TABLE theirs (x)").unwrap();
+        drop(other);
+        rights(0o500);
+        let error = told(Db::open_read_only(&path));
+        rights(0o700);
+        assert!(error.contains("is not an scsc database"), "{error}");
     }
 
     #[test]
