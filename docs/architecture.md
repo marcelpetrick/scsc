@@ -71,7 +71,7 @@ flowchart TB
 - Known limit of the totals: v0.3.0 uses the same file format, so it can still open the file. It deletes without adding to `gone_checks` and the others, and the totals get smaller. So v0.3.0 must end before the update and must not run on the file again ([D-024](decisions.md)).
 - Lock files next to the database allow one collector (`.lock`) and one check at a time (`.check.lock`). The system frees them after a crash.
 - The file carries the number of its format. `Store::open` brings an older one to the current format in one transaction, after a complete copy of the file ([REQ-020](requirements.md)). Released steps never change; reading works without an update.
-- In a folder without write permission, the dashboard server and `scsc status` open the file with `immutable=1`, but only when no write-ahead log lies beside it ([D-026](decisions.md)). SQLite then assumes that nobody writes to the file meanwhile. A collector of another user who may write there can break this, and reading can then fail or give wrong data. `scsc status` may not be able to open the lock file there. Then it says that it is not known whether the collector is running.
+- In a folder without write permission or on a read-only mount, the dashboard server and `scsc status` open the file with `immutable=1`, but only when no write-ahead log lies beside it. On a mount, the user must also have write permission for the file itself ([D-026](decisions.md)). SQLite then assumes that nobody writes to the file meanwhile. A collector of another user who may write there can break this, and reading can then fail or give wrong data. `scsc status` may not be able to open the lock file there. Then it says that it is not known whether the collector is running.
 
 ## Varying the checks
 

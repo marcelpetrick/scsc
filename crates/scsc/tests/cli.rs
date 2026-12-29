@@ -30,6 +30,9 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+/// For something that comes soon, also when the computer is very busy.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// A running program that is always ended.
 struct Running(Child);
 
@@ -207,6 +210,7 @@ fn status_in_a_folder_without_write_permission_shows_all_data() {
 }
 
 const READ_ONLY: &str = "SCSC_TEST_READ_ONLY";
+const STARTED: &str = "the reader has started";
 const IS_READ_ONLY: &str = "the mount is read-only";
 
 /// Not a test by itself: the next test runs it where it may mount, and gives the folder.
@@ -215,6 +219,7 @@ fn reader_on_a_read_only_mount() {
     let Some(folder) = std::env::var_os(READ_ONLY) else {
         return;
     };
+    println!("{STARTED}");
     let folder = Path::new(&folder);
     let mount = |options: &[&str]| {
         let done = Command::new("mount").args(options).arg(folder).status();
@@ -278,6 +283,9 @@ fn a_database_on_a_read_only_mount_can_be_read() {
     if told.contains(IS_READ_ONLY) {
         assert!(out.unwrap().status.success(), "{told}{reason}");
     } else {
+        let allowed = Command::new("unshare").args(["-rm", "true"]).status();
+        let allowed = allowed.is_ok_and(|status| status.success());
+        assert!(!allowed || told.contains(STARTED), "{told}{reason}");
         // Not with `eprintln`: the test program would hide it.
         let line = format!("skipped, no read-only mount is allowed here: {reason}\n");
         std::io::stderr().write_all(line.as_bytes()).unwrap();
@@ -336,7 +344,7 @@ fn demo_that_is_stopped_leaves_no_file() {
     let running = Running(child);
     let begin = Instant::now();
     while !db.exists() {
-        assert!(begin.elapsed() < Duration::from_secs(5), "no file");
+        assert!(begin.elapsed() < PATIENCE, "no file");
         std::thread::sleep(Duration::from_millis(1));
     }
     let status = running.end("-INT");
@@ -540,10 +548,7 @@ fn serve_opens_the_browser_and_ends_on_a_signal() {
     let url = line.trim().strip_prefix("Dashboard: ").unwrap();
     let begin = Instant::now();
     while std::fs::read_to_string(&opened).unwrap_or_default().trim() != url {
-        assert!(
-            begin.elapsed() < Duration::from_secs(5),
-            "browser not opened"
-        );
+        assert!(begin.elapsed() < PATIENCE, "browser not opened");
         std::thread::sleep(Duration::from_millis(10));
     }
     running.terminate("-TERM");

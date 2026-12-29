@@ -239,7 +239,7 @@ impl fmt::Display for StoreError {
             ),
             Self::InUse { path, detail } => write!(
                 f,
-                "{} could not be read ({detail}). It may be in use by another program; try again",
+                "{} could not be read ({detail}). It may be in use by another program; try again. If that does not help, use another copy of the file",
                 path.display()
             ),
             Self::NewerVersion { path, found } => write!(
