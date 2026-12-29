@@ -21,14 +21,14 @@ pub const DOT: f64 = 2.5;
 pub const MARGIN: f64 = 3.0;
 
 impl Edges {
-    /// Where to paint, as left, top, width and height. Above the plot there is always space,
-    /// because marks stand there.
-    pub fn clip(&self, margin: f64) -> [f64; 4] {
+    /// Where to paint, as left, top, width and height, with some space at the sides and below.
+    /// Above the plot there is always space, because marks stand there.
+    pub fn clip(&self, sides: f64, below: f64) -> [f64; 4] {
         [
-            self.left - margin,
+            self.left - sides,
             0.0,
-            self.right - self.left + 2.0 * margin,
-            self.bottom + margin,
+            self.right - self.left + 2.0 * sides,
+            self.bottom + below,
         ]
     }
 }
@@ -100,6 +100,84 @@ pub fn bends_in(points: &[Place], part: Range<usize>) -> Vec<Bend> {
         .collect()
 }
 
+/// The way from one point to the next.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Line(Place),
+    Curve(Bend),
+}
+
+impl Step {
+    pub fn end(&self) -> Place {
+        match self {
+            Self::Line(to) => *to,
+            Self::Curve(bend) => bend.to,
+        }
+    }
+}
+
+/// A point above the plot, lowered to its top.
+pub fn lowered(p: Place, top: f64) -> Place {
+    (p.0, p.1.max(top))
+}
+
+/// A step that never goes above the top of the plot. It crosses the top at the right place, and
+/// from there on it runs along the top.
+pub fn under(from: Place, step: Step, top: f64) -> [Option<Step>; 2] {
+    let along = |to: Place| Some(Step::Line(lowered(to, top)));
+    match (from.1 < top, step.end().1 < top) {
+        (false, false) => [Some(step), None],
+        (true, true) => [along(step.end()), None],
+        (false, true) => [Some(split(from, step, top).0), along(step.end())],
+        (true, false) => {
+            let (above, rest) = split(from, step, top);
+            [along(above.end()), Some(rest)]
+        }
+    }
+}
+
+/// Both parts of a step that crosses this height.
+fn split(from: Place, step: Step, y: f64) -> (Step, Step) {
+    match step {
+        Step::Line(to) => (Step::Line(crossing(from, to, y)), step),
+        Step::Curve(bend) => {
+            // A piece only rises or only falls, so it crosses the height once.
+            let falls = bend.to.1 > from.1;
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..50 {
+                let middle = (low + high) / 2.0;
+                if (parts(from, bend, middle).0.to.1 < y) == falls {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            let (mut first, rest) = parts(from, bend, high);
+            first.to.1 = y;
+            (Step::Curve(first), Step::Curve(rest))
+        }
+    }
+}
+
+/// Where a straight line crosses a height. Its ends must lie on both sides of it.
+fn crossing(from: Place, to: Place, y: f64) -> Place {
+    (mix(from, to, (y - from.1) / (to.1 - from.1)).0, y)
+}
+
+fn mix(a: Place, b: Place, share: f64) -> Place {
+    (a.0 + (b.0 - a.0) * share, a.1 + (b.1 - a.1) * share)
+}
+
+/// The same curve in two parts (de Casteljau).
+fn parts(from: Place, bend: Bend, share: f64) -> (Bend, Bend) {
+    let Bend { c1, c2, to } = bend;
+    let (a, b, c) = (mix(from, c1, share), mix(c1, c2, share), mix(c2, to, share));
+    let (d, e) = (mix(a, b, share), mix(b, c, share));
+    let middle = mix(d, e, share);
+    let part = |c1, c2, to| Bend { c1, c2, to };
+    (part(a, d, middle), part(e, c, to))
+}
+
 /// Points so close together that nobody sees a curve between them. Straight lines take much
 /// less time there.
 pub fn dense(points: &[Place]) -> bool {
@@ -123,8 +201,8 @@ fn slope_between((w0, s0): (f64, f64), (w1, s1): (f64, f64)) -> f64 {
 
 /// The part of a straight line inside of the plot, and how long the part before it is: with
 /// that the dashes stay in their places while the chart moves. Without the cut, a break of a
-/// year would have millions of dashes far outside of the plot. An end above the plot is
-/// lowered to its top only after the cut, or else the slope would be wrong.
+/// year would have millions of dashes far outside of the plot. It ends where it
+/// crosses the top of the plot: an end that is only lowered would change the slope.
 pub fn cut(from: Place, to: Place, edges: &Edges) -> Option<(Place, Place, f64)> {
     let Edges {
         left, right, top, ..
@@ -134,10 +212,15 @@ pub fn cut(from: Place, to: Place, edges: &Edges) -> Option<(Place, Place, f64)>
     }
     let dx = (to.0 - from.0).max(f64::MIN_POSITIVE);
     let at = |x: f64| (x, from.1 + (to.1 - from.1) * ((x - from.0) / dx));
-    let start = at(from.0.max(left));
+    let (mut start, mut end) = (at(from.0.max(left)), at(to.0.min(right)));
+    match (start.1 < top, end.1 < top) {
+        (true, true) => return None,
+        (true, false) => start = crossing(start, end, top),
+        (false, true) => end = crossing(start, end, top),
+        (false, false) => {}
+    }
     let before = (start.0 - from.0).hypot(start.1 - from.1);
-    let limited = |p: Place| (p.0, p.1.max(top));
-    Some((limited(start), limited(at(to.0.min(right))), before))
+    Some((start, end, before))
 }
 
 #[cfg(test)]
@@ -297,7 +380,9 @@ mod tests {
             top: 16.0,
             bottom: 128.0,
         };
-        let [x, y, w, h] = plot.clip(MARGIN);
+        // What the lines do outside of the window is not shown.
+        assert_eq!(plot.clip(0.0, MARGIN), [46.0, 0.0, 354.0, 131.0]);
+        let [x, y, w, h] = plot.clip(MARGIN, MARGIN);
         assert!(x <= plot.left - DOT && x + w >= plot.right + DOT, "{x} {w}");
         assert!(y + h >= plot.bottom + DOT, "a value of zero: {y} {h}");
         assert!(y <= plot.top - DOT, "the highest value: {y}");
@@ -320,11 +405,65 @@ mod tests {
         let (_, end, _) = cut(from, to, &plot(30.0)).unwrap();
         let value = 20.0 * (1.0 - (end.1 - 16.0) / 100.0);
         assert!((value - 18.7).abs() < 1e-9, "{value} is not 18.7");
-        // Still nothing above the plot.
-        let (_, end, _) = cut(from, to, &plot(500.0)).unwrap();
-        assert_eq!(end, (500.0, 16.0));
-        let (start, ..) = cut((-500.0, y(300.0)), (500.0, y(10.0)), &plot(600.0)).unwrap();
-        assert_eq!(start, (0.0, 16.0));
+        // It ends where it reaches 20, also inside of the plot.
+        let crossing = 1000.0 / 29.0;
+        let near = |a: Place, b: Place| (a.0 - b.0).hypot(a.1 - b.1) < 1e-9;
+        let (start, end, before) = cut(from, to, &plot(500.0)).unwrap();
+        assert!(near(end, (crossing, 16.0)), "{end:?}");
+        assert_eq!((start, before), (from, 0.0));
+        // The way back: the dashes are counted from its real start.
+        let (from, to) = ((-500.0, y(300.0)), (500.0, y(10.0)));
+        let (start, end, before) = cut(from, to, &plot(600.0)).unwrap();
+        assert!(near(start, (500.0 - crossing, 16.0)), "{start:?}");
+        assert_eq!(end, to);
+        let long = (start.0 - from.0).hypot(start.1 - from.1);
+        assert!((before - long).abs() < 1e-9, "{before} {long}");
+        // Nothing of it is on the axis, or it lies on the top.
+        assert_eq!(cut((0.0, 15.0), (9.0, -80.0), &plot(500.0)), None);
+        let level = ((0.0, 16.0), (9.0, 16.0));
+        assert_eq!(
+            cut(level.0, level.1, &plot(500.0)),
+            Some((level.0, level.1, 0.0))
+        );
+    }
+
+    // REQ-025
+    #[test]
+    fn a_line_crosses_the_top_of_the_axis_at_the_right_place() {
+        const TOP: f64 = 50.0;
+        // Above the top are 50 and less: both ways through it, along it, at it and beyond.
+        let heights = [90.0, 80.0, -400.0, -300.0, 70.0, 50.0, 60.0, 49.0, 95.0];
+        let points: Vec<Place> = (0..).map(|i| f64::from(i) * 10.0).zip(heights).collect();
+        let straight = points[1..].iter().map(|p| Step::Line(*p)).collect();
+        let curved: Vec<Step> = bends(&points).into_iter().map(Step::Curve).collect();
+        let bend = |from: Place, step: &Step| match *step {
+            Step::Curve(bend) => bend,
+            Step::Line(to) => {
+                let part = |s: f64| (from.0 + (to.0 - from.0) * s, from.1 + (to.1 - from.1) * s);
+                Bend {
+                    c1: part(1.0 / 3.0),
+                    c2: part(2.0 / 3.0),
+                    to,
+                }
+            }
+        };
+        for steps in [straight, curved] {
+            for (from, step) in points.iter().zip(&steps) {
+                let whole = bend(*from, step);
+                let mut at = lowered(*from, TOP);
+                for piece in under(*from, *step, TOP).iter().flatten() {
+                    for n in 0..=20 {
+                        let p = on(at, &bend(at, piece), f64::from(n) / 20.0);
+                        // The steps of a curve are even in time.
+                        let real = on(*from, &whole, (p.0 - from.0) / 10.0);
+                        let wanted = real.1.max(TOP);
+                        assert!((p.1 - wanted).abs() < 1e-6, "{p:?}, not {wanted}: {step:?}");
+                    }
+                    at = piece.end();
+                }
+                assert_eq!(at, lowered(step.end(), TOP), "no gap to the next step");
+            }
+        }
     }
 
     // REQ-026

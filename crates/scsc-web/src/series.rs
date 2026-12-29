@@ -132,6 +132,27 @@ pub struct Stop {
     pub high: f64,
     /// More than half of the checks here were slow.
     pub slow: bool,
+    /// Half of the time that a group stands for. Zero for a single check.
+    pub half: f64,
+}
+
+impl Stop {
+    /// Is a part of its time in the window? The middle of the newest group is often still to
+    /// come, but its checks are there.
+    fn in_sight(&self, w: &Window) -> bool {
+        if self.half == 0.0 {
+            return w.contains(self.t);
+        }
+        self.t - self.half < w.to && self.t + self.half > w.from
+    }
+}
+
+/// Time and value of the dot for a line of one place, always inside of the window.
+pub fn lone(line: &[Stop], w: &Window) -> Option<(f64, f64)> {
+    match line {
+        [s] if s.in_sight(w) => Some((s.t.clamp(w.from, w.to), s.v)),
+        _ => None,
+    }
 }
 
 /// Two places with time and value that a dashed line connects.
@@ -187,7 +208,7 @@ pub fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64, lines: &[Vec<Sto
 /// The highest values in sight, for the height of the axis.
 pub fn heights(lines: &[Vec<Stop>], w: &Window) -> Vec<f64> {
     let stops = lines.iter().flatten();
-    stops.filter(|s| w.contains(s.t)).map(|s| s.high).collect()
+    stops.filter(|s| s.in_sight(w)).map(|s| s.high).collect()
 }
 
 /// How far a line goes on outside of the window: to the first place there, and to one more,
@@ -239,6 +260,7 @@ pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop
             low: v,
             high: v,
             slow: false,
+            half: 0.0,
         };
         return line_segments(&points[around(points, w)], gap)
             .into_iter()
@@ -271,6 +293,7 @@ pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop
             low: s.p10,
             high: s.p90,
             slow: slow.spread.median > 0.5,
+            half: width / 2.0,
         };
         match lines.last_mut() {
             Some(l) if l.last().is_some_and(|p| stop.t - p.t <= gap) => l.push(stop),

@@ -63,20 +63,20 @@ async fn load(last: Option<i64>, first_time: bool) -> Result<(), String> {
     let (first_ms, counted) = (info.first_ms, info.measurement_count);
     let held = with(|app| {
         let known = std::mem::take(&mut app.all);
-        accept(app, merge(known, new.measurements, first_ms));
+        accept(app, merge(known, new.measurements, first_ms), first_time);
         app.info = Some(info);
         app.all.len()
     });
     // At once also means that a check can finish between the two answers.
     if (last.is_some() || first_time) && held.is_some_and(|n| incomplete(n, counted)) {
         let all: ApiMeasurements = get("/api/measurements", &timeout()).await?;
-        with(|app| accept(app, merge(Vec::new(), all.measurements, None)));
+        with(|app| accept(app, merge(Vec::new(), all.measurements, None), false));
     }
     Ok(())
 }
 
-fn accept(app: &mut App, all: Vec<Measurement>) {
-    let first_time = app.all.is_empty() && app.last_answer.is_none();
+/// The first time the charts show the whole chosen time; later the zoom stays.
+fn accept(app: &mut App, all: Vec<Measurement>, first_time: bool) {
     app.all = all;
     app.assign_colors();
     app.recompute(first_time);

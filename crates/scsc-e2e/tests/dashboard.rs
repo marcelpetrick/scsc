@@ -724,6 +724,23 @@ fn the_glow_stays_inside_of_the_plot() {
         page.click("theme");
         page.wait_text("theme", name);
     }
+    // Pixels with at least this opacity in two rows, so many pixels below the plot. The plot
+    // begins at 46 and ends 22 above the edge. The clip ends 3 below it, the texts begin at 7.
+    let painted = |chart: &str, below: u32, opacity: u32| {
+        format!(
+            "(() => {{ const c = document.getElementById('{chart}'); \
+             const d = c.getContext('2d').getImageData(46, c.height - 22 + {below}, c.width - 46, 2); \
+             return d.data.filter((v, i) => i % 4 === 3 && v >= {opacity}).length; }})()"
+        )
+    };
+    let assert_glow = |page: &mut Page, chart: &str| {
+        let glow = format!("{} > 100", painted(chart, 1, 6));
+        page.wait(&format!("the glow of the lowest line in {chart}"), &glow);
+        let over = page.eval(&painted(chart, 4, 1));
+        assert_eq!(over, 0, "{chart}: nothing over the axis");
+    };
+    // Mostly no ping is lost, so this line is at zero.
+    assert_glow(&mut page, "c-loss");
     // With a cable the own router answers in less than a millisecond: its line is at the bottom.
     page.click("more");
     page.choose("f-status", "Complete");
@@ -731,20 +748,7 @@ fn the_glow_stays_inside_of_the_plot() {
     page.click("tab-checks");
     page.click("row");
     page.wait_visible("d-pings", true);
-    // Pixels with at least this opacity in two rows, so many pixels below the plot. The plot
-    // begins at 46 and ends 22 above the edge. The clip ends 3 below it, the texts begin at 7.
-    let painted = |below: u32, opacity: u32| {
-        format!(
-            "(() => {{ const c = document.getElementById('d-pings'); \
-             const d = c.getContext('2d').getImageData(46, c.height - 22 + {below}, c.width - 46, 2); \
-             return d.data.filter((v, i) => i % 4 === 3 && v >= {opacity}).length; }})()"
-        )
-    };
-    page.wait(
-        "the glow of the lowest line",
-        &format!("{} > 100", painted(1, 6)),
-    );
-    assert_eq!(page.eval(&painted(4, 1)), 0, "nothing over the axis");
+    assert_glow(&mut page, "d-pings");
     page.assert_clean();
 }
 
@@ -1089,6 +1093,36 @@ fn the_first_load_asks_side_by_side_and_shows_the_error_of_the_first_answer() {
     page.wait("a request for new checks", new);
     let all = "window.asked.filter(url => url === '/api/measurements').length";
     assert_eq!(page.eval(all), 2);
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn a_failed_second_request_keeps_the_zoom() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    // First the server counts more checks than it gives, and when the page therefore asks for
+    // all of them again, no answer comes. The next try waits until the test has zoomed.
+    page.before_load(
+        "window.zoomed = false; let [infos, lists] = [0, 0]; const ask = window.fetch; \
+         window.fetch = async (...a) => { const url = String(a[0]); \
+         if (url === '/api/measurements' && ++lists === 2) throw new TypeError('gone'); \
+         if (url !== '/api/info') return ask(...a); \
+         if (++infos === 1) { const d = await (await ask(...a)).json(); \
+         d.measurement_count += 5; return new Response(JSON.stringify(d)); } \
+         while (!window.zoomed) await new Promise(r => setTimeout(r, 10)); \
+         return ask(...a); };",
+    );
+    page.go();
+    page.wait_visible("offline", true);
+    let whole = page.span();
+    page.focus("charts");
+    page.key("+");
+    let zoomed = page.wait_span("a part of it", |s| s.hours() < whole.hours() * 0.8);
+    page.eval("window.zoomed = true");
+    page.wait_visible("offline", false);
+    let later = page.span();
+    assert!(near(later.from, zoomed.from, 2.0) && near(later.to, zoomed.to, 2.0));
     page.assert_clean();
 }
 

@@ -17,7 +17,7 @@ use crate::format as f;
 use crate::pulses;
 use crate::scale::{axis_limit, heat_level, nice_axis, time_ticks};
 use crate::series::{
-    Mode, Point, Stop, Tie, across, bucket_at, count_visible, heights, line_segments, lines,
+    Mode, Point, Stop, Tie, across, bucket_at, count_visible, heights, line_segments, lines, lone,
     max_gap, mode, nearest, points, visible,
 };
 use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters, name_of};
@@ -445,6 +445,62 @@ fn values_out_of_sight_do_not_change_the_axis() {
     let seen = lines(&p, &w, buckets, GAP);
     assert!(seen[0].iter().any(|s| s.high > 800.0), "drawn to the edge");
     assert_eq!(heights(&seen, &w), [10.0; 4]);
+}
+
+/// Groups of six hours for 30 days, always 100. Two hours ago a new one began, with 300.
+fn half_a_group() -> (Vec<Point>, Mode, Window) {
+    let hours = 30 * 24;
+    let values: Vec<(i64, Option<f64>)> = (0..hours + 2)
+        .map(|h| (h, Some(if h < hours { 100.0 } else { 300.0 })))
+        .collect();
+    let buckets = Mode::Buckets {
+        width_ms: 6 * HOUR,
+        offset_ms: 0,
+    };
+    (series(&values), buckets, window(0.2, 30.0 + 2.0 / 24.0))
+}
+
+// REQ-012
+#[test]
+fn the_newest_group_counts_for_the_axis_from_its_first_check() {
+    let (p, buckets, w) = half_a_group();
+    let seen = heights(&lines(&p, &w, buckets, GAP), &w);
+    assert_eq!(seen.last(), Some(&300.0));
+    // So does the first one, whose middle has just gone; the time before it does not.
+    assert_eq!(seen.len(), 30 * 4 + 1);
+    let next = Window::new(T0 + 0.25 * DAY, w.to);
+    assert_eq!(
+        heights(&lines(&p, &next, buckets, GAP), &next).len(),
+        30 * 4
+    );
+}
+
+// REQ-012
+#[test]
+fn a_lone_group_has_its_dot_inside_of_the_window() {
+    let (p, buckets, w) = half_a_group();
+    let dots = |p: &[Point], w: &Window, mode| -> Vec<(f64, f64)> {
+        let lines = lines(p, w, mode, GAP);
+        lines.iter().filter_map(|line| lone(line, w)).collect()
+    };
+    // Its middle is still to come, or already gone.
+    let newest = &p[30 * 24..];
+    assert_eq!(dots(newest, &w, buckets), [(w.to, 300.0)]);
+    let late = Window::new(T0 + 30.2 * DAY, T0 + 31.0 * DAY);
+    assert_eq!(dots(newest, &late, buckets), [(late.from, 300.0)]);
+    let all = Window::new(T0, T0 + 31.0 * DAY);
+    assert_eq!(dots(newest, &all, buckets), [(T0 + 30.125 * DAY, 300.0)]);
+    // One that is not in sight at all has none, and a line of more places needs none.
+    let past = Window::new(T0, T0 + 30.0 * DAY);
+    assert!(dots(newest, &past, buckets).is_empty());
+    assert!(dots(&p, &w, buckets).is_empty());
+    // A single check is a moment.
+    let one = series(&[(1, Some(7.0))]);
+    let hour = |h: f64| T0 + h * HOUR as f64;
+    let before = Window::new(hour(0.0), hour(0.9));
+    assert!(dots(&one, &before, Mode::Single).is_empty());
+    let edge = Window::new(hour(0.0), hour(1.0));
+    assert_eq!(dots(&one, &edge, Mode::Single), [(edge.to, 7.0)]);
 }
 
 #[test]
@@ -930,6 +986,10 @@ fn pulse_lines_stop_at_losses_and_gaps() {
     assert_eq!(pulses::most_waiting(&p, &first), [1.0, 2.0, 3.0, 4.0]);
     let first_minutes = Window::new(T0, T0 + 600_000.0);
     assert_eq!(pulses::heights(&p, &first_minutes).len(), 7);
+    // The third minute has begun, and what is known of it is drawn.
+    let now = Window::new(T0 - 600_000.0, T0 + 130_000.0);
+    assert_eq!(pulses::most_waiting(&p, &now), [1.0, 2.0, 3.0]);
+    assert_eq!(pulses::heights(&p, &now).len(), 5);
     let at = |t: f64| pulses::nearest(&p, t, &first_minutes).map(|b| b.start_ms);
     assert_eq!(at(T0 + 100_000.0), Some(MONDAY + MINUTE));
     assert_eq!(
@@ -948,6 +1008,7 @@ fn dashes_connect_the_every_minute_lines() {
         low: v,
         high,
         slow: false,
+        half: 30_000.0,
     };
     let lines: Vec<Vec<Stop>> = pulses::lines(&some_pulses(), |b| &b.internet)
         .into_iter()

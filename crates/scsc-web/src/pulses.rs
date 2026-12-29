@@ -45,11 +45,17 @@ fn level_lines(p: &ApiPulses, pick: impl Fn(&PulseBucket) -> Level) -> Vec<Vec<T
     lines
 }
 
+/// Is a part of the bucket in the window? The middle of the newest one can be still to come.
+fn in_sight(b: &PulseBucket, bucket_ms: i64, w: &Window) -> bool {
+    let start = b.start_ms as f64;
+    start < w.to && start + bucket_ms as f64 > w.from
+}
+
 /// The 95 % values in sight, for the height of the axis.
 pub fn heights(p: &ApiPulses, w: &Window) -> Vec<f64> {
     p.buckets
         .iter()
-        .filter(|b| w.contains(middle(b, p.bucket_ms)))
+        .filter(|b| in_sight(b, p.bucket_ms, w))
         .flat_map(|b| [b.gateway.p95_ms, b.isp_hop.p95_ms, b.internet.p95_ms])
         .flatten()
         .collect()
@@ -59,7 +65,7 @@ pub fn heights(p: &ApiPulses, w: &Window) -> Vec<f64> {
 pub fn most_waiting(p: &ApiPulses, w: &Window) -> Vec<f64> {
     p.buckets
         .iter()
-        .filter(|b| w.contains(middle(b, p.bucket_ms)))
+        .filter(|b| in_sight(b, p.bucket_ms, w))
         .flat_map(|b| [b.computer.tasks_waiting, b.computer.tasks_blocked])
         .flatten()
         .map(|(_, p95)| p95)
