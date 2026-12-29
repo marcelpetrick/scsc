@@ -52,3 +52,5 @@
 | 2026-12-28 | About screen with the project page, who made it and why | step 8, REQ-024 |
 | 2026-12-28 | A theme with transparency, neon lines and smooth curves | step 8, REQ-025 |
 | 2026-12-28 | Why are the points not connected any more? | step 8, REQ-026 |
+| 2026-12-29 | Finish what is left, review everything again, fix all findings, update the documents, release v0.4.0 on GitHub | step 8 |
+| 2026-12-29 | Up to eight subagents for each coordinator | AGENTS.md |

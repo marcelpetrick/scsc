@@ -6,7 +6,7 @@ SCSC (simple continuous speed check) measures the internet connection about once
 |---|---|
 | `crates/scsc-core` | Data types (`model`) and pure analysis (`analysis`). No I/O. Used by the next three. |
 | `crates/scsc` | One binary: collector (`measure`, `plan`, `schedule`, `store`) and dashboard server (`server`). |
-| `crates/scsc-web` | The dashboard. Draws and handles events; numbers come from `scsc_core::analysis`. |
+| `crates/scsc-web` | The dashboard. Draws and handles events. The analysis comes from `scsc_core::analysis`; the totals since the beginning come ready from the server, which sums them up in SQL. |
 | `crates/scsc-e2e` | End-to-end tests: starts the release binary with demo data and drives the dashboard in a real browser. Its example `screenshots` takes the pictures in `docs/img`. Not part of the program. |
 | `xtask` | `cargo xtask web` builds the dashboard into `web/dist`; `cargo xtask build` also builds the release binary; `cargo xtask licenses` writes the license texts of all crates for the release archive. |
 
@@ -34,7 +34,7 @@ flowchart TB
 
 ## Containers (C4 level 2)
 
-Purpose: the parts that run or hold data, and how they talk to each other. Scope: inside SCSC. Collector and dashboard server are the same binary, `scsc`. `scsc run --serve` runs both in one process; `scsc run` and `scsc serve` run them one by one.
+Purpose: the parts that run or hold data, and how they talk to each other. Scope: inside SCSC. Collector, dashboard server and status command are the same binary, `scsc`. `scsc run --serve` runs collector and server in one process; `scsc run` and `scsc serve` run them one by one.
 
 ```mermaid
 flowchart TB
@@ -45,14 +45,17 @@ flowchart TB
         collector["<b>Collector</b><br/>[Container: Rust, scsc run or scsc once]<br/>Plans, measures and stores"]
         db[("<b>Database</b><br/>[Container: SQLite file]<br/>Checks, samples, pings, the size limit and totals")]
         server["<b>Dashboard server</b><br/>[Container: Rust, scsc run --serve or scsc serve]<br/>Only on 127.0.0.1"]
+        status["<b>Status command</b><br/>[Container: Rust, scsc status]<br/>Shows what is stored, the totals and the last outages"]
         page["<b>Dashboard</b><br/>[Container: WebAssembly, HTML and CSS in the browser]<br/>Analyses and draws"]
     end
 
     user -->|"starts and stops [terminal or systemd]"| collector
     user -->|"looks at results [browser]"| page
+    user -->|"asks what is stored [terminal]"| status
     collector -->|"measures"| outside
     collector -->|"writes checks and pings, deletes the oldest [SQL]"| db
     server -->|"only reads [SQL]"| db
+    status -->|"only reads [SQL]"| db
     page -->|"loads its files, asks for the data [HTTP, JSON]"| server
 ```
 
@@ -65,8 +68,10 @@ flowchart TB
 - The server is a small one of our own on the standard library. It answers one request per connection, never reads a body, and limits the size and time of a request and the number of connections, so that no other local program or web page can block or crash the collector.
 - The database holds at most 100 MB by default. `run` and `once` change the limit with `--max-mb`, and the database remembers it. When it reaches the limit, one insert deletes the oldest 10 % of the checks once, with their samples, and the file is compacted.
 - The totals since the beginning are the sum of what is stored and what was deleted. Before the clean-up deletes checks and pings, it adds their numbers to the table `settings` (`gone_checks` and so on), in the same transaction. Reading takes both parts from one view of the file, so a clean-up at that moment changes no total. The totals hold the transfers and pings of SCSC, not those of the whole computer. A transfer that failed is not counted, because its amount of data is not stored; pings during a transfer are not stored one by one and not counted either ([D-024](decisions.md)).
+- Known limit of the totals: v0.3.0 uses the same file format, so it can still open the file. It deletes without adding to `gone_checks` and the others, and the totals get smaller. So v0.3.0 must end before the update and must not run on the file again ([D-024](decisions.md)).
 - Lock files next to the database allow one collector (`.lock`) and one check at a time (`.check.lock`). The system frees them after a crash.
 - The file carries the number of its format. `Store::open` brings an older one to the current format in one transaction, after a complete copy of the file ([REQ-020](requirements.md)). Released steps never change; reading works without an update.
+- In a folder without write permission, the dashboard server and `scsc status` open the file with `immutable=1`, but only when no write-ahead log lies beside it ([D-026](decisions.md)). SQLite then assumes that nobody writes to the file meanwhile. A collector of another user who may write there can break this, and reading can then fail or give wrong data. `scsc status` may not be able to open the lock file there. Then it says that it is not known whether the collector is running.
 
 ## Varying the checks
 
@@ -104,6 +109,7 @@ The page says "not enough data" or nothing rather than something that may be wro
 - **Places of jitter.** Jitter gets a place only if more than half of all bad checks start there, those with an unknown start included, with a clear lead over the second place. When a nearer point is about as often high alone, single slow pings are the reason, and the place counts as unknown.
 - **Factors of jitter.** Equal values are never split into two groups. The two groups that are named must differ clearly by themselves. For the time of day each day counts once. Factors that split the checks in the same way are shown as one. If groups and correlation contradict each other, the factor is left out.
 - **Servers** are compared with each other on the same connection, and only over the time when both were in use: the line may have been another one before or after it.
+- **Dashed lines are only for the eye.** They connect values where the solid line does not go. No number, verdict, axis limit or tooltip may come from them. The rule stands at `ties` in `crates/scsc-web/src/series.rs` ([D-025](decisions.md), [REQ-026](requirements.md)).
 - **Every-minute pings** do not know which connection they used. With a filter for a connection they have no say in where the jitter starts.
 
 ## Dashboard files

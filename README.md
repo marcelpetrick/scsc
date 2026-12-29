@@ -50,7 +50,7 @@ One real check by hand, and what is stored so far. Some lines are left out:
 - **Dashboard:** zoom, pan, time ranges, filters, comparison of test servers, CSV export, and the themes light, dark and Neon. Dashed lines show where the computer was busy or nothing was measured.
 - **Crash-safe:** each check is stored completely or not at all, also when the program is killed.
 - **Keeps your data across updates:** a new version takes over the database of every older one, and copies it before it changes the file format.
-- **Totals since the beginning:** checks, data down and up, pings and minutes watched, in the dashboard and in `scsc status`. Deleted checks still count; transfers that failed do not.
+- **Totals since the beginning:** checks, data down and up, pings and minutes watched, in the dashboard and in `scsc status`. Deleted checks still count, except those that v0.3.0 or an older version deleted. Transfers that failed do not count.
 - **Limited size:** when the database reaches 100 MB, the oldest 10 % of the checks are deleted.
 
 ## Install
@@ -66,6 +66,8 @@ SCSC uses the programs `ip`, `ping` and, for wifi details, `iw`.
 
 To update, end SCSC with Ctrl-C and replace the program. If it runs [in the background](#run-in-the-background), end it with `systemctl --user stop scsc.service`, replace the program, and use `start` instead of `stop`. The new version goes on with your data. If it needs another file format, it first writes a complete copy next to the database, with a name like `scsc.db.format-3.….bak`, and tells you so. An older version cannot open the updated file, but it can open the copy. Delete the copy when you no longer need it.
 
+When you update from v0.3.0, end the old collector or stop the service first, as above. Do not run v0.3.0 on the same database again. It can still open the file, because the file format is the same. But what it deletes at the size limit is then missing from the totals since the beginning.
+
 ## Use
 
 For a first try, start `scsc run --serve` and leave it open: the first verdicts need some checks, and before that the dashboard says "not enough data".
@@ -76,7 +78,7 @@ For a first try, start `scsc run --serve` and leave it open: the first verdicts 
 | `scsc run` | Only collects |
 | `scsc once` | Does one check now and prints the result |
 | `scsc serve --open` | Only shows the dashboard |
-| `scsc status` | Shows what is stored, and the outages of the last 24 hours |
+| `scsc status` | Shows what is stored, the last check, the totals since the beginning, and the outages of the last 24 hours |
 | `scsc demo demo.db` | Writes made-up data, to try the dashboard with `scsc serve --open --db demo.db` |
 
 SCSC collects only while it runs, and installs nothing by itself. `scsc help run` lists all options. For scripts: `scsc once` ends with exit code 1 when nothing could be measured.
