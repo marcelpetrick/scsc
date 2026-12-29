@@ -5,14 +5,15 @@ use scsc_core::{
 };
 
 use crate::csv;
+use crate::curve::{Bend, bends};
 use crate::data::{choices, jitter_facts, merge, mostly};
 use crate::details;
 use crate::format as f;
 use crate::pulses;
 use crate::scale::{axis_limit, heat_level, nice_axis, time_ticks};
 use crate::series::{
-    Mode, Point, Stop, Tie, across, bucket_at, count_visible, line_segments, lines, max_gap, mode,
-    nearest, points, ties, visible,
+    Mode, Point, Stop, Tie, across, bucket_at, count_visible, heights, line_segments, lines,
+    max_gap, mode, nearest, points, ties, visible,
 };
 use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters, name_of};
 use crate::table::{Column, Table, page_count};
@@ -368,6 +369,73 @@ fn dashes_connect_the_medians_of_long_times() {
     // The same holds for a check without a value, also outside of the window.
     p[47].v = None;
     assert!(ties(&p, &window(4.0, 5.0), buckets, GAP).is_empty());
+}
+
+/// The pieces of the lines that touch the window: both ends and the bend between them.
+fn pieces(lines: &[Vec<Stop>], w: &Window) -> Vec<(Stop, Stop, Bend)> {
+    let mut found = Vec::new();
+    for line in lines {
+        let places: Vec<(f64, f64)> = line.iter().map(|s| ((s.t - T0) / DAY, s.v)).collect();
+        let ends = line.windows(2).zip(bends(&places));
+        found.extend(
+            ends.map(|(s, bend)| (s[0], s[1], bend))
+                .filter(|(from, to, _)| to.t > w.from && from.t < w.to),
+        );
+    }
+    found
+}
+
+// REQ-025
+#[test]
+fn a_curve_keeps_its_bend_while_the_time_moves() {
+    let four = [(0, 40.0), (1, 60.0), (2, 200.0), (3, 60.0)];
+    let four = series(&four.map(|(h, v)| (h, Some(v))));
+    for hours in [1.9, 2.1, 2.9] {
+        let w = window(0.0, hours / 24.0);
+        let (from, to, bend) = pieces(&lines(&four, &w, Mode::Single, GAP), &w)[1];
+        let middle = (from.v + 3.0 * (bend.c1.1 + bend.c2.1) + to.v) / 8.0;
+        assert!((middle - 134.375).abs() < 1e-9, "{hours} h: {middle}");
+    }
+
+    // The same with checks under load, checks without a value and breaks.
+    let values: Vec<(i64, Option<f64>)> = (0..400)
+        .filter(|h| !(150..190).contains(h))
+        .map(|h| (h, (h % 29 != 0).then_some((h * h % 97) as f64)))
+        .collect();
+    let mut p = series(&values);
+    for p in p.iter_mut().step_by(7) {
+        p.busy = true;
+    }
+    let buckets = Mode::Buckets {
+        width_ms: 6 * HOUR,
+        offset_ms: HOUR,
+    };
+    for (mode, days) in [(Mode::Single, 0.4), (buckets, 2.0)] {
+        let all = lines(&p, &window(0.0, 17.0), mode, GAP);
+        for step in 0..600 {
+            let from = f64::from(step) / 40.0;
+            let w = window(from, from + days);
+            let seen = pieces(&lines(&p, &w, mode, GAP), &w);
+            assert_eq!(seen, pieces(&all, &w), "{mode:?}, day {from}");
+        }
+    }
+}
+
+// REQ-025
+#[test]
+fn values_out_of_sight_do_not_change_the_axis() {
+    let values: Vec<(i64, Option<f64>)> = (0..240)
+        .map(|h| (h, Some(if (72..168).contains(&h) { 10.0 } else { 900.0 })))
+        .collect();
+    let p = series(&values);
+    let buckets = Mode::Buckets {
+        width_ms: 24 * HOUR,
+        offset_ms: 0,
+    };
+    let w = window(3.2, 6.8);
+    let seen = lines(&p, &w, buckets, GAP);
+    assert!(seen[0].iter().any(|s| s.high > 800.0), "drawn to the edge");
+    assert_eq!(heights(&seen, &w), [10.0; 4]);
 }
 
 #[test]

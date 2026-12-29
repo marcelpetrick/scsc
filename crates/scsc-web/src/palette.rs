@@ -240,6 +240,21 @@ fn neon_sets_every_colour_itself() {
 
 // REQ-025
 #[test]
+fn the_banner_keeps_its_red_bar_in_neon() {
+    let bar = |rule: &'static str| {
+        let (_, rest) = rule.split_once("border-left:").expect("a bar");
+        rest.split(';').next().expect("its value").trim()
+    };
+    let glass = ":root[data-theme=\"neon\"] :is(.glass, .tip)";
+    let banner = ":root[data-theme=\"neon\"] .banner";
+    assert!(block(glass).contains("border:"), "it would hide the bar");
+    assert_eq!(bar(block(banner)), bar(block(".banner")));
+    // Both selectors weigh the same, so the later one wins.
+    assert!(CSS.find(banner) > CSS.find(glass));
+}
+
+// REQ-025
+#[test]
 fn neon_respects_less_transparency_and_never_moves_by_itself() {
     let from = CSS.find("/* Theme \"Neon\"").expect("the start");
     let to = CSS.find("/* End of the theme \"Neon\"").expect("the end");

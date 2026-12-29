@@ -146,25 +146,22 @@ pub fn across(lines: &[Vec<Stop>]) -> Vec<Tie> {
         .collect()
 }
 
-/// The window, wider up to the next point on each side that counts.
-fn reach(points: &[Point], w: &Window, counts: impl Fn(&&Point) -> bool) -> Window {
+/// The window, wider up to the next point with a value on each side.
+fn reach(points: &[Point], w: &Window) -> Window {
     let before = points.partition_point(|p| p.t < w.from);
     let after = points.partition_point(|p| p.t <= w.to);
-    let from = points[..before].iter().rev().find(&counts);
-    let to = points[after..].iter().find(&counts);
+    let from = points[..before].iter().rfind(|p| p.v.is_some());
+    let to = points[after..].iter().find(|p| p.v.is_some());
     Window::new(from.map_or(w.from, |p| p.t), to.map_or(w.to, |p| p.t))
 }
 
 /// Where the solid lines do not go: through the checks under load, and straight over breaks.
 /// Only for the eye: no number, limit or tooltip may come from here.
 pub fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Tie> {
-    if let Mode::Buckets { width_ms, .. } = mode {
-        let width = width_ms as f64;
-        let wide = Window::new(w.from - width, w.to + width);
-        let wide = reach(points, &wide, |p| !p.busy && p.v.is_some());
-        return across(&lines(points, &wide, mode, gap));
+    if mode != Mode::Single {
+        return across(&lines(points, w, mode, gap));
     }
-    let wide = reach(points, w, |p| p.v.is_some());
+    let wide = reach(points, w);
     let mut ties = Vec::new();
     let mut last: Option<(&Point, f64)> = None;
     let mut broken = false;
@@ -186,7 +183,49 @@ pub fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Tie> {
     ties
 }
 
-/// The lines of one value in sight, with gaps between them.
+/// The highest values in sight, for the height of the axis.
+pub fn heights(lines: &[Vec<Stop>], w: &Window) -> Vec<f64> {
+    let stops = lines.iter().flatten();
+    stops.filter(|s| w.contains(s.t)).map(|s| s.high).collect()
+}
+
+/// How far a line goes on outside of the window: to the first place there, and to one more,
+/// because the bend at the first one depends on it.
+const BEYOND: usize = 2;
+
+/// The checks that the solid line goes through.
+fn on_line(p: &Point) -> bool {
+    !p.busy && p.v.is_some()
+}
+
+/// Points in the window and those that the line needs on each side.
+fn around(points: &[Point], w: &Window) -> Range<usize> {
+    let start = points.partition_point(|p| p.t < w.from);
+    let end = points.partition_point(|p| p.t <= w.to);
+    let fits = |i: &usize| on_line(&points[*i]);
+    let before = (0..start).rev().filter(fits).take(BEYOND).last();
+    let after = (end..points.len()).filter(fits).take(BEYOND).last();
+    before.unwrap_or(start)..after.map_or(end, |i| i + 1)
+}
+
+/// The same for buckets, and always whole ones, or else they would change while moving.
+fn around_buckets(points: &[Point], w: &Window, width_ms: i64, offset_ms: i64) -> Range<usize> {
+    let bucket = |t: f64| bucket_at(t as i64, width_ms, offset_ms);
+    let first_in = |start: i64| points.partition_point(|p| p.t < start as f64);
+    let (mut start, mut end) = (first_in(bucket(w.from).0), first_in(bucket(w.to).1));
+    for _ in 0..BEYOND {
+        if let Some(p) = points[..start].iter().rfind(|p| on_line(p)) {
+            start = first_in(bucket(p.t).0);
+        }
+        if let Some(p) = points[end..].iter().find(|p| on_line(p)) {
+            end = first_in(bucket(p.t).1);
+        }
+    }
+    start..end
+}
+
+/// The lines of one value in sight, with gaps between them. They go on for two places outside
+/// of the window; those are only for the drawing.
 pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop>> {
     let Mode::Buckets {
         width_ms,
@@ -200,18 +239,16 @@ pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop
             high: v,
             slow: false,
         };
-        return line_segments(&points[visible(points, w)], gap)
+        return line_segments(&points[around(points, w)], gap)
             .into_iter()
             .map(|line| line.into_iter().map(single).collect())
             .collect();
     };
-    // Whole buckets at the edges too, or else they would change while moving.
     let width = width_ms as f64;
-    let wide = Window::new(w.from - width, w.to + width);
+    let near = &points[around_buckets(points, w, width_ms, offset_ms)];
     let idle = |value: fn(&Point) -> Option<f64>| {
-        points[visible(points, &wide)]
-            .iter()
-            .filter(|p| !p.busy && p.v.is_some())
+        near.iter()
+            .filter(|p| on_line(p))
             .filter_map(move |p| Some((p.t as i64, value(p)?)))
     };
     // Each check was judged by its own connection, so the median of the speeds cannot say it.

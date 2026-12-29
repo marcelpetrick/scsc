@@ -712,6 +712,39 @@ fn neon_is_readable_and_remembered() {
     page.assert_clean();
 }
 
+// REQ-025
+#[test]
+fn the_glow_stays_inside_of_the_plot() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    for name in ["light", "dark", "neon"] {
+        page.click("theme");
+        page.wait_text("theme", name);
+    }
+    // With a cable the own router answers in less than a millisecond: its line is at the bottom.
+    page.click("more");
+    page.choose("f-status", "Complete");
+    page.choose("f-conn", "Cable");
+    page.click("tab-checks");
+    page.click("row");
+    page.wait_visible("d-pings", true);
+    // Pixels with at least this opacity in two rows, so many pixels below the plot. The plot
+    // begins at 46 and ends 22 above the edge. The clip ends 3 below it, the texts begin at 7.
+    let painted = |below: u32, opacity: u32| {
+        format!(
+            "(() => {{ const c = document.getElementById('d-pings'); \
+             const d = c.getContext('2d').getImageData(46, c.height - 22 + {below}, c.width - 46, 2); \
+             return d.data.filter((v, i) => i % 4 === 3 && v >= {opacity}).length; }})()"
+        )
+    };
+    page.wait(
+        "the glow of the lowest line",
+        &format!("{} > 100", painted(1, 6)),
+    );
+    assert_eq!(page.eval(&painted(4, 1)), 0, "nothing over the axis");
+    page.assert_clean();
+}
+
 /// Number of dashed lines in a chart, as the canvas tells it.
 fn dashes(page: &mut Page, canvas: &str) -> u64 {
     page.frame();
@@ -735,7 +768,6 @@ fn dashed_lines_connect_over_busy_times() {
     let checks = scsc.checks();
     let busy = |m: &Measurement| m.under_load && m.download_mbps.is_some();
     assert!(checks.iter().any(busy), "the demo has busy times");
-    let headline = page.text("headline");
     assert!(dashes(&mut page, "c-speed") > 0);
     page.wait_visible("key-dashed", true);
     page.wait("dashed lines are drawn", "window.dashed > 0");
@@ -746,7 +778,70 @@ fn dashed_lines_connect_over_busy_times() {
     page.choose("color-by", "Off");
     page.wait_visible("key-dashed", true);
     assert!(dashes(&mut page, "c-speed") > 0);
-    assert_eq!(page.text("headline"), headline, "no verdict changes");
+    page.assert_clean();
+}
+
+// REQ-026
+#[test]
+fn dashed_lines_change_no_axis_and_no_tooltip() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    // The time stands still, so that the page shows the same hours after loading again. The
+    // numbers of the axis stand to the left of the plot, which begins at 46.
+    let now = page.eval("Date.now()");
+    page.before_load(&format!(
+        "Date.now = () => {now}; window.axis = []; \
+         const c = CanvasRenderingContext2D.prototype; const [clear, write] = [c.clearRect, c.fillText]; \
+         c.clearRect = function (...a) {{ \
+         if (this.canvas.id === 'c-speed') window.axis = []; return clear.apply(this, a); }}; \
+         c.fillText = function (...a) {{ \
+         if (this.canvas.id === 'c-speed' && a[1] < 46) window.axis.push(a[0]); \
+         return write.apply(this, a); }};"
+    ));
+    let zoomed = |page: &mut Page| {
+        page.go();
+        page.click("range-day");
+        page.wait_span("a day", |s| near(s.hours(), 24.0, 0.01));
+        // Until these pings are there, the page may still move under the pointer.
+        page.wait_pulses();
+        page.focus("charts");
+        page.key("+");
+        page.wait_span("a part of it", |s| s.hours() < 20.0)
+    };
+    let span = zoomed(&mut page);
+    // The last check before the visible time becomes very fast, on a busy computer. A dashed
+    // line leads from there into the chart.
+    page.before_load(&format!(
+        "const ask = window.fetch; window.fetch = async (...a) => {{ \
+         const r = await ask(...a); if (String(a[0]) !== '/api/measurements') return r; \
+         const d = await r.json(); const before = d.measurements.filter(m => m.started_at_ms < {}); \
+         const last = before.reduce((a, b) => a.started_at_ms > b.started_at_ms ? a : b); \
+         last.under_load = true; last.download_mbps = 100000; window.changed = true; \
+         return new Response(JSON.stringify(d)); }};",
+        span.from
+    ));
+    let again = zoomed(&mut page);
+    assert_eq!((again.from, again.to), (span.from, span.to));
+    assert_eq!(page.eval("window.changed"), true);
+
+    // What the chart says next to that dashed line.
+    let said = |page: &mut Page, height: f64| {
+        page.point("c-speed", (0.06, height));
+        page.wait_visible("tip", true);
+        page.frame();
+        (page.eval("window.axis"), page.text("tip"))
+    };
+    assert!(dashes(&mut page, "c-speed") > 0);
+    let with = said(&mut page, 0.5);
+    let numbers = with.0.as_array().expect("the axis").iter();
+    let top = numbers
+        .map(|n| n.as_str().and_then(|n| n.parse().ok()).expect("a number"))
+        .fold(0.0, f64::max);
+    assert!(top > 0.0 && top < 10_000.0, "the axis goes to {top}");
+    page.choose("color-by", "Download servers");
+    page.wait_visible("key-dashed", false);
+    assert_eq!(dashes(&mut page, "c-speed"), 0);
+    assert_eq!(said(&mut page, 0.6), with, "the same without dashed lines");
     page.assert_clean();
 }
 

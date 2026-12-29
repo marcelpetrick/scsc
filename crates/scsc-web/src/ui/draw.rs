@@ -2,6 +2,7 @@
 //! The canvas charts. Everything is drawn again with each frame, from data that is ready.
 
 use std::f64::consts::TAU;
+use std::ops::Range;
 
 use scsc_core::analysis::Metric;
 use scsc_core::{
@@ -12,15 +13,15 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement};
 
 use super::app::{App, Samples};
 use super::dom;
-use crate::curve::{Place, bends, cut, dense};
+use crate::curve::{DOT, Edges, MARGIN, Place, bends_in, cut, dense, shown};
 use crate::details::{Tip, bucket_tip, check_tip, computer_tip, pulse_tip};
 use crate::format::{duration, number};
 use crate::pulses;
 use crate::scale::{Tick, axis_limit, nice_axis, time_ticks};
 use crate::series::visible;
 use crate::series::{
-    Mode, Point, Stop, Tie, across, bucket_at, count_visible, extend_line, lines, mode, nearest,
-    ties,
+    Mode, Point, Stop, Tie, across, bucket_at, count_visible, extend_line, heights, lines, mode,
+    nearest, ties,
 };
 use crate::state::Theme;
 use crate::time;
@@ -164,6 +165,9 @@ struct Series<'a> {
 /// Colour of lines that step back. They have no glow and no area.
 const QUIET: &str = "axis";
 
+/// Blur of the glow in pixels. Nothing of it is seen beyond twice this distance.
+const GLOW: f64 = 10.0;
+
 struct Plot<'a> {
     ctx: CanvasRenderingContext2d,
     colors: &'a Colors,
@@ -215,6 +219,15 @@ impl<'a> Plot<'a> {
         self.ctx.set_line_width(width);
     }
 
+    fn edges(&self) -> Edges {
+        Edges {
+            left: LEFT,
+            right: LEFT + self.w,
+            top: TOP,
+            bottom: TOP + self.h,
+        }
+    }
+
     fn x(&self, share: f64) -> f64 {
         LEFT + share * self.w
     }
@@ -246,15 +259,22 @@ impl<'a> Plot<'a> {
         }
     }
 
-    /// Goes on with the current path: smooth in the theme "Neon", else straight.
-    fn follow(&self, points: &[Place]) {
+    /// The part of a line to draw: also what lies so close to the plot that its glow is seen.
+    /// `None` if there is no piece of it.
+    fn in_sight(&self, points: &[Place]) -> Option<Range<usize>> {
+        Some(shown(points, &self.edges(), 2.0 * GLOW)).filter(|part| part.len() > 1)
+    }
+
+    /// Goes on with the current path: smooth in the theme "Neon", else straight. The points
+    /// next to the part only give the curve its shape.
+    fn follow(&self, points: &[Place], part: Range<usize>) {
         if self.colors.neon && !dense(points) {
-            for b in bends(points) {
+            for b in bends_in(points, part) {
                 self.ctx
                     .bezier_curve_to(b.c1.0, b.c1.1, b.c2.0, b.c2.1, b.to.0, b.to.1);
             }
         } else {
-            for (x, y) in points.iter().skip(1) {
+            for (x, y) in points[part].iter().skip(1) {
                 self.ctx.line_to(*x, *y);
             }
         }
@@ -262,15 +282,18 @@ impl<'a> Plot<'a> {
 
     /// One line, with one shadow for all of it as its glow.
     fn line(&self, points: &[Place], color: &str, width: f64) {
-        let Some((x, y)) = points.first() else { return };
+        let Some(part) = self.in_sight(points) else {
+            return;
+        };
+        let (x, y) = points[part.start];
         self.ctx.begin_path();
-        self.ctx.move_to(*x, *y);
-        self.follow(points);
+        self.ctx.move_to(x, y);
+        self.follow(points, part);
         self.stroke(color, width);
         if self.colors.neon && color != QUIET {
             self.ctx.set_shadow_color(self.colors.get(color));
             // The browser does not scale the shadow with the page.
-            self.ctx.set_shadow_blur(10.0 * self.ratio);
+            self.ctx.set_shadow_blur(GLOW * self.ratio);
         }
         self.ctx.stroke();
         self.ctx.set_shadow_blur(0.0);
@@ -278,10 +301,14 @@ impl<'a> Plot<'a> {
 
     /// Fades out from the highest point of the line to the bottom.
     fn area(&self, points: &[Place], color: &str, bottom: f64) {
-        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        let Some(part) = self.in_sight(points) else {
             return;
         };
-        let highest = points.iter().map(|p| p.1).fold(bottom, f64::min);
+        let (first, last) = (points[part.start], points[part.end - 1]);
+        let highest = points[part.clone()]
+            .iter()
+            .map(|p| p.1)
+            .fold(bottom, f64::min);
         let fade = self.ctx.create_linear_gradient(0.0, highest, 0.0, bottom);
         let color = self.colors.get(color);
         // Two more digits are the opacity.
@@ -291,7 +318,7 @@ impl<'a> Plot<'a> {
         self.ctx.begin_path();
         self.ctx.move_to(first.0, bottom);
         self.ctx.line_to(first.0, first.1);
-        self.follow(points);
+        self.follow(points, part);
         self.ctx.line_to(last.0, bottom);
         self.ctx.close_path();
         self.ctx.set_fill_style_canvas_gradient(&fade);
@@ -374,14 +401,10 @@ impl<'a> Plot<'a> {
 
     /// Lines end at the edge of the plot. Marks may stand out a little.
     fn clipped(&self, extra: f64, draw: impl FnOnce()) {
+        let [x, y, w, h] = self.edges().clip(extra);
         self.ctx.save();
         self.ctx.begin_path();
-        self.ctx.rect(
-            LEFT - extra,
-            0.0,
-            self.w + 2.0 * extra,
-            TOP + self.h + extra,
-        );
+        self.ctx.rect(x, y, w, h);
         self.ctx.clip();
         draw();
         self.ctx.restore();
@@ -423,9 +446,10 @@ impl<'a> Plot<'a> {
         self.stroke(color, 1.3);
         let pattern = js_sys::Array::of2(&DASH.into(), &SPACE.into());
         let _ = self.ctx.set_line_dash(&pattern);
+        // Not limited to the axis yet: that would change the slope.
+        let place = |(t, v): (f64, f64)| (self.x(w.x_of(t, 1.0)), self.y(v, top));
         for [from, to] in ties {
-            let (from, to) = (self.place(*from, w, top), self.place(*to, w, top));
-            if let Some((from, to, before)) = cut(from, to, LEFT, LEFT + self.w) {
+            if let Some((from, to, before)) = cut(place(*from), place(*to), &self.edges()) {
                 self.ctx.set_line_dash_offset(before % (DASH + SPACE));
                 self.segment(from, to);
             }
@@ -442,22 +466,25 @@ impl<'a> Plot<'a> {
         if line.iter().any(|s| s.high > s.low) {
             let (upper, mut lower) = (places(|s| s.high), places(|s| s.low));
             lower.reverse();
-            self.ctx.begin_path();
-            self.ctx.move_to(upper[0].0, upper[0].1);
-            self.follow(&upper);
-            self.ctx.line_to(lower[0].0, lower[0].1);
-            self.follow(&lower);
-            self.ctx.close_path();
-            self.ctx.set_global_alpha(0.16);
-            self.fill(color);
-            self.ctx.fill();
-            self.ctx.set_global_alpha(1.0);
+            if let (Some(there), Some(back)) = (self.in_sight(&upper), self.in_sight(&lower)) {
+                let (start, turn) = (upper[there.start], lower[back.start]);
+                self.ctx.begin_path();
+                self.ctx.move_to(start.0, start.1);
+                self.follow(&upper, there);
+                self.ctx.line_to(turn.0, turn.1);
+                self.follow(&lower, back);
+                self.ctx.close_path();
+                self.ctx.set_global_alpha(0.16);
+                self.fill(color);
+                self.ctx.fill();
+                self.ctx.set_global_alpha(1.0);
+            }
         }
         let middle = places(|s| s.v);
         self.line(&middle, color, width);
         // A line of one point would be invisible.
         if let [(x, y)] = middle[..] {
-            self.mark(x, y, 2.5, color, false);
+            self.mark(x, y, DOT, color, false);
         }
     }
 
@@ -607,7 +634,7 @@ fn axis_top(
                     .filter_map(|p| p.v),
             );
         } else {
-            values.extend(segments.iter().flatten().map(|s| s.high));
+            values.extend(heights(segments, &app.view));
         }
     }
     let limit = axis_limit(&values, chart.at_least);
@@ -1051,5 +1078,6 @@ fn short_chart(id: &str, colors: &Colors, series: &[(&str, Timed)]) {
             ties: Vec::new(),
         });
     }
-    plot.clipped(0.0, || plot.series(&all, &w, top));
+    // Nothing lies outside of these seconds, but dots and lines may lie on the edge.
+    plot.clipped(MARGIN, || plot.series(&all, &w, top));
 }
