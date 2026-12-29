@@ -2,6 +2,9 @@
 //! The checks held in the browser.
 
 use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
 
 use scsc_core::analysis::{
     BloatGrade, BloatPlace, Bufferbloat, Origin, Path, Settings, bufferbloat,
@@ -86,6 +89,31 @@ pub fn jitter_facts(checks: &[&Measurement], origin: Origin, set: &Settings) -> 
 pub fn incomplete(held: usize, counted: u64) -> bool {
     let held = held as u64;
     held < counted || held > counted + 1
+}
+
+/// Waits for two answers side by side. The error of the first one ends the wait at once; one of
+/// the second counts only after the first has come, as if they were asked one after the other.
+pub async fn both<A, B, E>(
+    first: impl Future<Output = Result<A, E>>,
+    second: impl Future<Output = Result<B, E>>,
+) -> Result<(A, B), E> {
+    let (mut first, mut second) = (pin!(first), pin!(second));
+    let mut early = None;
+    let one = poll_fn(|now| {
+        let one = first.as_mut().poll(now);
+        if early.is_none()
+            && let Poll::Ready(two) = second.as_mut().poll(now)
+        {
+            early = Some(two);
+        }
+        one
+    })
+    .await?;
+    let two = match early {
+        Some(two) => two,
+        None => second.await,
+    }?;
+    Ok((one, two))
 }
 
 /// What the page shows as a whole.

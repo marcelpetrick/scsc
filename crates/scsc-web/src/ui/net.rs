@@ -9,7 +9,7 @@ use web_sys::{AbortController, AbortSignal, RequestInit, Response};
 
 use super::app::{App, Samples, with};
 use super::{dom, panels};
-use crate::data::{incomplete, merge};
+use crate::data::{both, incomplete, merge};
 use crate::pulses::wanted;
 use crate::view::Window;
 
@@ -45,14 +45,21 @@ fn timeout() -> AbortSignal {
     AbortSignal::timeout_with_u32(TIMEOUT_MS)
 }
 
-/// Asks only for what is new, unless something does not fit together.
-async fn load(last: Option<i64>) -> Result<(), String> {
-    let info: ApiInfo = get("/api/info", &timeout()).await?;
+/// Asks only for what is new, unless something does not fit together. Until the first answer
+/// it asks for both at once: with a large file each of them takes a while.
+async fn load(last: Option<i64>, first_time: bool) -> Result<(), String> {
     let url = match last {
         Some(t) => format!("/api/measurements?from={t}"),
         None => "/api/measurements".to_string(),
     };
-    let new: ApiMeasurements = get(&url, &timeout()).await?;
+    // The time limit of each request begins when it is sent.
+    let info = async { get::<ApiInfo>("/api/info", &timeout()).await };
+    let new = async { get::<ApiMeasurements>(&url, &timeout()).await };
+    let (info, new) = if first_time {
+        both(info, new).await?
+    } else {
+        (info.await?, new.await?)
+    };
     let (first_ms, counted) = (info.first_ms, info.measurement_count);
     let held = with(|app| {
         let known = std::mem::take(&mut app.all);
@@ -60,7 +67,8 @@ async fn load(last: Option<i64>) -> Result<(), String> {
         app.info = Some(info);
         app.all.len()
     });
-    if last.is_some() && held.is_some_and(|n| incomplete(n, counted)) {
+    // At once also means that a check can finish between the two answers.
+    if (last.is_some() || first_time) && held.is_some_and(|n| incomplete(n, counted)) {
         let all: ApiMeasurements = get("/api/measurements", &timeout()).await?;
         with(|app| accept(app, merge(Vec::new(), all.measurements, None)));
     }
@@ -79,11 +87,14 @@ pub fn refresh() {
         let start = !app.loading;
         app.loading = true;
         app.last_try = dom::now();
-        start.then(|| app.all.last().map(|m| m.started_at_ms))
+        let last = app.all.last().map(|m| m.started_at_ms);
+        start.then_some((last, last.is_none() && app.last_answer.is_none()))
     });
-    let Some(Some(last)) = last else { return };
+    let Some(Some((last, first_time))) = last else {
+        return;
+    };
     spawn_local(async move {
-        let result = load(last).await;
+        let result = load(last, first_time).await;
         with(|app| {
             app.loading = false;
             // On failure the old data stays on the screen.

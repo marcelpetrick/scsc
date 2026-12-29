@@ -568,7 +568,7 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
             color,
             width,
             lines: segments.clone(),
-            ties: dashed(app, || ties(app.points(*m), view, mode, app.gap)),
+            ties: dashed(app, || ties(app.points(*m), view, mode, app.gap, segments)),
         }
     });
     let series: Vec<Series> = series.collect();

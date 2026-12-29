@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::cell::Cell;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use scsc_core::analysis::*;
 use scsc_core::{
     ApiPulses, ComputerStats, ConnType, Measurement, Outage, Phase, PulseBucket, PulseStats, Status,
@@ -6,14 +11,14 @@ use scsc_core::{
 
 use crate::csv;
 use crate::curve::{Bend, bends};
-use crate::data::{choices, jitter_facts, merge, mostly};
+use crate::data::{both, choices, jitter_facts, merge, mostly};
 use crate::details;
 use crate::format as f;
 use crate::pulses;
 use crate::scale::{axis_limit, heat_level, nice_axis, time_ticks};
 use crate::series::{
     Mode, Point, Stop, Tie, across, bucket_at, count_visible, heights, line_segments, lines,
-    max_gap, mode, nearest, points, ties, visible,
+    max_gap, mode, nearest, points, visible,
 };
 use crate::state::{Prefs, Range, Tab, Theme, assign_slots, more_filters, name_of};
 use crate::table::{Column, Table, page_count};
@@ -285,6 +290,10 @@ fn a_busy_computer_is_skipped_by_the_line_but_kept_as_a_point() {
         line_segments(&p, 3.0 * HOUR as f64),
         [vec![(p[0].t, 20.0), (p[2].t, 90.0)]]
     );
+}
+
+fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Tie> {
+    crate::series::ties(points, w, mode, gap, &lines(points, w, mode, gap))
 }
 
 /// Hours and values at both ends of each dashed line.
@@ -1393,6 +1402,53 @@ fn the_page_knows_its_state() {
     );
     assert!(incomplete(5, 6) && incomplete(8, 6));
     assert!(!incomplete(6, 6) && !incomplete(7, 6));
+}
+
+/// An answer that comes when the test says so.
+#[derive(Default)]
+struct Answer {
+    asked: Cell<bool>,
+    came: Cell<Option<Result<i32, &'static str>>>,
+}
+
+impl Answer {
+    fn wait(&self) -> impl Future<Output = Result<i32, &'static str>> {
+        poll_fn(|_| {
+            self.asked.set(true);
+            self.came.take().map_or(Poll::Pending, Poll::Ready)
+        })
+    }
+}
+
+// REQ-012
+#[test]
+fn two_answers_are_awaited_side_by_side_and_the_first_decides() {
+    let mut now = Context::from_waker(Waker::noop());
+    for (one, two, wanted) in [
+        (Ok(1), Ok(2), Ok((1, 2))),
+        (Ok(1), Err("two"), Err("two")),
+        (Err("one"), Err("two"), Err("one")),
+    ] {
+        let (first, second) = (Answer::default(), Answer::default());
+        let mut wait = pin!(both(first.wait(), second.wait()));
+        assert_eq!(wait.as_mut().poll(&mut now), Poll::Pending);
+        assert!(first.asked.get() && second.asked.get(), "both at once");
+        second.came.set(Some(two));
+        assert_eq!(wait.as_mut().poll(&mut now), Poll::Pending, "not alone");
+        first.came.set(Some(one));
+        assert_eq!(wait.as_mut().poll(&mut now), Poll::Ready(wanted));
+    }
+    // The second one comes last, or it is not needed any more.
+    let (first, second) = (Answer::default(), Answer::default());
+    let mut wait = pin!(both(first.wait(), second.wait()));
+    first.came.set(Some(Ok(1)));
+    assert_eq!(wait.as_mut().poll(&mut now), Poll::Pending);
+    second.came.set(Some(Ok(2)));
+    assert_eq!(wait.as_mut().poll(&mut now), Poll::Ready(Ok((1, 2))));
+    let (first, second) = (Answer::default(), Answer::default());
+    let mut wait = pin!(both(first.wait(), second.wait()));
+    first.came.set(Some(Err("one")));
+    assert_eq!(wait.as_mut().poll(&mut now), Poll::Ready(Err("one")));
 }
 
 #[test]

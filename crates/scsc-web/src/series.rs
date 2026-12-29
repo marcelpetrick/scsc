@@ -156,10 +156,11 @@ fn reach(points: &[Point], w: &Window) -> Window {
 }
 
 /// Where the solid lines do not go: through the checks under load, and straight over breaks.
-/// Only for the eye: no number, limit or tooltip may come from here.
-pub fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Tie> {
+/// Only for the eye: no number, limit or tooltip may come from here. `lines` are those of the
+/// same window: to find the medians again would take as long as the first time.
+pub fn ties(points: &[Point], w: &Window, mode: Mode, gap: f64, lines: &[Vec<Stop>]) -> Vec<Tie> {
     if mode != Mode::Single {
-        return across(&lines(points, w, mode, gap));
+        return across(lines);
     }
     let wide = reach(points, w);
     let mut ties = Vec::new();
