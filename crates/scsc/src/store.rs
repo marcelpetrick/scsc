@@ -3,6 +3,7 @@
 //! The SQLite file.
 
 use std::fmt;
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1017,15 +1018,44 @@ fn connect_to_read(path: &Path) -> Result<(Connection, i64)> {
         Ok((conn, version))
     };
     match open(path, OpenFlags::empty()) {
-        // There is no write-ahead log, and the folder does not allow a new one. So the file
-        // holds everything, and SQLite reads it when told that nobody changes it meanwhile.
+        // SQLite reads it when told that nobody changes it meanwhile.
         Err(StoreError::Sqlite { error, .. })
-            if error.sqlite_extended_error_code() == Some(ffi::SQLITE_READONLY_DIRECTORY) =>
+            if is_whole(&error, log_exists(path), || write_refusal(path)) =>
         {
             open(&unchanging(path), OpenFlags::SQLITE_OPEN_URI)
         }
         opened => opened,
     }
+}
+
+/// True when the file holds everything although SQLite cannot read it: there is no write-ahead
+/// log, and the folder or the mount does not allow a new one. About a folder SQLite says exactly
+/// that, about a mount only that it cannot open something. `refusal` tries to open the file for
+/// writing, and is asked last: closing a file that this program has open elsewhere would free the
+/// locks on it.
+fn is_whole(
+    error: &rusqlite::Error,
+    log_exists: bool,
+    refusal: impl FnOnce() -> Option<ErrorKind>,
+) -> bool {
+    error.sqlite_extended_error_code() == Some(ffi::SQLITE_READONLY_DIRECTORY)
+        || error.sqlite_error_code() == Some(ErrorCode::CannotOpen)
+            && !log_exists
+            && refusal() == Some(ErrorKind::ReadOnlyFilesystem)
+}
+
+/// Also true for an empty log, which a collector may hold through another mount, and when it
+/// cannot be seen. The log lies beside the real file, not beside a link.
+fn log_exists(path: &Path) -> bool {
+    path.canonicalize()
+        .and_then(|real| beside(&real, "-wal").try_exists())
+        .unwrap_or(true)
+}
+
+/// Why the file cannot be opened for writing; `None` when it can. Nothing is written.
+fn write_refusal(path: &Path) -> Option<ErrorKind> {
+    let opened = std::fs::File::options().append(true).open(path);
+    opened.err().map(|e| e.kind())
 }
 
 /// The address of a file that nobody changes. Every byte is written as a number, because some
@@ -2532,6 +2562,54 @@ mod tests {
         let count = Db::open_read_only(&path).map(|db| db.unwrap().info().unwrap().count);
         rights(0o700);
         assert_eq!(count.unwrap(), 1);
+    }
+
+    #[test]
+    fn only_a_file_that_can_have_no_log_is_whole() {
+        let error = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+        let whole = |code, log, refusal| is_whole(&error(code), log, || refusal);
+        let read_only = Some(ErrorKind::ReadOnlyFilesystem);
+        assert!(whole(ffi::SQLITE_CANTOPEN, false, read_only));
+        // SQLite may say more exactly what it cannot open.
+        assert!(whole(ffi::SQLITE_CANTOPEN_FULLPATH, false, read_only));
+        assert!(!whole(ffi::SQLITE_IOERR, false, read_only));
+        assert!(whole(ffi::SQLITE_READONLY_DIRECTORY, false, None));
+        assert!(!whole(ffi::SQLITE_CANTOPEN, true, read_only));
+        let denied = Some(ErrorKind::PermissionDenied);
+        assert!(!whole(ffi::SQLITE_CANTOPEN, false, denied));
+        assert!(!whole(ffi::SQLITE_CANTOPEN, false, None));
+        // A file with a log may be open in this program: hands off.
+        let untouched = || unreachable!("opened for writing");
+        assert!(!is_whole(&error(ffi::SQLITE_CANTOPEN), true, untouched));
+    }
+
+    #[test]
+    fn a_log_is_found_beside_the_real_file_even_when_it_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.db");
+        let link = dir.path().join("link.db");
+        std::fs::write(&real, "data").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(beside(&link, "-wal"), "of another file").unwrap();
+        assert!(!log_exists(&real) && !log_exists(&link));
+        std::fs::write(beside(&real, "-wal"), "").unwrap();
+        assert!(log_exists(&real) && log_exists(&link));
+        assert!(log_exists(&dir.path().join("none.db")), "not known");
+    }
+
+    #[test]
+    fn asking_for_write_access_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        assert_eq!(write_refusal(&path), Some(ErrorKind::NotFound));
+        assert!(!path.exists());
+        std::fs::write(&path, "data").unwrap();
+        let changed = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = changed();
+        assert_eq!(write_refusal(&path), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        assert_eq!(changed(), before);
+        assert_eq!(write_refusal(dir.path()), Some(ErrorKind::IsADirectory));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 //! The program from the outside.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
@@ -203,6 +203,84 @@ fn status_in_a_folder_without_write_permission_shows_all_data() {
         // Neither that it runs nor that it is stopped.
         assert!(!told.contains("The collector is"), "{told}");
         assert!(!told.contains("scsc run --serve  ") && told.contains("scsc serve --open"));
+    }
+}
+
+const READ_ONLY: &str = "SCSC_TEST_READ_ONLY";
+const IS_READ_ONLY: &str = "the mount is read-only";
+
+/// Not a test by itself: the next test runs it where it may mount, and gives the folder.
+#[test]
+fn reader_on_a_read_only_mount() {
+    let Some(folder) = std::env::var_os(READ_ONLY) else {
+        return;
+    };
+    let folder = Path::new(&folder);
+    let mount = |options: &[&str]| {
+        let done = Command::new("mount").args(options).arg(folder).status();
+        done.is_ok_and(|status| status.success())
+    };
+    let text_of = |name: &str| folder.join(name).to_str().unwrap().to_string();
+    let (db, logged) = (text_of("a.db"), text_of("logged.db"));
+    let bound = mount(&["--bind", folder.to_str().unwrap()]) && mount(&["-o", "remount,bind,ro"]);
+    let refused = std::fs::File::create(folder.join("new")).err();
+    if !bound || refused.map(|e| e.kind()) != Some(ErrorKind::ReadOnlyFilesystem) {
+        return;
+    }
+    println!("{IS_READ_ONLY}");
+
+    let out = output(&["status", "--db", &db]);
+    let (told, reason) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{told}{reason}");
+    assert!(told.contains("Checks:   1\n") && told.contains("Last check:"));
+    assert!(told.contains("not known whether the collector is running"));
+    assert!(reason.contains("a.db.lock: "), "{reason}");
+
+    let args = ["serve", "--port", "0", "--db", &db];
+    let (running, line, _rest) = Running::start(&args, "Dashboard: ");
+    let address = line.strip_prefix("Dashboard: http://").unwrap();
+    let mut stream = TcpStream::connect(address.trim_end_matches('/')).unwrap();
+    let request = "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert!(reply.contains("\"measurement_count\":1,"), "{reply}");
+    running.terminate("-TERM");
+
+    // Nothing can be stored, or checks may be missing: an error that names the file.
+    for (task, file) in [("once", &db), ("run", &db), ("status", &logged)] {
+        let out = output(&[task, "--db", file]);
+        let error = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{task}: {error}");
+        let named = error.matches(&format!("{file}: database error: ")).count();
+        assert_eq!(named, 1, "{task}: {error}");
+    }
+}
+
+#[test]
+fn a_database_on_a_read_only_mount_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap();
+    database_of_this_hour(&folder.join("a.db"));
+    database_of_this_hour(&folder.join("logged.db"));
+    std::fs::write(folder.join("logged.db-wal"), "").unwrap();
+    let out = Command::new("unshare")
+        .arg("-rm")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "reader_on_a_read_only_mount", "--nocapture"])
+        .env(READ_ONLY, &folder)
+        .output();
+    let (told, reason) = match &out {
+        Ok(out) => (text(&out.stdout), text(&out.stderr)),
+        Err(e) => (String::new(), e.to_string()),
+    };
+    if told.contains(IS_READ_ONLY) {
+        assert!(out.unwrap().status.success(), "{told}{reason}");
+    } else {
+        // Not with `eprintln`: the test program would hide it.
+        let line = format!("skipped, no read-only mount is allowed here: {reason}\n");
+        std::io::stderr().write_all(line.as_bytes()).unwrap();
     }
 }
 
