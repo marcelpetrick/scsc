@@ -219,6 +219,7 @@ mod tests {
         let there = bends(&points);
         points.reverse();
         let back = bends(&points);
+        assert_eq!((there.len(), back.len()), (3, 3));
         for (a, b) in there.iter().zip(back.iter().rev()) {
             assert!((a.c1.1 - b.c2.1).abs() < 1e-9 && (a.c2.1 - b.c1.1).abs() < 1e-9);
         }

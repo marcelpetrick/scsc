@@ -71,8 +71,9 @@ fn contrast(a: Rgb, b: Rgb) -> f64 {
     a.max(b) / a.min(b)
 }
 
-const LINES: [&str; 8] = [
-    "down", "up", "net", "isp", "gateway", "loaded", "other", "critical",
+/// "axis" too: with "Colour by server" the lines of the speeds have this colour.
+const LINES: [&str; 9] = [
+    "down", "up", "net", "isp", "gateway", "loaded", "other", "critical", "axis",
 ];
 const TEXTS: [&str; 4] = ["ink", "ink-2", "good-ink", "bad-ink"];
 

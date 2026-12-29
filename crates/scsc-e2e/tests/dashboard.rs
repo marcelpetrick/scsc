@@ -259,7 +259,9 @@ fn the_about_screen_names_the_program_and_its_page() {
     page.click("about-open");
     page.wait_visible("about", true);
     page.wait_text("about", "SCSC, simple continuous speed check");
+    page.wait_text("about", "SCSC measures all day long, so that you can see");
     page.wait_text("about", "Made by Marcel Petrick");
+    page.wait_text("about", "Free software under the GNU GPL v3 or later");
     let info = scsc.get("/api/info");
     let version = info["version"].as_str().expect("a version");
     assert_eq!(page.text("about-version"), format!("Version {version}"));
@@ -351,11 +353,11 @@ fn presets_wheel_drag_keys_and_buttons_change_the_time() {
 fn the_totals_ignore_the_filters_and_grow_with_new_data() {
     let scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
-    // Each later answer of the server has 20000 checks more, as if a lot had happened.
+    // From when the test says so, the answers of the server have more checks.
     page.before_load(
-        "let more = 0; const ask = window.fetch; window.fetch = async (...a) => { \
+        "window.more = 0; const ask = window.fetch; window.fetch = async (...a) => { \
          const r = await ask(...a); if (String(a[0]) !== '/api/info') return r; \
-         const d = await r.json(); d.totals.checks += more; more += 20000; \
+         const d = await r.json(); d.totals.checks += window.more; \
          return new Response(JSON.stringify(d)); };",
     );
     page.go();
@@ -389,6 +391,7 @@ fn the_totals_ignore_the_filters_and_grow_with_new_data() {
     assert_eq!(page.text("totals"), before);
 
     // The page looks once a minute. Its clock goes ahead, so that the test need not wait.
+    page.eval("window.more = 20000");
     page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
     page.wait_text(
         "totals",
@@ -757,24 +760,46 @@ fn dashes(page: &mut Page, canvas: &str) -> u64 {
 fn dashed_lines_connect_over_busy_times() {
     let scsc = Scsc::with_demo();
     let mut page = Page::open(&scsc.url());
-    // Counts what is really drawn with the pattern of these lines.
+    // Counts what is really drawn with the pattern of these lines. The every-minute values get
+    // a break in the middle: by chance the demo may have none in this week.
     page.before_load(
-        "window.dashed = 0; const draw = CanvasRenderingContext2D.prototype.stroke; \
-         CanvasRenderingContext2D.prototype.stroke = function (...a) { \
-         if (this.canvas.id === 'c-speed' && this.getLineDash().join() === '4,3') window.dashed++; \
-         return draw.apply(this, a); };",
+        "window.dashed = {}; const draw = CanvasRenderingContext2D.prototype.stroke; \
+         CanvasRenderingContext2D.prototype.stroke = function (...a) { const id = this.canvas.id; \
+         if (this.getLineDash().join() === '4,3') window.dashed[id] = (window.dashed[id] ?? 0) + 1; \
+         return draw.apply(this, a); }; \
+         const ask = window.fetch; window.fetch = async (...a) => { \
+         const r = await ask(...a); if (!String(a[0]).startsWith('/api/pulses')) return r; \
+         const d = await r.json(); const third = Math.floor(d.buckets.length / 3); \
+         d.buckets.splice(third, third); return new Response(JSON.stringify(d)); };",
     );
     page.go();
+    page.wait_pulses();
     let checks = scsc.checks();
     let busy = |m: &Measurement| m.under_load && m.download_mbps.is_some();
     assert!(checks.iter().any(busy), "the demo has busy times");
-    assert!(dashes(&mut page, "c-speed") > 0);
+    const CHARTS: [&str; 3] = ["c-speed", "c-pulse", "c-computer"];
+    for chart in CHARTS {
+        assert!(dashes(&mut page, chart) > 0, "{chart}");
+        page.wait(chart, &format!("window.dashed['{chart}'] > 0"));
+    }
     page.wait_visible("key-dashed", true);
-    page.wait("dashed lines are drawn", "window.dashed > 0");
+    // A sentence below the charts explains them, in both views that have such lines.
+    for (tab, chart) in [("tab-jitter", "c-path"), ("tab-overview", "c-waiting")] {
+        page.click(tab);
+        let explained = format!(
+            "(() => {{ const end = document.getElementById('{chart}').getBoundingClientRect().bottom; \
+             return [...document.querySelectorAll('p.hint')].some(p => p.offsetParent !== null \
+             && p.getBoundingClientRect().top >= end && p.textContent.includes( \
+             'A thin dashed line only connects the values before and after')); }})()"
+        );
+        page.wait(&format!("the sentence below {chart}"), &explained);
+    }
     // Colour means the server then.
     page.choose("color-by", "Download servers");
     page.wait_visible("key-dashed", false);
-    assert_eq!(dashes(&mut page, "c-speed"), 0);
+    for chart in CHARTS {
+        assert_eq!(dashes(&mut page, chart), 0, "{chart}");
+    }
     page.choose("color-by", "Off");
     page.wait_visible("key-dashed", true);
     assert!(dashes(&mut page, "c-speed") > 0);
@@ -1030,6 +1055,40 @@ fn a_refresh_does_not_move_the_page() {
         assert_eq!(page.eval("window.scrollY"), before, "focus: {column}");
         assert_eq!(page.eval(focused), column, "the focus stays");
     }
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn the_first_load_asks_side_by_side_and_shows_the_error_of_the_first_answer() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    // The first answer about the file is an error, and it comes only after the checks were
+    // asked for. That second request fails later still, when nobody needs it any more.
+    page.before_load(
+        "window.asked = []; const ask = window.fetch; \
+         const pause = ms => new Promise(r => setTimeout(r, ms)); \
+         window.fetch = async (...a) => { const url = String(a[0]); \
+         const again = window.asked.includes(url); window.asked.push(url); \
+         if (url === '/api/info' && !again) { \
+         while (!window.asked.includes('/api/measurements')) await pause(10); \
+         return new Response('', {status: 500}); } \
+         if (url === '/api/info' && !window.seen) window.seen = document.getElementById('state-error').textContent; \
+         if (url === '/api/measurements' && !again) { await pause(300); throw new TypeError('gone'); } \
+         return ask(...a); };",
+    );
+    // The page tries again by itself, and then it is ready.
+    page.go();
+    let seen = page.eval("window.seen");
+    let seen = seen.as_str().expect("the text of the error");
+    assert!(seen.contains("error 500 for /api/info"), "{seen}");
+    assert!(!page.visible("state-error") && !page.visible("offline"));
+    // Later it asks only for what is new.
+    page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
+    let new = "window.asked.some(url => url.startsWith('/api/measurements?from='))";
+    page.wait("a request for new checks", new);
+    let all = "window.asked.filter(url => url === '/api/measurements').length";
+    assert_eq!(page.eval(all), 2);
     page.assert_clean();
 }
 
