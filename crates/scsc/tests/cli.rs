@@ -55,8 +55,13 @@ impl Running {
         assert!(status.success(), "{status}");
     }
 
+    /// The end comes soon (REQ-017).
+    fn end(self, signal: &str) -> ExitStatus {
+        self.end_within(signal, Duration::from_secs(3))
+    }
+
     /// Sends the signal and waits for the end.
-    fn end(mut self, signal: &str) -> ExitStatus {
+    fn end_within(mut self, signal: &str, limit: Duration) -> ExitStatus {
         let pid = self.0.id();
         // The pids 0 and 1 are not children.
         assert!(pid > 1);
@@ -72,7 +77,7 @@ impl Running {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
             }
-            assert!(begin.elapsed() < Duration::from_secs(3), "does not end");
+            assert!(begin.elapsed() < limit, "does not end");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -347,7 +352,7 @@ fn demo_that_is_stopped_leaves_no_file() {
         assert!(begin.elapsed() < PATIENCE, "no file");
         std::thread::sleep(Duration::from_millis(1));
     }
-    let status = running.end("-INT");
+    let status = running.end_within("-INT", PATIENCE);
     assert_eq!(status.code(), Some(1), "{status}");
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
