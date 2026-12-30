@@ -88,18 +88,29 @@ pub fn nearest<'a>(p: &'a ApiPulses, t: f64, w: &Window) -> Option<&'a PulseBuck
         .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
+/// Times of the crosses for lost pings, always inside of the window.
+pub fn lost_spots(p: &ApiPulses, w: &Window) -> Vec<f64> {
+    let lost = p.buckets.iter().filter(|b| b.internet.lost > 0);
+    lost.filter(|b| in_sight(b, p.bucket_ms, w))
+        .map(|b| spot(b, p.bucket_ms, w))
+        .collect()
+}
+
 /// Shaded span of an outage: half a minute more on each side, as in its length.
 pub fn outage_span(o: &Outage) -> (f64, f64) {
     let half = MINUTE as f64 / 2.0;
     (o.first_lost_ms as f64 - half, o.last_lost_ms as f64 + half)
 }
 
-/// The outage at a time. `slack` makes very short ones easier to hit.
+/// The outage at a time, or else the closest one. `slack` makes very short ones easier to hit.
 pub fn outage_at(outages: &[Outage], t: f64, slack: f64) -> Option<&Outage> {
-    outages.iter().find(|o| {
+    // Zero inside of the outage.
+    let distance = |o: &Outage| {
         let (from, to) = outage_span(o);
-        t >= from - slack && t <= to + slack
-    })
+        (from - t).max(t - to).max(0.0)
+    };
+    let near = outages.iter().filter(|o| distance(o) <= slack);
+    near.min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 /// What to ask the server for: the visible part and some more, so that a short move does not
@@ -109,4 +120,60 @@ pub fn wanted(view: &Window, bounds: &Window) -> (i64, i64) {
     let from = (view.from - more).max(bounds.from);
     let to = (view.to + more).min(bounds.to);
     (from.floor() as i64, to.ceil() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(minute: f64) -> f64 {
+        minute * MINUTE as f64
+    }
+
+    // REQ-011
+    #[test]
+    fn the_outage_below_the_pointer_wins_over_one_close_by() {
+        let outage = |first: i64, last: i64| Outage {
+            first_lost_ms: first * MINUTE,
+            last_lost_ms: last * MINUTE,
+            lost_pings: 3,
+            gateway_lost: None,
+        };
+        let list = [outage(0, 2), outage(6, 30), outage(40, 41)];
+        let found = |minute: f64, slack: f64| {
+            outage_at(&list, at(minute), at(slack)).map(|o| o.first_lost_ms / MINUTE)
+        };
+        assert_eq!(found(8.0, 7.6), Some(6), "inside of the second one");
+        assert_eq!(found(1.0, 7.6), Some(0));
+        assert_eq!(found(5.0, 7.6), Some(6), "closer to the second one");
+        assert_eq!(found(3.0, 7.6), Some(0));
+        assert_eq!(found(38.0, 50.0), Some(40));
+        assert_eq!(found(35.0, 1.0), None);
+    }
+
+    // REQ-012
+    #[test]
+    fn a_newly_lost_ping_has_its_cross_inside_of_the_window() {
+        let bucket = |minute: i64, lost: u32| PulseBucket {
+            start_ms: minute * MINUTE,
+            gateway: PulseStats::default(),
+            isp_hop: PulseStats::default(),
+            internet: PulseStats {
+                sent: 1,
+                lost,
+                ..PulseStats::default()
+            },
+            computer: ComputerStats::default(),
+        };
+        let pulses = ApiPulses {
+            bucket_ms: MINUTE,
+            buckets: vec![bucket(0, 1), bucket(5, 1), bucket(6, 0), bucket(12, 1)],
+            outages: Vec::new(),
+            jitter: Vec::new(),
+            watched_ms: 0,
+        };
+        // The newest minute has begun 20 seconds ago, so its middle is still to come.
+        let now = Window::new(at(2.0), at(12.0) + 20_000.0);
+        assert_eq!(lost_spots(&pulses, &now), [at(5.5), now.to]);
+    }
 }

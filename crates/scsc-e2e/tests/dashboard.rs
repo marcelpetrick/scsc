@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use scsc_core::{ConnType, Measurement};
+use scsc_core::{ConnType, Measurement, Status};
 use scsc_e2e::{Page, Scsc, Span};
 
 const HOUR: i64 = 3_600_000;
@@ -529,6 +529,53 @@ fn the_jitter_view_names_the_built_in_causes() {
     // The line of the internet runs over the one of the provider, and both must be seen.
     let seen = page.pixels("c-path", "isp");
     assert!(seen > 200, "the line of the provider: {seen}");
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn a_failed_check_has_a_mark_and_is_named_in_its_row() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    // Counts the squares in the last drawing of the speed chart.
+    page.before_load(
+        "window.squares = 0; const c = CanvasRenderingContext2D.prototype; \
+         const [clear, fill] = [c.clearRect, c.fillRect]; \
+         c.clearRect = function (...a) { \
+         if (this.canvas.id === 'c-speed') window.squares = 0; return clear.apply(this, a); }; \
+         c.fillRect = function (...a) { \
+         if (this.canvas.id === 'c-speed' && a[2] === 8 && a[3] === 8) window.squares++; \
+         return fill.apply(this, a); };",
+    );
+    page.go();
+    let checks = scsc.checks();
+    let number = |status: Status| checks.iter().filter(|m| m.status == status).count();
+    let failed = number(Status::Failed);
+    assert!(failed > 0, "the demo has failed checks");
+    page.click("range-all");
+    page.wait_watched(60);
+    page.click("more");
+    page.choose("f-status", "Failed");
+    wait_count(&mut page, failed);
+    page.wait_visible("key-failed", true);
+    page.wait_text("key-failed", "check failed");
+    page.wait("a square for each", &format!("window.squares === {failed}"));
+
+    let rows = "[...document.querySelectorAll('[data-testid=row]')]";
+    let named = "r.cells[0].textContent.includes('\u{25a0} failed')";
+    page.click("tab-checks");
+    page.wait(
+        "each row",
+        &format!("{rows}.length > 0 && {rows}.every(r => {named})"),
+    );
+    page.choose("f-status", "Complete");
+    wait_count(&mut page, number(Status::Ok));
+    page.wait(
+        "no row",
+        &format!("{rows}.length > 0 && !{rows}.some(r => {named})"),
+    );
+    page.click("tab-overview");
+    page.wait("no square", "window.squares === 0");
     page.assert_clean();
 }
 

@@ -271,7 +271,7 @@ impl App {
                 (metric, points(&checks, metric, judged))
             })
             .collect();
-        let gap = max_gap(checks.iter().map(|m| m.started_at_ms as f64));
+        let gap = max_gap(&self.shown);
         self.series = series;
         self.gap = gap;
         self.summaries = [Some(down), Some(up)];

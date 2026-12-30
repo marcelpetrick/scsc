@@ -3,8 +3,8 @@
 
 use std::ops::Range;
 
-use scsc_core::Measurement;
 use scsc_core::analysis::{Metric, bucket_width_ms, median, time_buckets};
+use scsc_core::{Measurement, Status};
 
 use crate::time::HOUR;
 use crate::view::Window;
@@ -35,11 +35,14 @@ pub fn points(
 }
 
 /// Longest time between two checks that a line may cross. Checks come at a random minute of
-/// each hour, so up to two hours are normal; other intervals are learned from the data.
-pub fn max_gap(times: impl Iterator<Item = f64>) -> f64 {
-    let times: Vec<f64> = times.collect();
-    let usual = median(times.windows(2).map(|p| p[1] - p[0])).unwrap_or(0.0);
-    (usual * 2.5).max(2.5 * HOUR as f64)
+/// each hour, so up to two hours are normal. `shown`: positions of the drawn checks in the list
+/// of all. The limit grows with the number of checks that a filter usually leaves out between
+/// two of them. Learned from the times it would also grow with the holes, and hide them when the
+/// computer is off most of the time.
+pub fn max_gap(shown: &[usize]) -> f64 {
+    let steps = shown.windows(2).map(|p| p[1] as f64 - p[0] as f64);
+    let usual = median(steps).unwrap_or(1.0);
+    usual * 2.5 * HOUR as f64
 }
 
 /// Adds a point to the last line or starts a new one after a long gap.
@@ -166,6 +169,41 @@ pub fn lone(line: &[Stop], w: &Window) -> Option<(f64, f64)> {
 pub fn slow_spots(lines: &[Vec<Stop>], w: &Window) -> Vec<(f64, f64)> {
     let slow = lines.iter().flatten().filter(|s| s.slow);
     slow.filter_map(|s| s.spot(w)).collect()
+}
+
+/// Times of the marks for groups whose value or band goes above the axis, always inside of the
+/// window. Single checks have dots, which show it themselves. Of groups in the same piece of
+/// time of this length only the first has a mark; the pieces do not move with the window.
+pub fn above_spots(lines: &[Vec<Stop>], w: &Window, top: f64, apart: f64) -> Vec<f64> {
+    let above = lines.iter().flatten().filter(|s| s.half > 0.0);
+    let mut spots: Vec<(f64, f64)> = above
+        .filter(|s| s.high > top)
+        .filter_map(|s| Some(((s.t / apart).floor(), s.spot(w)?.0)))
+        .collect();
+    spots.dedup_by_key(|(piece, _)| *piece);
+    spots.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Times of the marks for failed checks. They have no value, so nothing else shows them. In
+/// groups there is one mark for all of a group, at its middle or at the edge of the window.
+pub fn failed_spots(checks: &[&Measurement], w: &Window, mode: Mode) -> Vec<f64> {
+    let failed = checks.iter().filter(|m| m.status == Status::Failed);
+    let mut spots: Vec<f64> = failed
+        .map(|m| m.started_at_ms)
+        .filter(|t| w.contains(*t as f64))
+        .map(|t| match mode {
+            Mode::Single => t as f64,
+            Mode::Buckets {
+                width_ms,
+                offset_ms,
+            } => {
+                let (from, to) = bucket_at(t, width_ms, offset_ms);
+                ((from + to) as f64 / 2.0).clamp(w.from, w.to)
+            }
+        })
+        .collect();
+    spots.dedup();
+    spots
 }
 
 /// Two places with time and value that a dashed line connects.
@@ -314,4 +352,141 @@ pub fn lines(points: &[Point], w: &Window, mode: Mode, gap: f64) -> Vec<Vec<Stop
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::check;
+
+    /// 2024-01-01 00:00 UTC.
+    const START: i64 = 1_704_067_200_000;
+
+    /// Checks at these hours, each with a value.
+    fn at_hours(hours: &[i64]) -> Vec<Measurement> {
+        let one = |h: &i64| check(*h, START + h * HOUR, Some(90.0));
+        hours.iter().map(one).collect()
+    }
+
+    // REQ-026
+    #[test]
+    fn long_holes_are_dashed_also_when_most_hours_have_no_check() {
+        // Five checks in 23 hours: the computer was off most of the time.
+        let checks = at_hours(&[0, 1, 9, 16, 23]);
+        let all: Vec<&Measurement> = checks.iter().collect();
+        let p = points(&all, Metric::Download, |_| None);
+        let gap = max_gap(&[0, 1, 2, 3, 4]);
+        let w = Window::new(p[0].t, p[4].t);
+        let solid = lines(&p, &w, Mode::Single, gap);
+        assert_eq!(
+            solid.iter().map(Vec::len).collect::<Vec<_>>(),
+            [2, 1, 1, 1],
+            "only the first two checks are an hour apart"
+        );
+        let hour = |(t, _): (f64, f64)| (t as i64 - START) / HOUR;
+        let dashed: Vec<[i64; 2]> = ties(&p, &w, Mode::Single, gap, &solid)
+            .iter()
+            .map(|tie| tie.map(hour))
+            .collect();
+        assert_eq!(dashed, [[1, 9], [9, 16], [16, 23]]);
+    }
+
+    // REQ-026
+    #[test]
+    fn checks_of_two_hours_in_a_row_have_a_solid_line() {
+        // The first minute of one hour and the last of the next.
+        let times = [0.0, 2.0 * HOUR as f64 - 1.0];
+        assert!(times[1] - times[0] <= max_gap(&[0, 1]));
+    }
+
+    // REQ-026
+    #[test]
+    fn the_gap_grows_only_with_the_checks_that_a_filter_leaves_out() {
+        let hours = |shown: &[usize]| max_gap(shown) / HOUR as f64;
+        assert_eq!(hours(&[]), 2.5);
+        assert_eq!(hours(&[7]), 2.5);
+        assert_eq!(hours(&[40, 41, 42, 43]), 2.5, "only another time is chosen");
+        assert_eq!(
+            hours(&[0, 1, 3, 4, 5]),
+            2.5,
+            "a filter hides a single check"
+        );
+        assert_eq!(hours(&[0, 4, 8, 13]), 10.0, "one server of four");
+    }
+
+    // REQ-012
+    #[test]
+    fn a_group_above_the_axis_has_a_mark_inside_of_the_window() {
+        let stop = |minute: f64, v: f64, high: f64| Stop {
+            t: minute,
+            v,
+            low: v,
+            high,
+            slow: false,
+            half: 0.5,
+        };
+        let w = Window {
+            from: 10.0,
+            to: 20.0,
+        };
+        let line = [vec![
+            stop(5.5, 300.0, 300.0),
+            stop(9.8, 300.0, 300.0),
+            stop(11.5, 10.0, 15.0),
+            stop(12.5, 10.0, 16.0),
+            stop(13.5, 300.0, 300.0),
+            stop(20.2, 300.0, 300.0),
+        ]];
+        let spots = |apart| above_spots(&line, &w, 15.0, apart);
+        assert_eq!(
+            spots(1.0),
+            [10.0, 12.5, 13.5, 20.0],
+            "at the axis is not above"
+        );
+        // Many minutes in a row would be one thick bar.
+        assert_eq!(spots(5.0), [10.0, 12.5, 20.0], "one mark for each place");
+        // A single check has a dot, and the dot has the mark.
+        let single = Stop {
+            half: 0.0,
+            ..line[0][4]
+        };
+        assert!(above_spots(&[vec![single]], &w, 15.0, 1.0).is_empty());
+    }
+
+    // REQ-012
+    #[test]
+    fn a_failed_check_has_a_mark_and_one_with_a_missing_value_has_none() {
+        let mut checks = at_hours(&[0, 1, 2, 3, 30]);
+        for i in [1, 4] {
+            checks[i].status = Status::Failed;
+            checks[i].download_mbps = None;
+        }
+        // Also when the computer was busy: the reason does not matter.
+        checks[1].under_load = true;
+        checks[2].status = Status::Partial;
+        checks[2].download_mbps = None;
+        let all: Vec<&Measurement> = checks.iter().collect();
+        let hour = |h: i64| (START + h * HOUR) as f64;
+        let w = Window::new(hour(0), hour(24));
+        assert_eq!(failed_spots(&all, &w, Mode::Single), [hour(1)]);
+        assert!(failed_spots(&[], &w, Mode::Single).is_empty());
+    }
+
+    // REQ-012
+    #[test]
+    fn failed_checks_of_one_group_share_a_mark_inside_of_the_window() {
+        let mut checks = at_hours(&[1, 2, 5, 7, 13]);
+        for i in [0, 1, 3, 4] {
+            checks[i].status = Status::Failed;
+        }
+        let all: Vec<&Measurement> = checks.iter().collect();
+        let hour = |h: i64| (START + h * HOUR) as f64;
+        let groups = Mode::Buckets {
+            width_ms: 6 * HOUR,
+            offset_ms: 0,
+        };
+        // The middle of the newest group, at 15, is still to come.
+        let w = Window::new(hour(0), hour(14));
+        assert_eq!(failed_spots(&all, &w, groups), [hour(3), hour(9), hour(14)]);
+    }
 }

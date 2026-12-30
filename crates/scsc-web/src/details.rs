@@ -2,7 +2,7 @@
 //! Texts for tooltips and for the details of one check.
 
 use scsc_core::analysis::{Band, Metric, Path, Settings, Spread, outage_length_ms};
-use scsc_core::{Level, Measurement, Outage, PulseBucket, PulseStats};
+use scsc_core::{Level, Measurement, Outage, PulseBucket, PulseStats, Status};
 
 use crate::format::{duration, number, value};
 use crate::table::connection;
@@ -106,6 +106,11 @@ pub fn bucket_tip(checks: &[&Measurement], from: i64, to: i64, off: Offset) -> T
     let mut notes = vec![format!("Median (10 % to 90 %) of {calm} checks")];
     if busy > 0 {
         notes.push(format!("{busy} more while the computer was busy"));
+    }
+    match checks.iter().filter(|m| m.status == Status::Failed).count() {
+        0 => {}
+        1 => notes.push("1 check failed".into()),
+        n => notes.push(format!("{n} checks failed")),
     }
     notes.push("Zoom in to see single checks".into());
     Tip {
@@ -470,6 +475,23 @@ mod tests {
                 ],
             }
         );
+    }
+
+    // REQ-012
+    #[test]
+    fn the_tooltip_of_a_group_counts_its_failed_checks() {
+        let mut checks = [1, 2, 3, 4].map(|id| check(id, id * 3_600_000, Some(50.0)));
+        let notes = |checks: &[Measurement]| {
+            let all: Vec<&Measurement> = checks.iter().collect();
+            bucket_tip(&all, 0, 86_400_000, &|_| 0).notes
+        };
+        assert!(!notes(&checks).iter().any(|n| n.contains("failed")));
+        checks[1].status = Status::Failed;
+        checks[1].download_mbps = None;
+        assert!(notes(&checks).contains(&"1 check failed".to_string()));
+        checks[2].status = Status::Failed;
+        checks[2].under_load = true;
+        assert!(notes(&checks).contains(&"2 checks failed".to_string()));
     }
 
     #[test]

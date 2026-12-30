@@ -271,7 +271,7 @@ fn series(values: &[(i64, Option<f64>)]) -> Vec<Point> {
 fn lines_stop_at_missing_checks_and_values() {
     let v = Some(90.0);
     let p = series(&[(0, v), (1, v), (2, None), (3, v), (4, v), (9, v), (10, v)]);
-    let gap = max_gap(p.iter().map(|p| p.t));
+    let gap = max_gap(&[0, 1, 2, 3, 4, 5, 6]);
     let s = line_segments(&p, gap);
     assert_eq!(s.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 2]);
 }

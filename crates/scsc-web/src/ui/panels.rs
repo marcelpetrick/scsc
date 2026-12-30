@@ -729,6 +729,10 @@ fn table_row(app: &App, m: &Measurement) -> HtmlElement {
     if m.under_load {
         add(&time, &make("span", "muted", " \u{25cb} busy"));
     }
+    if m.status == Status::Failed {
+        let failed = format!(" \u{25a0} {}", text::status(m.status).to_lowercase());
+        add(&time, &make("span", "muted", &failed));
+    }
     add(&row, &time);
     let slow = |phase| {
         if app.is_slow(m, phase) {

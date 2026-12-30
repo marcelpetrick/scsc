@@ -20,8 +20,8 @@ use crate::pulses;
 use crate::scale::{Tick, axis_limit, nice_axis, time_ticks};
 use crate::series::visible;
 use crate::series::{
-    Mode, Point, Stop, Tie, across, bucket_at, count_visible, extend_line, heights, lines, lone,
-    mode, nearest, slow_spots, ties,
+    Mode, Point, Stop, Tie, above_spots, across, bucket_at, count_visible, extend_line,
+    failed_spots, heights, lines, lone, mode, nearest, slow_spots, ties,
 };
 use crate::state::Theme;
 use crate::time;
@@ -379,6 +379,13 @@ impl<'a> Plot<'a> {
         self.ctx.fill();
     }
 
+    /// Small square below the marks at the top edge: a failed check. It has no value, and at the
+    /// bottom it would look like a speed of zero.
+    fn failed_mark(&self, x: f64) {
+        self.fill("ink-2");
+        self.ctx.fill_rect(x - 4.0, TOP + 9.0, 8.0, 8.0);
+    }
+
     fn cross(&self, x: f64, y: f64) {
         self.stroke("critical", 2.0);
         self.segment((x - 3.5, y - 3.5), (x + 3.5, y + 3.5));
@@ -435,6 +442,15 @@ impl<'a> Plot<'a> {
                 for dot in s.lines.iter().filter_map(|line| lone(line, w)) {
                     let (x, y) = lowered(self.place(dot, w, top), TOP);
                     self.mark(x, y, DOT, s.color, false);
+                }
+            }
+        });
+        // As wide as a mark, so that they do not melt into one bar.
+        let apart = w.span() / self.w * 8.0;
+        self.clipped(6.0, 6.0, || {
+            for s in all {
+                for t in above_spots(&s.lines, w, top, apart) {
+                    self.above_mark(self.x(w.x_of(t, 1.0)), s.color);
                 }
             }
         });
@@ -608,6 +624,11 @@ fn checks_chart(app: &App, colors: &Colors, chart: &Chart) -> Option<Tip> {
             }
             if phase.is_some() {
                 slow_buckets(app, &plot, segments, top);
+            }
+        }
+        if speed {
+            for t in failed_spots(&app.checks(), view, mode) {
+                plot.failed_mark(plot.x(view.x_of(t, 1.0)));
             }
         }
     });
@@ -920,9 +941,9 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
         plot.ctx.set_global_alpha(1.0);
     });
     plot.series(&series, view, top);
-    plot.clipped(0.0, 0.0, || {
-        for b in pulses.buckets.iter().filter(|b| b.internet.lost > 0) {
-            plot.cross(x(pulses::middle(b, pulses.bucket_ms)), TOP + 5.0);
+    plot.clipped(6.0, 6.0, || {
+        for t in pulses::lost_spots(pulses, view) {
+            plot.cross(x(t), TOP + 5.0);
         }
     });
     plot.selection(app);
@@ -963,6 +984,11 @@ fn overview(app: &App, colors: &Colors) {
     let y = |v: f64| floor - 4.0 - (v / top) * (floor - 10.0);
     let x = |t: f64| plot.x(bounds.x_of(t, 1.0));
     for line in &segments {
+        // Between two long breaks a check stands alone, and a line of one place is invisible.
+        if let Some((t, v)) = lone(line, bounds) {
+            let (x, y) = lowered((x(t), y(v)), y(top));
+            plot.mark(x, y, DOT, "down", false);
+        }
         let line: Vec<Place> = line.iter().map(|s| (x(s.t), y(s.v))).collect();
         if colors.neon {
             plot.area(&line, y(top), "down", floor);
