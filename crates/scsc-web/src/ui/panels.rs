@@ -831,6 +831,12 @@ pub fn open_dialog(id: &str) {
     }
 }
 
+pub fn close_dialog(id: &str) {
+    if let Some(dialog) = by_id::<HtmlDialogElement>(id).filter(|d| d.open()) {
+        dialog.close();
+    }
+}
+
 /// One box for each known connection.
 fn contract_choices(app: &App) {
     let known = connections(&app.all.iter().collect::<Vec<_>>());

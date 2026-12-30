@@ -943,7 +943,8 @@ fn pulse_chart(app: &App, colors: &Colors) -> Option<Tip> {
     plot.series(&series, view, top);
     plot.clipped(6.0, 6.0, || {
         for t in pulses::lost_spots(pulses, view) {
-            plot.cross(x(t), TOP + 5.0);
+            // Below the marks at the top edge.
+            plot.cross(x(t), TOP + 13.0);
         }
     });
     plot.selection(app);

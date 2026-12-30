@@ -57,7 +57,7 @@ fn page() {
         });
     }
     let resized = Closure::<dyn FnMut()>::new(|| {
-        with(App::redraw);
+        with(App::resized);
     });
     if let Ok(observer) = ResizeObserver::new(resized.as_ref().unchecked_ref()) {
         for id in chart_ids().chain([OVERVIEW, "d-speed", "d-pings"]) {
@@ -69,7 +69,7 @@ fn page() {
     resized.forget();
     // Another zoom level or screen changes the pixel ratio without a new size.
     on(&dom::window(), "resize", |_: Event| {
-        with(App::redraw);
+        with(App::resized);
     });
     // The browser tells only the other tabs, never the one that stored something.
     on(&dom::window(), "storage", |_: Event| {
@@ -215,10 +215,15 @@ fn time_axis() {
     };
     for group in (0..groups.length()).filter_map(|i| groups.item(i)) {
         on(&group, "keydown", chart_key);
-        // Later, because the focus can also move while the state is in use.
-        on(&group, "focusout", |_: Event| {
-            dom::later(0, || {
-                with(hide_key_tip);
+        // Later, because the focus can also move while the state is in use. By then a key can
+        // have shown a new tooltip, if the focus came back from a control inside of the group.
+        let own: Element = group.clone().unchecked_into();
+        on(&group, "focusout", move |_: Event| {
+            let own = own.clone();
+            dom::later(0, move || {
+                if dom::document().active_element().as_ref() != Some(&own) {
+                    with(hide_key_tip);
+                }
             });
         });
     }

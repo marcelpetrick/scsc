@@ -58,12 +58,15 @@ async fn load(last: Option<i64>, first_time: bool) -> Result<(), String> {
         (info.await?, new.await?)
     };
     let reload = with(|app| {
-        let (known, old) = (std::mem::take(&mut app.all), app.info.as_ref());
-        if another_file(old, &info) {
+        let known = std::mem::take(&mut app.all);
+        if another_file(app.info.as_ref(), &info) {
             // The time of that answer says nothing about the new file.
             app.last_answer = None;
+            app.forget_pulses();
+            // The browser reports the closing later, outside of this borrow.
+            panels::close_dialog("details");
         }
-        let (all, reload) = take_in(known, old, &info, new.measurements);
+        let (all, reload) = take_in(known, app.info.as_ref(), &info, new.measurements);
         accept(app, all, first_time);
         app.info = Some(info);
         reload

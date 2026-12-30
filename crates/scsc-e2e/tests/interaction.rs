@@ -88,8 +88,14 @@ fn the_tooltip_of_the_keyboard_moves_with_its_check_and_goes_with_the_focus() {
 
     page.focus("color-by");
     page.wait_visible("tip", false);
-    page.focus("charts");
-    page.press("ArrowLeft", true);
+    // A key that comes at once after the focus: the old tooltip goes, the new one stays.
+    page.eval(
+        "(() => { const charts = document.querySelector('[data-testid=charts]'); charts.focus(); \
+         charts.dispatchEvent(new KeyboardEvent('keydown', \
+         {key: 'ArrowLeft', shiftKey: true, bubbles: true})); \
+         return new Promise(r => setTimeout(() => r(1), 50)); })()",
+    );
+    page.frame();
     page.wait_visible("tip", true);
     page.eval("window.scrollBy(0, 200)");
     page.wait_visible("tip", false);

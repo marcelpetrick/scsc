@@ -307,16 +307,27 @@ impl App {
         self.hover = None;
         self.recompute(new_time);
         if new_time {
-            // They belong to the time before, also those that are still on their way.
-            self.range_pulses = None;
-            self.view_pulses = None;
-            self.pulse_turn += 1;
+            self.forget_pulses();
         }
         panels::render(self);
         if new_time {
             net::load_range_pulses(self);
             net::load_view_pulses_soon(self);
         }
+    }
+
+    /// They belong to another time or file, also those that are still on their way.
+    pub fn forget_pulses(&mut self) {
+        self.range_pulses = None;
+        self.view_pulses = None;
+        self.range_turn += 1;
+        self.pulse_turn += 1;
+    }
+
+    /// The charts have another size: the tooltip of the keyboard goes along with its check.
+    pub fn resized(&mut self) {
+        self.move_view(self.view);
+        self.redraw();
     }
 
     pub fn set_view(&mut self, view: Window) {

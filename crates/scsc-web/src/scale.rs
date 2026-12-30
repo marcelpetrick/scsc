@@ -122,7 +122,8 @@ fn even_ticks(w: &Window, step: i64, off: Offset) -> Vec<Tick> {
             label: label(local, t),
         })
         .collect();
-    // Times that the clocks skip lie on the first one after them. The first label stays.
+    // Times that the clocks skip lie on later ones. The first label of each place stays.
+    ticks.sort_by(|a, b| a.t.total_cmp(&b.t));
     ticks.dedup_by_key(|tick| tick.t);
     ticks
 }
@@ -185,6 +186,10 @@ mod tests {
             labels.collect::<Vec<_>>(),
             ["22:00", "23:00", "6 Sep", "02:00", "03:00"]
         );
+        let ticks = time_ticks(&w, 700.0, &off);
+        let minutes = ticks.iter().map(|t| (t.t - change) / 60_000.0);
+        let want: Vec<f64> = (-4..=4).map(|i| f64::from(i) * 30.0).collect();
+        assert_eq!(minutes.collect::<Vec<_>>(), want, "each place once");
     }
 
     /// An endless axis would have endless ticks.

@@ -1246,10 +1246,17 @@ fn another_database_on_the_same_address_replaces_all_checks() {
     let mut page = Page::open(&scsc.url());
     page.click("range-all");
     wait_count(&mut page, scsc.checks().len());
-    // From now on the server shows another file with as many checks at the same times.
+    page.wait_pulses();
+    page.click("tab-checks");
+    page.click("row");
+    page.wait_visible("details", true);
+    // From now on the server shows another file with as many checks at the same times. Its
+    // every-minute pings never come.
     page.eval(
         "(() => { const ask = window.fetch; window.fetch = async (...a) => { \
-         const url = String(a[0]); const answer = await ask(...a); \
+         const url = String(a[0]); \
+         if (url.startsWith('/api/pulses')) await new Promise(() => {}); \
+         const answer = await ask(...a); \
          if (url !== '/api/info' && !/^\\/api\\/measurements(\\?|$)/.test(url)) return answer; \
          const d = await answer.json(); if (d.db_path) d.db_path = 'other.db'; \
          for (const m of d.measurements ?? []) m.isp = 'Other Net'; \
@@ -1257,7 +1264,8 @@ fn another_database_on_the_same_address_replaces_all_checks() {
          const now = Date.now; Date.now = () => now() + 61000; })()",
     );
     page.wait_text("storage", "other.db");
-    page.click("tab-checks");
+    page.wait_visible("details", false);
+    page.wait_text("tile-outages", "no answer");
     let all_new = "[...document.querySelectorAll('[data-testid=row]')].every(r => \
                    r.textContent.includes('Other Net'))";
     page.wait("only checks of the other file", all_new);
