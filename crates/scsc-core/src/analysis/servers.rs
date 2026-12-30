@@ -181,7 +181,7 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
     by_server_of_part(checks, &[], phase)
 }
 
-/// The same for a part of the checks. `known`: the connections of all of them.
+/// The same for a part of the checks. `known`: the `known_wifis` of all of them.
 pub fn by_server_of_part(
     checks: &[&Measurement],
     known: &[Connection],

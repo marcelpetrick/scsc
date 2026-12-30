@@ -33,7 +33,7 @@ pub struct Settings {
     pub contract_up_mbps: Option<f64>,
     /// Where the contracted speeds count. The line at home says nothing about a mobile network.
     pub contract_for: Vec<Connection>,
-    /// The connections of all stored checks, for a caller that hands over only a part of them. A
+    /// The `known_wifis` of all stored checks, for a caller that hands over only a part of them. A
     /// second provider of a wifi may be among the rest. This is no setting, so it is not stored.
     #[serde(skip)]
     pub known: Vec<Connection>,
@@ -503,8 +503,9 @@ impl LastDay {
         // Each of the two can be small, and both together too much.
         let others = share(recent.median / pair.now.median)
             .or_else(|| share(recent.median / pair.usual / pair.share));
-        // "Slower than usual: 107 of 100 Mbit/s" is wrong, however small the difference is.
-        let opposite = (recent.median - pair.usual) * (pair.share - 1.0) < 0.0;
+        // "Slower than usual: 107 of 100 Mbit/s" is wrong, and so is "100 of 100".
+        let moved = pair.share - 1.0;
+        let opposite = moved != 0.0 && (recent.median - pair.usual) * moved <= 0.0;
         let others = others.or(opposite.then_some(pair.share));
         Self {
             recent,
@@ -673,7 +674,7 @@ pub fn change(
 }
 
 /// Against similar hours of the earlier checks with the same servers on the same connection.
-/// `known`: the connections of all stored checks. `least`: smaller steps do not matter, whatever
+/// `known`: the `known_wifis` of all stored checks. `least`: smaller steps do not matter, whatever
 /// they are in percent. `Err` names the conditions of a comparison that are not met.
 pub fn change_or_missing(
     now: &[&Measurement],
@@ -903,6 +904,8 @@ mod tests {
         // Less than 10 %, but the medians point the other way.
         let other_way = day(107.0, 107.0, 0.98);
         assert_eq!(other_way.compared_share, Some(0.98));
+        assert_eq!(day(100.0, 100.0, 0.98).compared_share, Some(0.98));
+        assert_eq!(day(100.0, 100.0, 1.0).compared_share, None);
     }
 
     /// Two months ago this wifi had another provider, and only the caller knows it. So the tiles

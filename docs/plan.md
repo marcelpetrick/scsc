@@ -25,6 +25,7 @@
 
 | Point | Why it waits |
 |---|---|
+| No browser test has a wifi with two providers and a failed lookup | The rule itself has unit tests for the answer, the tiles and the servers. Only the line that hands the list over is not covered; the demo data would need a second provider for one wifi name. |
 | After a missed moment (sleep, start) the next check comes at a random time in the rest of the hour, not within a few minutes | It would change REQ-002, so the owner decides. |
 | A computer without any network counts as an outage, not as "this computer had no network" | It would change REQ-011, so the owner decides. |
 | For a week in which each day strongly resembles the one before, the change in the key numbers is false in up to 15 % (days differ by 10 %) or 23 % (20 %) | That is above the limits of REQ-013 for a line, as in earlier versions. The owner decides whether the limits hold for it too. |

@@ -76,7 +76,7 @@ pub struct Shown<'a> {
     pub now: &'a [&'a Measurement],
     /// The checks before the chosen time; `None` when all are shown.
     pub earlier: Option<&'a [&'a Measurement]>,
-    /// The connections of all stored checks.
+    /// The `known_wifis` of all stored checks.
     pub known: &'a [Connection],
     /// Download and upload.
     pub speeds: [&'a PhaseSummary; 2],
