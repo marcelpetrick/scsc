@@ -1089,7 +1089,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "scsc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "scsc-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "scsc-e2e"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "data-encoding",
  "jiff",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "scsc-web"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -1737,7 +1737,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "wasm-bindgen-cli-support",
 ]
