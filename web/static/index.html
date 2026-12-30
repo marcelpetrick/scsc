@@ -152,9 +152,9 @@
 
         <div class="pair">
           <section class="glass" id="heat-panel" data-testid="heat-panel">
-            <div class="panel-head"><h2>By weekday and hour</h2>
+            <div class="panel-head"><h2 id="heat-title">By weekday and hour</h2>
               <div class="switch" id="heat-switch" role="group" aria-label="Direction"><button type="button" data-phase="download" data-testid="heat-download">Download</button><button type="button" data-phase="upload" data-testid="heat-upload">Upload</button></div></div>
-            <table id="heat" class="heat" tabindex="0" aria-describedby="heat-readout"></table>
+            <table id="heat" class="heat" tabindex="0" aria-labelledby="heat-title" aria-describedby="heat-readout"></table>
             <div class="scale"><span id="heat-min"></span><i class="h0"></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><i class="h5"></i><i class="h6"></i><span id="heat-max"></span></div>
             <p id="heat-readout" class="muted hint" aria-live="polite"></p>
           </section>

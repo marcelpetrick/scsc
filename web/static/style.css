@@ -176,6 +176,11 @@
 }
 @media (forced-colors: active) {
   :root[data-theme="neon"] .glass { border-color: CanvasText; }
+  :root[data-theme="neon"] :is(button[aria-pressed="true"], button[aria-selected="true"]) { box-shadow: none; }
+}
+/* Here the panels have no dark ground that could shine through a chart. */
+@media print, (forced-colors: active) {
+  :root[data-theme="neon"] { --chart: var(--surface); }
 }
 /* End of the theme "Neon". */
 
@@ -188,7 +193,7 @@ body {
   min-height: 100vh;
   padding: 16px;
   color: var(--ink);
-  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 0.9375rem/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 /* A fixed layer: a gradient on the body would be repainted with each scroll. */
 body::before {
@@ -209,6 +214,8 @@ h3 { font-size: 0.95rem; }
 h3 small { font-weight: 400; color: var(--ink-2); }
 ul { padding: 0; list-style: none; }
 .muted { color: var(--ink-2); }
+/* Names of wifi networks can be long and without a space. */
+#basis, #reference-text, #s-for { overflow-wrap: anywhere; }
 .hint { font-size: 0.82rem; }
 
 .glass {
@@ -301,7 +308,8 @@ button[aria-pressed="true"], button[aria-selected="true"] {
 .nav-row, .panel-head, .chart-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .nav-row .buttons, .panel-head > :last-child { margin-left: auto; }
 .readout { font-weight: 600; font-variant-numeric: tabular-nums; }
-canvas { display: block; width: 100%; background: var(--surface); border-radius: 10px; }
+/* The labels in a chart have the colours of the theme, so its ground must also be printed. */
+canvas { display: block; width: 100%; background: var(--surface); border-radius: 10px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .overview { height: 54px; touch-action: pan-y; cursor: grab; }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
 .tabs button { padding: 6px 16px; background: var(--glass); border-color: var(--edge); }
@@ -436,5 +444,12 @@ dialog::backdrop { background: rgba(10, 16, 32, 0.45); }
 }
 @media (forced-colors: active) {
   .glass { border-color: CanvasText; }
-  .heat td, .scale i, .track i, .bar i, .key { forced-color-adjust: none; }
+  .heat td, .scale i, .track i, .bar i, .key, canvas { forced-color-adjust: none; }
+  /* As variables they reach every rule for a chosen button, whatever its weight. */
+  button[aria-pressed="true"], button[aria-selected="true"] {
+    forced-color-adjust: none;
+    --control-on: Highlight;
+    --control-on-ink: HighlightText;
+    outline-color: CanvasText;
+  }
 }

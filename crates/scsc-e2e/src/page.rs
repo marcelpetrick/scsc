@@ -93,7 +93,16 @@ impl Page {
     }
 
     pub fn prefer(&mut self, scheme: &str) {
-        let feature = json!({"name": "prefers-color-scheme", "value": scheme});
+        self.emulate("prefers-color-scheme", scheme);
+    }
+
+    /// The colours of the system in place of those of the page (high contrast).
+    pub fn force_colors(&mut self) {
+        self.emulate("forced-colors", "active");
+    }
+
+    fn emulate(&mut self, feature: &str, value: &str) {
+        let feature = json!({"name": feature, "value": value});
         self.browser
             .call("Emulation.setEmulatedMedia", json!({"features": [feature]}));
     }

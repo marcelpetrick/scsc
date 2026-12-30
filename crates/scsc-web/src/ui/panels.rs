@@ -391,6 +391,13 @@ fn cell_text(day: usize, hour: usize, spread: Option<&Spread>) -> String {
     }
 }
 
+/// Class and text above one column of the heat map. There is room for each sixth hour only;
+/// the others are for screen readers.
+fn hour_label(hour: usize) -> (&'static str, String) {
+    let class = if hour.is_multiple_of(6) { "" } else { "sr" };
+    (class, hour.to_string())
+}
+
 pub fn heat_map(app: &App) {
     press("heat-switch", "data-phase", &name_of(&app.prefs.heat));
     let grid = by_weekday_hour(&app.checks(), Metric::speed(app.prefs.heat));
@@ -417,12 +424,9 @@ pub fn heat_map(app: &App) {
         let head = make("tr", "", "");
         add(&head, &make("th", "", ""));
         for hour in 0..24 {
-            let label = if hour % 6 == 0 {
-                hour.to_string()
-            } else {
-                String::new()
-            };
-            let cell = make("th", "", &label);
+            let (class, label) = hour_label(hour);
+            let cell = make("th", "", "");
+            add(&cell, &make("span", class, &label));
             set_attr(&cell, "scope", "col");
             add(&head, &cell);
         }
@@ -852,4 +856,30 @@ pub fn contract_chosen() -> Vec<Connection> {
         .filter(HtmlInputElement::checked)
         .filter_map(|input| from_json(&input.value()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // REQ-014
+    #[test]
+    fn every_hour_of_the_heat_map_has_a_name() {
+        for hour in 0..24 {
+            let (class, text) = hour_label(hour);
+            assert_eq!(text, hour.to_string());
+            // There is room for four numbers only. The others are for screen readers.
+            assert_eq!(class == "sr", hour % 6 != 0, "{hour}");
+        }
+    }
+
+    // REQ-014
+    #[test]
+    fn the_heat_map_is_named_by_its_heading() {
+        let page = include_str!("../../../../web/static/index.html");
+        let (_, table) = page.split_once("<table id=\"heat\"").expect("the table");
+        let (table, _) = table.split_once('>').expect("the end of its tag");
+        assert!(table.contains("aria-labelledby=\"heat-title\""), "{table}");
+        assert!(page.contains("<h2 id=\"heat-title\">By weekday and hour</h2>"));
+    }
 }

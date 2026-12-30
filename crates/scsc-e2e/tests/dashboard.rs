@@ -677,6 +677,33 @@ fn light_and_dark_are_readable() {
     page.assert_clean();
 }
 
+// REQ-014, REQ-025
+#[test]
+fn forced_colours_show_what_is_chosen() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.force_colors();
+    // The chosen time and the chosen tab have the colours that the system has for a choice.
+    let marked = "(() => { const probe = document.createElement('i'); \
+        for (const [name, value] of [['forced-color-adjust', 'none'], \
+          ['background-color', 'Highlight'], ['color', 'HighlightText']]) \
+          probe.style.setProperty(name, value); \
+        document.body.append(probe); \
+        const look = e => { const s = getComputedStyle(e); \
+          return s.backgroundColor + ' ' + s.color; }; \
+        const wanted = look(probe); probe.remove(); \
+        const all = [...document.querySelectorAll('#presets button, #tabs button')]; \
+        const on = e => [e.ariaPressed, e.ariaSelected].includes('true'); \
+        return all.filter(on).length === 2 \
+          && all.every(e => on(e) === (look(e) === wanted)); })()";
+    for theme in ["system", "light", "dark", "neon"] {
+        page.wait_text("theme", theme);
+        page.wait(&format!("{theme}: only the chosen ones are marked"), marked);
+        page.click("theme");
+    }
+    page.assert_clean();
+}
+
 // REQ-025
 #[test]
 fn neon_is_readable_and_remembered() {
@@ -912,6 +939,29 @@ fn a_phone_needs_no_sideways_scrolling() {
     page.click("about-close");
     page.click("settings-open");
     page.wait_visible("settings", true);
+    assert_dialog_fits(&mut page, "settings");
+    page.assert_clean();
+}
+
+// REQ-014
+#[test]
+fn a_long_wifi_name_wraps_on_a_phone() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open_sized(&scsc.url(), 390, 844);
+    // The demo has short names only. 32 letters are the most that a wifi name can have.
+    let rename = |texts: &str| {
+        format!(
+            "(() => {{ const all = [...document.querySelectorAll('{texts}')]; \
+             all.forEach(e => e.textContent = 'Wifi ' + 'W'.repeat(32) + ', Example Fibre'); \
+             return all.filter(e => e.checkVisibility()).length; }})()"
+        )
+    };
+    assert_eq!(page.eval(&rename("#basis, #reference-text")), 2);
+    assert_no_sideways(&mut page, "a long name");
+    page.click("settings-open");
+    page.wait_visible("settings", true);
+    let boxes = page.eval(&rename("#s-for span"));
+    assert!(boxes.as_u64() > Some(0), "{boxes}");
     assert_dialog_fits(&mut page, "settings");
     page.assert_clean();
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Checks the colours of the style sheet without a browser (REQ-025).
+//! Checks the style sheet without a browser: colours, sizes and long names (REQ-014, REQ-025).
 
 const CSS: &str = include_str!("../../../web/static/style.css");
 
@@ -18,6 +18,29 @@ fn neon() -> &'static str {
 fn value<'a>(block: &'a str, name: &str) -> &'a str {
     let (_, rest) = block.split_once(&format!("--{name}:")).expect(name);
     rest.split_once(';').expect("the end of the value").0.trim()
+}
+
+/// The value of a property in the first rule with this selector that sets it.
+fn declared(css: &'static str, selector: &str, property: &str) -> Option<&'static str> {
+    css.split('}').find_map(|rule| {
+        let (head, body) = rule.rsplit_once('{')?;
+        let mut selectors = head.lines().last()?.split(',');
+        selectors.find(|s| s.trim() == selector)?;
+        body.split(';').find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim() == property).then(|| value.trim())
+        })
+    })
+}
+
+/// The value of a property inside of the media blocks with this condition.
+fn declared_when(condition: &str, selector: &str, property: &str) -> Option<&'static str> {
+    CSS.split("\n@media ").skip(1).find_map(|rest| {
+        let (query, _) = rest.split_once('{')?;
+        let (rules, _) = rest.split_once("\n}")?;
+        let rules = query.contains(condition).then_some(rules)?;
+        declared(rules, selector, property)
+    })
 }
 
 fn hex(text: &str) -> Rgb {
@@ -271,4 +294,77 @@ fn neon_respects_less_transparency_and_never_moves_by_itself() {
         assert!(!theme.contains(moving), "{moving}");
     }
     assert!(!CSS.contains("infinite"), "nothing moves all the time");
+}
+
+const FORCED: &str = "(forced-colors: active)";
+
+// REQ-014
+#[test]
+fn forced_colours_still_show_what_is_chosen() {
+    // The variables reach every rule for a chosen button, also the heavier ones of the tabs.
+    for (variable, property, system) in [
+        ("--control-on", "background", "Highlight"),
+        ("--control-on-ink", "color", "HighlightText"),
+    ] {
+        for chosen in [
+            "button[aria-pressed=\"true\"]",
+            "button[aria-selected=\"true\"]",
+        ] {
+            let usual = declared(CSS, chosen, property);
+            assert_eq!(usual, Some(format!("var({variable})").as_str()), "{chosen}");
+            let forced = |name| declared_when(FORCED, chosen, name);
+            assert_eq!(forced("forced-color-adjust"), Some("none"), "{chosen}");
+            assert_eq!(forced(variable), Some(system), "{chosen}");
+        }
+    }
+    assert_eq!(
+        declared_when(FORCED, "canvas", "forced-color-adjust"),
+        Some("none"),
+        "the labels of a chart need the ground of their theme"
+    );
+}
+
+// REQ-014, REQ-025
+#[test]
+fn charts_are_readable_on_white_paper_and_with_forced_colours() {
+    assert_eq!(
+        declared(CSS, "canvas", "print-color-adjust"),
+        Some("exact"),
+        "browsers print no grounds by themselves"
+    );
+    // The panels of Neon have no ground of their own there, so white can lie below a chart.
+    for condition in ["print", FORCED] {
+        let chart = declared_when(condition, ":root[data-theme=\"neon\"]", "--chart");
+        let ground = match chart.unwrap_or(value(neon(), "chart")) {
+            "var(--surface)" => hex(value(neon(), "surface")),
+            clear => over(rgba(clear), [255.0; 3]),
+        };
+        for text in ["ink", "ink-2"] {
+            let ratio = contrast(hex(value(neon(), text)), ground);
+            assert!(ratio >= 4.5, "{condition}, {text}: {ratio:.2}");
+        }
+    }
+}
+
+// REQ-014
+#[test]
+fn long_names_of_connections_wrap() {
+    for text in ["#basis", "#reference-text", "#s-for"] {
+        let wrap = declared(CSS, text, "overflow-wrap");
+        assert_eq!(wrap, Some("anywhere"), "{text}");
+    }
+}
+
+// REQ-014
+#[test]
+fn all_texts_follow_the_font_size_of_the_browser() {
+    let fonts = CSS.split([';', '{', '}']).map(str::trim);
+    let fixed: Vec<&str> = fonts
+        .filter(|line| line.starts_with("font:") || line.starts_with("font-size:"))
+        .filter(|line| line.contains("px"))
+        .collect();
+    assert_eq!(fixed, [""; 0]);
+    // 15 px with the usual size of 16 px.
+    let body = declared(CSS, "body", "font").expect("a font");
+    assert!(body.starts_with("0.9375rem/"), "{body}");
 }
