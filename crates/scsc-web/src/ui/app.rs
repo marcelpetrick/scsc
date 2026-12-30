@@ -86,6 +86,8 @@ pub struct App {
     pub last_answer: Option<f64>,
     pub failed: Option<String>,
 
+    /// The wifis of `all`: the filters and the time may hide a second provider of one.
+    pub known: Vec<Connection>,
     /// Positions in `all` of the checks that fit the filters.
     pub shown: Vec<usize>,
     /// The same for the time before, which says what is usual. `None` for all checks.
@@ -128,6 +130,7 @@ impl App {
             last_try: 0.0,
             last_answer: None,
             failed: None,
+            known: Vec::new(),
             shown: Vec::new(),
             before: None,
             summaries: [None, None],
@@ -217,17 +220,17 @@ impl App {
         }
     }
 
-    /// The settings with the connections of all checks, as their dialog shows them: the filters
-    /// and the time may hide a second provider of a wifi.
+    /// The settings, and what else is known about the connections.
     pub fn settings(&self) -> Settings {
         Settings {
-            known: connections(&self.all.iter().collect::<Vec<_>>()),
+            known: self.known.clone(),
             ..self.prefs.settings.clone()
         }
     }
 
     /// Applies the filters. `show_all` also resets the zoom.
     pub fn recompute(&mut self, show_all: bool) {
+        self.known = known_wifis(&self.all);
         let now = dom::now();
         let (from_ms, to_ms) = self.limits();
         let filter = Filter {

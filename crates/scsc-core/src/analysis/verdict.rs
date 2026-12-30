@@ -503,6 +503,9 @@ impl LastDay {
         // Each of the two can be small, and both together too much.
         let others = share(recent.median / pair.now.median)
             .or_else(|| share(recent.median / pair.usual / pair.share));
+        // "Slower than usual: 107 of 100 Mbit/s" is wrong, however small the difference is.
+        let opposite = (recent.median - pair.usual) * (pair.share - 1.0) < 0.0;
+        let others = others.or(opposite.then_some(pair.share));
         Self {
             recent,
             compared: pair.now.count,
@@ -883,20 +886,23 @@ mod tests {
     // REQ-013
     #[test]
     fn two_small_reasons_together_are_one() {
-        let day = |recent: f64, compared: f64| {
+        let day = |recent: f64, compared: f64, share: f64| {
             let pair = Pair {
                 connection: Connection::of(&hourly(MONDAY, &[1.0])[0]),
                 now: Spread::of([compared]).unwrap(),
                 usual: 100.0,
-                share: 0.85,
+                share,
                 clear: true,
             };
             LastDay::against_usual(Spread::of([recent]).unwrap(), pair, &Settings::default())
         };
-        let both = day(101.0, 92.7);
+        let both = day(101.0, 92.7, 0.85);
         assert_eq!((both.same_servers, both.compared_share), (None, Some(0.85)));
-        let one = day(92.7, 92.7);
+        let one = day(92.7, 92.7, 0.85);
         assert_eq!((one.same_servers, one.compared_share), (None, None));
+        // Less than 10 %, but the medians point the other way.
+        let other_way = day(107.0, 107.0, 0.98);
+        assert_eq!(other_way.compared_share, Some(0.98));
     }
 
     /// Two months ago this wifi had another provider, and only the caller knows it. So the tiles

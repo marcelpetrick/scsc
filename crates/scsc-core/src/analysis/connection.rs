@@ -148,7 +148,12 @@ pub fn connections(checks: &[&Measurement]) -> Vec<Connection> {
     connections_of_part(checks, &[])
 }
 
-/// The same for a part of the checks. `known`: the connections of all of them.
+/// The wifis of all checks whose provider is known, whatever the checks measured.
+pub fn known_wifis(checks: &[Measurement]) -> Vec<Connection> {
+    Lines::of(checks, &[]).0
+}
+
+/// The same as `connections` for a part of the checks. `known`: the `known_wifis` of all.
 pub fn connections_of_part(checks: &[&Measurement], known: &[Connection]) -> Vec<Connection> {
     let lines = Lines::of(checks.iter().copied(), known);
     let groups = on_lines(checks, Metric::Download, &lines);

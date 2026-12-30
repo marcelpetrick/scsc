@@ -828,6 +828,14 @@ fn hourly(from: i64, n: i64, down: f64, jitter: f64) -> Vec<Measurement> {
 
 /// The tiles of a time of one day; `earlier` is what came before it.
 fn tiles_of(now: &[Measurement], earlier: Option<&[Measurement]>) -> Vec<Tile> {
+    tiles_with(now, earlier, &[])
+}
+
+fn tiles_with(
+    now: &[Measurement],
+    earlier: Option<&[Measurement]>,
+    known: &[Connection],
+) -> Vec<Tile> {
     let now: Vec<&Measurement> = now.iter().collect();
     let earlier: Option<Vec<&Measurement>> = earlier.map(|e| e.iter().collect());
     let earlier = earlier.as_deref();
@@ -836,13 +844,48 @@ fn tiles_of(now: &[Measurement], earlier: Option<&[Measurement]>) -> Vec<Tile> {
     tiles(&Shown {
         now: &now,
         earlier,
-        known: &[],
+        known,
         speeds: [&of(Phase::Download), &of(Phase::Upload)],
         pulses: None,
         from_ms: MONDAY,
         span_ms: 24 * HOUR,
         picked: false,
     })
+}
+
+/// This wifi had another provider before, and the computer was busy during all checks with it.
+/// Today the lookup fails, so nobody knows which of the two it is.
+// REQ-013
+#[test]
+fn a_tile_is_not_surer_than_the_answer_at_the_top() {
+    let mut all = hourly(MONDAY, 24, 100.0, 1.0);
+    all.extend(hourly(MONDAY + 60 * 24 * HOUR, 96, 100.0, 1.0));
+    all.extend(hourly(MONDAY + 64 * 24 * HOUR, 24, 40.0, 1.0));
+    for (i, m) in all.iter_mut().enumerate() {
+        m.ssid = Some("Home".into());
+        m.download_server = Some("one".into());
+        match i {
+            0..24 => (m.isp, m.under_load) = (Some("Other".into()), true),
+            24..120 => {}
+            _ => m.isp = None,
+        }
+    }
+    let set = Settings {
+        known: known_wifis(&all),
+        ..Settings::default()
+    };
+    assert_eq!(set.known.len(), 2);
+    let checks: Vec<&Measurement> = all.iter().collect();
+    let end = MONDAY + 65 * 24 * HOUR - 1;
+    let day = day_report(&checks, Phase::Download, &set, end);
+    assert!(matches!(day, DayReport::TooEarly(_)), "{day:?}");
+    let note = |known| {
+        tiles_with(&all[120..], Some(&all[24..120]), known)[0]
+            .note
+            .clone()
+    };
+    assert!(note(&[]).contains("against the time before"));
+    assert!(note(&set.known).contains("not compared"));
 }
 
 #[test]

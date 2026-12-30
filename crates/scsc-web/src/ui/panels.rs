@@ -333,7 +333,7 @@ fn render_tiles(app: &App) {
     let list = tiles(&Shown {
         now: &app.checks(),
         earlier: app.earlier().as_deref(),
-        known: &app.settings().known,
+        known: &app.known,
         speeds: [down, up],
         pulses: app.range_pulses.as_ref(),
         from_ms: app.bounds.from as i64,
@@ -493,7 +493,7 @@ pub fn heat_map(app: &App) {
     let cell = app
         .heat_cell
         .map(|(day, hour)| cell_text(day, hour, grid[day % 7][hour % 24].as_ref()));
-    let mixed = connections_of_part(&app.checks(), &app.settings().known).len();
+    let mixed = connections_of_part(&app.checks(), &app.known).len();
     set_text("heat-readout", &text::heat_readout(cell, mixed));
 }
 
@@ -513,7 +513,7 @@ pub fn servers(app: &App) {
         Phase::Upload => filter.upload_server.take(),
     };
     let checks: Vec<&Measurement> = app.all.iter().filter(|m| filter.matches(m)).collect();
-    let report = by_server_of_part(&checks, &app.settings().known, phase);
+    let report = by_server_of_part(&checks, &app.known, phase);
     set_text("server-verdict", &text::server_verdict(&report.verdict));
     let max = report.rows.iter().map(|r| r.spread.p90).fold(1.0, f64::max);
     with_id("server-list", |list| {
@@ -867,7 +867,7 @@ pub fn close_dialog(id: &str) {
 /// One box for each known connection.
 fn contract_choices(app: &App) {
     let known = connections(&app.all.iter().collect::<Vec<_>>());
-    let shown = connections_of_part(&app.checks(), &known);
+    let shown = connections_of_part(&app.checks(), &app.known);
     let boxes = contract_boxes(&app.prefs.settings, known, &shown);
     with_id("s-for", |list| {
         dom::clear(list);
