@@ -66,7 +66,14 @@ fn run_on(plan: &Plan, system: &System) -> Outcome {
         None => unmeasured(blank, "offline: no default route"),
     };
     if awake.slept(system) {
-        // Speed, loss and times can all be wrong then, and nothing tells which of them.
+        // Speed, loss and times can all be wrong then, and nothing tells which of them. The data
+        // was used anyway.
+        let used = outcome.measurement;
+        let slept = Measurement {
+            download_bytes: used.download_bytes,
+            upload_bytes: used.upload_bytes,
+            ..slept
+        };
         return unmeasured(slept, "the computer slept during the check");
     }
     outcome

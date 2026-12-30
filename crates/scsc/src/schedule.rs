@@ -71,9 +71,12 @@ impl Scheduler {
         due
     }
 
-    /// The planned moment if it has passed without a check. The next plan replaces it.
-    pub fn missed(&self, now: i64) -> Option<i64> {
-        self.due.filter(|due| now - due > MAX_LATE)
+    /// The planned moment if it has passed and its hour has no check, also none by hand. The
+    /// next plan replaces it.
+    pub fn missed(&self, now: i64, starts: &[i64]) -> Option<i64> {
+        let checked = |due: i64| starts.iter().any(|&s| hour_start(s) == hour_start(due));
+        self.due
+            .filter(|&due| now - due > MAX_LATE && !checked(due))
     }
 
     /// False when another check, for example `scsc once`, came first.

@@ -294,7 +294,7 @@ impl<H: Host> Collector<H> {
         if action == Action::Check && self.scheduler.may_check(now, &starts) {
             return self.check(now);
         }
-        let missed = self.scheduler.missed(now);
+        let missed = self.scheduler.missed(now, &starts);
         let time = report::local_time(self.scheduler.plan(now, &starts));
         if !std::mem::replace(&mut self.announced, true) {
             self.host
@@ -771,6 +771,21 @@ mod tests {
         assert_eq!(c.host.logs[1], told);
         // Once, and never for a check that ran.
         assert_eq!(c.host.logs.len(), 2 + 3, "{:?}", c.host.logs);
+    }
+
+    // REQ-001
+    #[test]
+    fn a_moment_that_a_check_by_hand_took_is_not_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = collector(dir.path(), fake(3), false);
+        c.step();
+        c.store.insert(&full(T0 + 1000)).unwrap();
+        // The check by hand held the lock until the planned moment was over.
+        c.host.now = T0 + HOUR + 60_000;
+        c.run();
+        assert!(!c.host.checks.is_empty());
+        let logs = &c.host.logs;
+        assert!(!logs.iter().any(|l| l.contains("did not run")), "{logs:?}");
     }
 
     #[test]

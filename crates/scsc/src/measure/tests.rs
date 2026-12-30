@@ -384,6 +384,8 @@ fn a_check_during_which_the_computer_slept_has_failed() {
         assert_eq!((m.ping_ms, m.packet_loss_pct), (None, None));
         assert_eq!((m.download_mbps, m.upload_mbps), (None, None));
         assert!(outcome.samples.is_empty() && outcome.pings.is_empty());
+        // The transfers still count for the used data.
+        assert!(m.download_bytes.is_some() && m.upload_bytes.is_some());
     }
 }
 
