@@ -70,7 +70,7 @@ When you update from v0.3.0, end the old collector or stop the service first, as
 
 ## Use
 
-For a first try, start `scsc run --serve` and leave it open: the first verdicts need some checks, and before that the dashboard says "not enough data".
+For a first try, start `scsc run --serve` and leave it open: the first verdicts need some checks. Before that the dashboard shows the measured speeds and says what is still missing for a comparison. Checks while the computer is busy do not count for a verdict.
 
 | Command | What it does |
 |---|---|
