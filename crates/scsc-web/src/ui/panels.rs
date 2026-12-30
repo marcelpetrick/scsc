@@ -393,9 +393,10 @@ fn cell_text(day: usize, hour: usize, spread: Option<&Spread>) -> String {
     let when = format!("{} {hour}-{} h", DAYS[day % 7], hour + 1);
     match spread {
         Some(s) => format!(
-            "{when}: median {} Mbit/s, {} checks",
+            "{when}: median {} Mbit/s, {} {}",
             number(s.median),
-            s.count
+            s.count,
+            if s.count == 1 { "check" } else { "checks" }
         ),
         None => format!("{when}: no speed measured without load"),
     }

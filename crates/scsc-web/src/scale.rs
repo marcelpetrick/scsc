@@ -112,7 +112,7 @@ fn even_ticks(w: &Window, step: i64, off: Offset) -> Vec<Tick> {
             clock(t, off)
         }
     };
-    (0..)
+    let mut ticks: Vec<Tick> = (0..)
         .map(|i| first + i * step)
         .map(|local| (local, to_utc(local, off)))
         .take_while(|(_, t)| *t as f64 <= w.to)
@@ -121,7 +121,10 @@ fn even_ticks(w: &Window, step: i64, off: Offset) -> Vec<Tick> {
             t: t as f64,
             label: label(local, t),
         })
-        .collect()
+        .collect();
+    // Times that the clocks skip lie on the first one after them. The first label stays.
+    ticks.dedup_by_key(|tick| tick.t);
+    ticks
 }
 
 fn month_ticks(w: &Window, step: i64, off: Offset) -> Vec<Tick> {
@@ -167,6 +170,21 @@ mod tests {
         assert_eq!(steps, [1.0, 1.0, 2.0, 2.0, 5.0, 5.0, 10.0, 10.0]);
         assert_eq!(nice_axis(4.0, 4), (4.0, vec![0.0, 1.0, 2.0, 3.0, 4.0]));
         assert_eq!(nice_axis(16.0, 4), (20.0, vec![0.0, 5.0, 10.0, 15.0, 20.0]));
+    }
+
+    // REQ-012
+    /// In Santiago the clocks go from midnight to 01:00, so both would be on one place.
+    #[test]
+    fn skipped_hours_have_one_label_on_the_axis() {
+        let change = 1_788_667_200_000.0; // 2026-09-06 04:00 UTC
+        let off = move |t: f64| if t < change { -240 } else { -180 };
+        let hour = HOUR as f64;
+        let w = Window::new(change - 2.0 * hour, change + 2.0 * hour);
+        let labels = time_ticks(&w, 400.0, &off).into_iter().map(|t| t.label);
+        assert_eq!(
+            labels.collect::<Vec<_>>(),
+            ["22:00", "23:00", "6 Sep", "02:00", "03:00"]
+        );
     }
 
     /// An endless axis would have endless ticks.

@@ -214,8 +214,8 @@ h3 { font-size: 0.95rem; }
 h3 small { font-weight: 400; color: var(--ink-2); }
 ul { padding: 0; list-style: none; }
 .muted { color: var(--ink-2); }
-/* Names of wifi networks can be long and without a space. */
-#basis, #reference-text, #s-for { overflow-wrap: anywhere; }
+/* Names of wifi networks and paths of files can be long and without a space. */
+#basis, #reference-text, #s-for, #offline, #error-text { overflow-wrap: anywhere; }
 .hint { font-size: 0.82rem; }
 
 .glass {
@@ -441,6 +441,10 @@ dialog::backdrop { background: rgba(10, 16, 32, 0.45); }
 }
 @media (prefers-reduced-motion: no-preference) {
   button { transition: border-color 0.15s, background-color 0.15s; }
+}
+/* Browsers print without grounds, but here the ground is the value. */
+@media print {
+  .heat td, .scale i, .track i, .bar i, .key { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
 @media (forced-colors: active) {
   .glass { border-color: CanvasText; }

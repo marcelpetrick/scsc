@@ -1018,17 +1018,22 @@ fn show_tip(app: &App, tip: Option<Tip>) {
         target.set_hidden(true);
         return;
     };
-    dom::clear(&target);
-    dom::add(&target, &dom::make("div", "tip-title", &tip.title));
-    for line in &tip.lines {
-        let row = dom::make("div", "line", "");
-        dom::add(&row, &dom::make("i", &format!("key k-{}", line.key), ""));
-        dom::add(&row, &dom::make("strong", "", &line.value));
-        dom::add(&row, &dom::make("span", "", line.label));
-        dom::add(&target, &row);
-    }
-    for note in &tip.notes {
-        dom::add(&target, &dom::make("div", "note", note));
+    // A screen reader reads it again each time it is built, so only new content is built.
+    let content = format!("{tip:?}");
+    if target.get_attribute("data-content").as_deref() != Some(&content) {
+        dom::clear(&target);
+        dom::add(&target, &dom::make("div", "tip-title", &tip.title));
+        for line in &tip.lines {
+            let row = dom::make("div", "line", "");
+            dom::add(&row, &dom::make("i", &format!("key k-{}", line.key), ""));
+            dom::add(&row, &dom::make("strong", "", &line.value));
+            dom::add(&row, &dom::make("span", "", line.label));
+            dom::add(&target, &row);
+        }
+        for note in &tip.notes {
+            dom::add(&target, &dom::make("div", "note", note));
+        }
+        dom::set_attr(&target, "data-content", &content);
     }
     target.set_hidden(false);
     let page = dom::document().document_element();

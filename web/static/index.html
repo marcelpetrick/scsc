@@ -33,7 +33,7 @@
       <p class="muted">This page looks again every minute.</p>
     </section>
     <section id="state-error" class="glass notice" data-testid="state-error" role="alert" hidden>
-      <h2>No answer from the server</h2>
+      <h2>The checks cannot be loaded</h2>
       <p id="error-text"></p>
       <button type="button" id="retry" data-testid="retry">Try again</button>
     </section>
@@ -115,7 +115,7 @@
         </div>
 
         <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
-        <section class="glass plots" tabindex="0" role="group" data-testid="charts" aria-label="Charts. Arrow keys move, plus and minus zoom, zero shows all. Shift and arrow keys go from check to check, Enter opens the details.">
+        <section class="glass plots" tabindex="0" role="group" data-testid="charts" aria-label="Charts. Arrow keys move, plus and minus zoom, zero shows all. Shift and arrow keys go from check to check, or from group to group in long times. Enter opens the details of a single check.">
           <div class="chart-tools"><label class="field"><span>Colour by server</span><select id="color-by" data-testid="color-by"><option value="">Off</option><option value="download">Download servers</option><option value="upload">Upload servers</option></select></label><ul id="server-legend" class="legend" data-testid="server-legend"></ul></div>
           <figure class="chart" id="c-speed-figure">
             <figcaption><h3>Speed <small>Mbit/s</small></h3><ul class="legend"><li id="key-down"><i class="key k-down"></i>Download</li><li id="key-up"><i class="key k-up"></i>Upload</li><li><i class="mark m-slow">▼</i>slow</li><li><i class="mark m-busy"></i>computer busy</li><li data-testid="key-failed"><i class="mark">■</i>check failed</li><li id="key-dashed" data-testid="key-dashed"><i class="key k-dashed"></i>dashed: computer busy or no data</li></ul></figcaption>

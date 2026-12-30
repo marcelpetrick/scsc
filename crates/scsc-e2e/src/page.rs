@@ -360,8 +360,7 @@ impl Page {
     }
 
     /// Waits until the outage tile counts the pings of this many days. Until their answer comes,
-    /// it shows those of the time chosen before; then its size may change, which moves
-    /// everything below it. Only for a longer time than before: the tile cuts longer ones.
+    /// it says so; then its size may change, which moves everything below it. Only for a longer time than before: the tile cuts longer ones.
     #[track_caller]
     pub fn wait_watched(&mut self, days: u32) {
         // The hour that is not over yet has no pings, so nearly a day can be missing.

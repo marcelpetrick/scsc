@@ -349,7 +349,13 @@ fn charts_are_readable_on_white_paper_and_with_forced_colours() {
 // REQ-014
 #[test]
 fn long_names_of_connections_wrap() {
-    for text in ["#basis", "#reference-text", "#s-for"] {
+    for text in [
+        "#basis",
+        "#reference-text",
+        "#s-for",
+        "#offline",
+        "#error-text",
+    ] {
         let wrap = declared(CSS, text, "overflow-wrap");
         assert_eq!(wrap, Some("anywhere"), "{text}");
     }
