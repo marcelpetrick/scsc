@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::buckets::{hour_of_day, local_day};
-use super::hours::{AtHour, Hours, Missing, Need, too_few_days};
+use super::hours::{AtHour, Hours, Missing, Need};
 use super::{
     MIN_CHECKS, MIN_SERVER_CHECKS, Metric, Reference, ReferenceKind, Settings, Spread, median,
 };
@@ -36,9 +36,41 @@ impl Connection {
         }
     }
 
-    pub fn has(&self, m: &Measurement) -> bool {
-        (self.conn_type, self.isp.as_deref(), self.network.as_deref()) == key(m)
+    pub(super) fn key(&self) -> Key<'_> {
+        (self.conn_type, self.isp.as_deref(), self.network.as_deref())
     }
+
+    pub(super) fn of_group(group: &Group) -> Self {
+        Self::of(example(group))
+    }
+}
+
+/// The check that says which connection a group has: one with a provider, if there is any.
+pub(super) fn example<'a>(group: &Group<'a>) -> &'a Measurement {
+    let mut checks = group.iter().map(|(m, _)| *m);
+    checks.find(|m| m.isp.is_some()).unwrap_or(group[0].0)
+}
+
+/// The entry with this connection. When the lookup of the provider failed, a wifi still has its
+/// name: then the entry with that name is meant, if there is only one. Not the other way round:
+/// an entry without a provider may be another line than the wanted one.
+pub(super) fn find_line<'t, T>(
+    all: &'t [T],
+    key_of: impl Fn(&'t T) -> Key<'t>,
+    wanted: Key,
+) -> Option<&'t T> {
+    let exact = all.iter().find(|t| key_of(t) == wanted);
+    exact.or_else(|| {
+        let (ConnType::Wifi, None, Some(name)) = wanted else {
+            return None;
+        };
+        let named = |t: &&'t T| {
+            let (conn_type, _, network) = key_of(t);
+            conn_type == ConnType::Wifi && network == Some(name)
+        };
+        let mut same = all.iter().filter(named);
+        same.next().filter(|_| same.next().is_none())
+    })
 }
 
 /// Whether two checks with this connection surely used the same line. Without a provider,
@@ -53,13 +85,14 @@ pub(super) fn unnamed(checks: &[&Measurement], metric: Metric) -> bool {
 }
 
 pub(super) fn first_unnamed(groups: &[Group]) -> bool {
-    groups.first().is_some_and(|g| !has_name(g[0].0))
+    groups.first().is_some_and(|g| !has_name(example(g)))
 }
 
 /// Checks and values of one connection.
 pub(super) type Group<'a> = Vec<(&'a Measurement, f64)>;
 
-/// The idle values of each connection, the most used one first; the later one wins a draw.
+/// The idle values of each connection, the most used one first; the later one wins a draw. Checks
+/// of a wifi whose provider is missing belong to the one provider that is known for its name.
 pub(super) fn by_connection<'a>(checks: &[&'a Measurement], metric: Metric) -> Vec<Group<'a>> {
     grouped(checks, |m| metric.of_idle(m))
 }
@@ -75,6 +108,15 @@ pub(super) fn grouped<'a>(
             groups.entry(key(m)).or_default().push((m, v));
         }
     }
+    let nameless: Vec<Key> = groups.keys().filter(|k| k.1.is_none()).copied().collect();
+    for key in nameless {
+        let group = groups.remove(&key).unwrap_or_default();
+        let named: Vec<Key> = groups.keys().filter(|k| k.1.is_some()).copied().collect();
+        let own = groups.entry(find_line(&named, |k| *k, key).copied().unwrap_or(key));
+        let own = own.or_default();
+        own.extend(group);
+        own.sort_by_key(|(m, _)| (m.started_at_ms, m.id));
+    }
     let mut groups: Vec<Group> = groups.into_values().collect();
     let last = |g: &Group| g.last().map(|(m, _)| (m.started_at_ms, m.id));
     groups.sort_by_key(|g| std::cmp::Reverse((g.len(), last(g))));
@@ -84,7 +126,7 @@ pub(super) fn grouped<'a>(
 /// All connections with a measured speed, the most used one first.
 pub fn connections(checks: &[&Measurement]) -> Vec<Connection> {
     let groups = by_connection(checks, Metric::Download);
-    groups.iter().map(|g| Connection::of(g[0].0)).collect()
+    groups.iter().map(Connection::of_group).collect()
 }
 
 /// The server that a value was measured with.
@@ -110,6 +152,7 @@ fn by_server<'a>(group: &Group<'a>, metric: Metric) -> HashMap<Option<&'a str>, 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
     pub connection: Connection,
+    /// Only the checks that could be compared.
     pub now: Spread,
     /// Median of the earlier checks, whatever their servers were.
     pub usual: f64,
@@ -121,91 +164,78 @@ pub struct Pair {
 }
 
 /// Takes the most used connection of `now` and its checks in `before`. Servers with too few
-/// earlier checks do not count. `None` when too few checks are left on one side: another
+/// earlier checks do not count. `Err` when too few checks are left on one side: another
 /// connection is no replacement, and neither are other hours or servers.
 pub fn like_with_like(
     now: &[&Measurement],
     before: &[&Measurement],
     metric: Metric,
-) -> Option<Pair> {
-    let main = by_connection(now, metric).into_iter().next()?;
-    compare(&main, before, metric).ok()
+) -> Result<Pair, Vec<Missing>> {
+    let main = by_connection(now, metric).into_iter().next();
+    compare(&main.unwrap_or_default(), before, metric)
 }
 
-/// `like_with_like` for the checks of one connection. `Err` names each condition that is
-/// surely not met. Whether enough hours are known shows only when enough servers are.
+/// `like_with_like` for the checks of one connection. `Err` names the conditions that are not
+/// met, as far as they can be known: with too few checks nothing else is looked at, and without
+/// a known server nobody can say how many days are known.
 pub(super) fn compare(
     main: &Group,
     before: &[&Measurement],
     metric: Metric,
 ) -> Result<Pair, Vec<Missing>> {
     let few = Missing::below(Need::Checks, main.len(), MIN_CHECKS);
-    let with = |more: Vec<Missing>| few.into_iter().chain(more).collect::<Vec<_>>();
-    let Some((example, _)) = main.first().filter(|(m, _)| has_name(m)) else {
-        return Err(with(
-            Missing::below(Need::Provider, 0, 1).into_iter().collect(),
-        ));
-    };
-    let same = before.iter().filter(|m| key(m) == key(example));
-    let before: Group = same
-        .filter_map(|m| Some((*m, metric.of_idle(m)?)))
-        .collect();
+    let unnamed = || Missing::below(Need::Provider, usize::from(has_name(example(main))), 1);
+    if let Some(missing) = few.or_else(unnamed) {
+        return Err(vec![missing]);
+    }
+    let connection = Connection::of_group(main);
+    let before = by_connection(before, metric);
+    let before = find_line(&before, |g| key(example(g)), connection.key());
+    let before = before.cloned().unwrap_or_default();
     let usual: HashMap<Option<&str>, f64> = by_server(&before, metric)
         .into_iter()
         .filter_map(|(name, values)| Some((name, median(values).filter(|v| *v > 0.0)?)))
         .collect();
     let now = Side::of(main, &usual, metric);
-    if let Some(server) = unknown_servers(main, &before, now.times.len(), metric) {
-        let at = |(m, v): &(&Measurement, f64)| (m.started_at_ms, (hour_of_day(m), *v));
-        let (times, values): (Vec<i64>, Vec<AtHour>) = before.iter().map(at).unzip();
-        let days = too_few_days(&times, &values);
-        return Err(with([server].into_iter().chain(days).collect()));
+    // At least half of the checks, and as many as a comparison needs.
+    let least = main.len().div_ceil(2).max(MIN_CHECKS);
+    if let Some(few_known) = Missing::below(Need::KnownServers, now.days.len(), least) {
+        let best = best_server(main, &before, metric);
+        return Err(vec![best.unwrap_or(few_known)]);
     }
     let before = Side::of(&before, &usual, metric);
-    let hours = Hours::of(&now.shares, (&before.times, &before.shares)).map_err(|mut more| {
-        // So few checks cannot be at enough hours either: that is not a second reason.
-        more.retain(|m| few.is_none() || m.need != Need::KnownHours);
-        with(more)
-    })?;
+    let hours = Hours::of(&now.shares, (&before.days, &before.shares))?;
     // Only without any speed above zero at an hour is there nothing to divide by.
     let pair = || {
         let plain = hours.medians(&now.values, &before.values)?;
         let shares = hours.medians(&now.shares, &before.shares)?;
         Some(Pair {
-            connection: Connection::of(example),
+            connection: connection.clone(),
             now: plain.now,
             usual: plain.usual,
             share: shares.now.median / shares.usual,
-            clear: hours.differ(&now.times, &now.shares)?,
+            clear: hours.differ(&now.days, &now.shares)?,
         })
     };
     pair().ok_or_else(Vec::new)
 }
 
-/// What is missing when fewer than half of the checks, or fewer than a comparison needs, used
-/// a server that is `known` from before.
-fn unknown_servers(main: &Group, before: &Group, known: usize, metric: Metric) -> Option<Missing> {
-    let half = main.len().div_ceil(2);
-    let least = if main.len() < MIN_CHECKS {
-        half
-    } else {
-        half.max(MIN_CHECKS)
-    };
-    let missing = Missing::below(Need::KnownServers, known, least)?;
-    let checks = |name| {
-        before
-            .iter()
-            .filter(move |(m, _)| server(m, metric) == name)
-    };
-    let best = main.iter().map(|(m, _)| checks(server(m, metric)).count());
-    let best = Missing::below(Need::Server, best.max()?, MIN_SERVER_CHECKS);
-    Some(best.unwrap_or(missing))
+/// What is missing when none of the servers in use has enough checks in `known`.
+pub(super) fn best_server(main: &Group, known: &Group, metric: Metric) -> Option<Missing> {
+    let mut counts: HashMap<Option<&str>, usize> = HashMap::new();
+    for (m, _) in known {
+        *counts.entry(server(m, metric)).or_default() += 1;
+    }
+    let of = |(m, _): &(&Measurement, f64)| counts.get(&server(m, metric)).copied();
+    let best = main.iter().filter_map(of).max().unwrap_or_default();
+    Missing::below(Need::Server, best, MIN_SERVER_CHECKS)
 }
 
 /// The checks of one time whose server is known from before.
 #[derive(Default)]
 struct Side {
-    times: Vec<i64>,
+    /// The local days.
+    days: Vec<i64>,
     values: Vec<AtHour>,
     /// The values as shares of the usual value of their server.
     shares: Vec<AtHour>,
@@ -216,7 +246,7 @@ impl Side {
         let mut side = Self::default();
         for (m, v) in group {
             if let Some(usual) = usual.get(&server(m, metric)) {
-                side.times.push(m.started_at_ms);
+                side.days.push(local_day(m));
                 side.values.push((hour_of_day(m), *v));
                 side.shares.push((hour_of_day(m), v / usual));
             }
@@ -379,7 +409,7 @@ impl References {
     ) -> Self {
         let known = earlier.unwrap_or(now);
         let usual = |own: &Group| {
-            let connection = Connection::of(own.first()?.0);
+            let connection = Connection::of_group(own);
             if let Some(mbps) = set.contract(phase, &connection) {
                 return Some(Usual {
                     connection,
@@ -390,8 +420,8 @@ impl References {
                     servers: Vec::new(),
                 });
             }
-            let same = known.iter().find(|g| connection.has(g[0].0))?;
-            Usual::of(connection, same, Metric::speed(phase)).filter(|_| has_name(same[0].0))
+            let same = find_line(known, |g| key(example(g)), connection.key())?;
+            Usual::of(connection, same, Metric::speed(phase)).filter(|_| has_name(example(same)))
         };
         Self {
             list: now.iter().filter_map(usual).collect(),
@@ -404,7 +434,7 @@ impl References {
 
     /// `None` when there are too few checks to say what is usual on this connection.
     pub fn base(&self, m: &Measurement) -> Option<&Usual> {
-        self.list.iter().find(|u| u.connection.has(m))
+        find_line(&self.list, |u| u.connection.key(), key(m))
     }
 
     /// The most used connection comes first.

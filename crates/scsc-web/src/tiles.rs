@@ -2,10 +2,11 @@
 //! The row of key numbers.
 
 use scsc_core::analysis::*;
-use scsc_core::{ApiPulses, Measurement};
+use scsc_core::{ApiPulses, Measurement, Outage};
 
 use crate::format::{duration, number, signed_pct};
 use crate::text;
+use crate::time::MINUTE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -78,7 +79,8 @@ pub struct Shown<'a> {
     /// Download and upload.
     pub speeds: [&'a PhaseSummary; 2],
     pub pulses: Option<&'a ApiPulses>,
-    /// Length of the chosen time.
+    /// Start and length of the chosen time.
+    pub from_ms: i64,
     pub span_ms: i64,
     /// Only some connections are chosen, but the pings belong to all.
     pub picked: bool,
@@ -93,8 +95,8 @@ fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
     let current = Spread::of(values);
     let change = shown
         .earlier
-        .and_then(|earlier| change(shown.now, earlier, kind.metric, kind.least));
-    let (note, tone) = match (change, shown.earlier) {
+        .map(|earlier| change_or_missing(shown.now, earlier, kind.metric, kind.least));
+    let (note, tone) = match change {
         _ if current.is_none() => {
             let busy = |m: &&Measurement| m.under_load && kind.metric.of(m).is_some();
             let note = if shown.now.iter().any(busy) {
@@ -104,24 +106,25 @@ fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
             };
             (note.into(), Tone::Neutral)
         }
-        (None, None) => ("median of the whole time".into(), Tone::Neutral),
-        (None, Some(_)) if shown.speeds.iter().any(|s| s.unnamed) => (
-            "median; not compared, because the provider is not known".into(),
-            Tone::Neutral,
-        ),
-        (None, Some(_)) => (
-            "median; too little earlier data on the same connection and server".into(),
-            Tone::Neutral,
-        ),
-        (Some(Change::Same), _) => (
+        None => ("median of the whole time".into(), Tone::Neutral),
+        Some(Err(missing)) => {
+            let reason = missing.first().map(|m| {
+                let counted = if m.need == Need::Checks { m.have } else { 0 };
+                let counts = Counts::of(shown.now, kind.metric, counted);
+                format!(": {}", text::not_known(*m, &counts, Period::Before))
+            });
+            let reason = reason.unwrap_or_default();
+            (format!("median; not compared{reason}"), Tone::Neutral)
+        }
+        Some(Ok(Change::Same)) => (
             "median; about as in the time before on the same connection and server".into(),
             Tone::Neutral,
         ),
-        (Some(Change::Unclear), _) => (
+        Some(Ok(Change::Unclear)) => (
             "median; varies too much to compare it with the time before".into(),
             Tone::Neutral,
         ),
-        (Some(Change::Clear(pct)), _) => {
+        Some(Ok(Change::Clear(pct))) => {
             let good = (pct > 0.0) == kind.more_is_better;
             let tone = if good { Tone::Good } else { Tone::Bad };
             (
@@ -161,11 +164,23 @@ fn slow_tile(speeds: [&PhaseSummary; 2]) -> Tile {
             };
             text::no_share(most)
         }
-        (Some(_), None) => "download / upload".into(),
+        (Some(_), None) => String::from("download / upload"),
         (Some(_), Some(usual)) => {
             format!("download / upload; at these hours usually {usual} %")
         }
     };
+    if value.is_some() {
+        let open = |(name, s): (&str, &PhaseSummary)| {
+            s.missing?;
+            Some(format!("; no {name} value: {}", text::no_share(s)))
+        };
+        let [down, up] = speeds;
+        note.extend(
+            [("download", down), ("upload", up)]
+                .into_iter()
+                .filter_map(open),
+        );
+    }
     if speeds.iter().any(|s| s.share.hides_slow()) {
         note.push_str("; the usual scatter may hide more");
     }
@@ -206,7 +221,14 @@ fn outage_tile(shown: &Shown) -> Tile {
                 duration(watched),
                 duration(shown.span_ms)
             );
-            let sum = outage_summary(&p.outages);
+            // An outage can start before the chosen time and end after it.
+            let (first, last) = (shown.from_ms, shown.from_ms + shown.span_ms - MINUTE);
+            let inside = |o: &Outage| Outage {
+                first_lost_ms: o.first_lost_ms.max(first),
+                last_lost_ms: o.last_lost_ms.min(last),
+                ..o.clone()
+            };
+            let sum = outage_summary(&p.outages.iter().map(inside).collect::<Vec<_>>());
             if sum.count == 0 {
                 let most = watched as f64 >= MOST * shown.span_ms as f64;
                 let tone = if most { Tone::Good } else { Tone::Neutral };
@@ -242,6 +264,7 @@ pub fn tiles(shown: &Shown) -> Vec<Tile> {
 mod tests {
     use super::*;
     use crate::tests::check;
+    use crate::time::{DAY, HOUR};
     use scsc_core::Phase;
 
     // REQ-013
@@ -257,6 +280,7 @@ mod tests {
             earlier: None,
             speeds: [&down, &up],
             pulses: None,
+            from_ms: 0,
             span_ms: 0,
             picked: false,
         });
@@ -268,6 +292,42 @@ mod tests {
             )
         );
         assert_eq!(list[1].note, "not measured");
+    }
+
+    /// The internet is away since the day before the chosen time, and it still is.
+    #[test]
+    fn an_outage_counts_only_inside_of_the_chosen_time() {
+        let day = summarize(&[], None, Phase::Download, &Settings::default());
+        let tile = |first_lost_ms, last_lost_ms| {
+            let pulses = ApiPulses {
+                bucket_ms: MINUTE,
+                buckets: Vec::new(),
+                outages: vec![Outage {
+                    first_lost_ms,
+                    last_lost_ms,
+                    lost_pings: 2,
+                    gateway_lost: None,
+                }],
+                jitter: Vec::new(),
+                watched_ms: DAY,
+            };
+            outage_tile(&Shown {
+                now: &[],
+                earlier: None,
+                speeds: [&day, &day],
+                pulses: Some(&pulses),
+                from_ms: 5 * DAY,
+                span_ms: DAY,
+                picked: false,
+            })
+            .note
+        };
+        assert_eq!(
+            tile(4 * DAY, 6 * DAY),
+            "about 1 d in 1 d watched of 1 d: 1 at an unknown place"
+        );
+        assert!(tile(4 * DAY, 5 * DAY + 2 * HOUR - MINUTE).starts_with("about 2 h in"));
+        assert!(tile(5 * DAY + HOUR, 5 * DAY + 2 * HOUR - MINUTE).starts_with("about 1 h in"));
     }
 
     /// Only one direction was measured: the other one would only say that there is no data.

@@ -644,6 +644,7 @@ fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
             p10: median,
             p90: median,
         },
+        compared: 24,
         base: Reference { mbps: base, kind },
         trend: Trend::of(median, base, true, &Settings::default()),
         same_servers: None,
@@ -662,7 +663,7 @@ fn report(day: Option<LastDay>) -> DayReport {
 #[test]
 fn the_headline_answers_in_plain_words() {
     let say = |down: Option<LastDay>, up: Option<LastDay>, now| {
-        let (mood, line, basis) = text::headline(&report(down), &report(up), now);
+        let (mood, line, basis) = text::headline(&report(down), &report(up), now, &utc);
         (mood, format!("{line}|{basis}"))
     };
     let usual = ReferenceKind::Median;
@@ -830,6 +831,7 @@ fn tiles_of(now: &[Measurement], earlier: Option<&[Measurement]>) -> Vec<Tile> {
         earlier,
         speeds: [&of(Phase::Download), &of(Phase::Upload)],
         pulses: None,
+        from_ms: MONDAY,
         span_ms: 24 * HOUR,
         picked: false,
     })
@@ -862,8 +864,23 @@ fn tiles_show_the_change_and_whether_it_is_good() {
     assert_eq!(all[0].note, "median of the whole time");
     assert_eq!(
         (all[4].value.as_str(), all[4].note.as_str()),
-        ("0 / ?", "download / upload")
+        (
+            "0 / ?",
+            "download / upload; no upload value: 0 of 72 checks in this time count, and 5 are \
+             needed; 72 are incomplete"
+        )
     );
+    // Nine checks today, most of them on a busy computer, and enough before: the time before
+    // is not what is missing.
+    let mut busy = hourly(MONDAY, 9, 60.0, 2.0);
+    for m in &mut busy[4..] {
+        m.under_load = true;
+    }
+    let few = tiles_of(&busy, Some(&before));
+    let reason = "4 of 9 checks in this time count, and 5 are needed; the computer was busy \
+                  during 5";
+    assert_eq!(few[0].note, format!("median; not compared: {reason}"));
+    assert_eq!(few[4].note, reason);
     // The same speeds at two places, only the mixture changed.
     let mixed = |home: i64, office: i64| -> Vec<Measurement> {
         let mut all = hourly(MONDAY, home, 100.0, 2.0);
@@ -885,10 +902,7 @@ fn tiles_show_the_change_and_whether_it_is_good() {
         moved[0].note
     );
     assert_eq!(moved[4].value, "0 / ?");
-    assert_eq!(
-        tiles_of(&[], Some(&[]))[4].note,
-        "not enough data in the chosen time"
-    );
+    assert_eq!(tiles_of(&[], Some(&[]))[4].note, "no check in this time");
     // Six checks between 20 and 60 against a time that went from 20 to 90: can be chance.
     let spread = |from: i64, n: i64, step: f64| {
         let mut checks = hourly(from, n, 0.0, 2.0);
@@ -963,6 +977,7 @@ fn the_outage_tile_says_how_long_it_watched() {
             earlier: None,
             speeds: [&day, &day],
             pulses,
+            from_ms: MONDAY,
             span_ms: 7 * 24 * HOUR,
             picked,
         })
@@ -1275,7 +1290,6 @@ fn insights_name_hours_and_the_longest_period() {
         share: 0.42,
     };
     let down = PhaseSummary {
-        usual: References::default(),
         measured: 62,
         usually_slow_pct: Some(8.4),
         share: Share {
@@ -1283,45 +1297,62 @@ fn insights_name_hours_and_the_longest_period() {
             slow: 5,
             scattered: 4,
         },
-        unnamed: false,
         slowest_hours: Some(hours),
         longest_slow: Some(SlowPeriod {
             from_ms: MONDAY,
             to_ms: MONDAY + 4 * HOUR,
             checks: 5,
         }),
+        ..PhaseSummary::default()
+    };
+    let missing = |need, have, least| Some(Missing { need, have, least });
+    let counts = |all, counted| Counts {
+        all,
+        counted,
+        busy: all - counted,
+        ..Counts::default()
     };
     let up = PhaseSummary {
         measured: 3,
+        checks: counts(4, 3),
+        missing: missing(Need::Checks, 3, 5),
         share: Share::default(),
         slowest_hours: None,
         longest_slow: None,
         ..down.clone()
     };
-    let lines = text::insights(&down, &up, &utc);
+    let compared = DayReport::Compared(last(80.0, 80.0, ReferenceKind::Median).unwrap());
+    let lines = text::insights([&down, &up], [&compared; 2], &utc);
     assert_eq!(
         lines[0],
         "Download: 5 of 50 checks were slow (10 %), at these hours usually 8 %. 12 more have too \
          little to compare with on their connection and server. Slowest hours: 19 to 22 h, 42 % of the median \
          of the same day. Longest slow period: 4 h from 1 Jan 2024, 00:00 (5 checks)."
     );
-    assert_eq!(lines[1], "Upload: not enough data in the chosen time.");
+    assert_eq!(
+        lines[1],
+        "Upload: 3 of 4 checks in this time count, and 5 are needed; the computer was busy during 1."
+    );
     let mut open = PhaseSummary {
         measured: 168,
+        checks: counts(168, 168),
+        missing: missing(Need::Server, 7, 10),
         ..up
     };
-    let say = |s: &PhaseSummary| text::insights(s, s, &utc).remove(1);
+    let say = |s: &PhaseSummary| {
+        let mut lines = text::insights([&down, s], [&compared; 2], &utc);
+        lines.remove(1)
+    };
     assert_eq!(
         say(&open),
-        "Upload: too little earlier data to compare with, a test server needs 10 checks on the \
-         same connection."
+        "Upload: the best known test server has 7 of the 10 earlier checks that are needed."
     );
     open.usual.period = Period::WholeTime;
     assert_eq!(
         say(&open),
-        "Upload: not enough data, a test server needs 10 checks on the same connection."
+        "Upload: the best known test server has 7 of the 10 checks that are needed."
     );
-    open.unnamed = true;
+    open.missing = missing(Need::Provider, 0, 1);
     assert!(say(&open).contains("the provider is not known (its lookup is off or failed)"));
     // The scatter hides so many checks that the few slow ones alone would mislead.
     let hidden = PhaseSummary {
@@ -1330,6 +1361,7 @@ fn insights_name_hours_and_the_longest_period() {
             slow: 5,
             scattered: 60,
         },
+        missing: None,
         ..open
     };
     assert!(say(&hidden).contains("60 more were below the limit too, but this line usually"));
@@ -1347,11 +1379,12 @@ fn every_trend_has_words() {
                 p10: median,
                 p90: median,
             },
+            compared: 9,
             base: Reference { mbps: 100.0, kind },
             trend: Trend::of(median, 100.0, true, &set),
             same_servers: None,
         };
-        let (mood, line, _) = text::headline(&report(None), &report(Some(day)), true);
+        let (mood, line, _) = text::headline(&report(None), &report(Some(day)), true, &utc);
         (mood, line)
     };
     let usual = ReferenceKind::Median;
@@ -1683,6 +1716,7 @@ fn both_directions_below_the_contract() {
         &report(last(95.0, 100.0, contract)),
         &report(last(20.0, 40.0, contract)),
         true,
+        &utc,
     );
     assert_eq!(basis, "Compared with the contract for Cable, Net A.");
     assert_eq!(mood, text::Mood::Bad);
@@ -1870,7 +1904,7 @@ fn other_servers_and_a_missing_provider_are_explained() {
     let mut day = last(43.0, 40.0, ReferenceKind::Median).unwrap();
     day.trend = Trend::Slower;
     day.same_servers = Some(0.6);
-    let (_, line, basis) = text::headline(&report(Some(day)), &report(None), true);
+    let (_, line, basis) = text::headline(&report(Some(day)), &report(None), true, &utc);
     assert!(
         line.starts_with(
             "Download is slower than usual: 43 Mbit/s, 60 % of the usual speed of the same test \
@@ -1894,9 +1928,9 @@ fn other_servers_and_a_missing_provider_are_explained() {
     let all: Vec<&Measurement> = before.iter().chain(&day).collect();
     let end = MONDAY + 24 * HOUR - 1;
     let day = day_report(&all, Phase::Download, &Settings::default(), end);
-    let (_, line, basis) = text::headline(&day, &day, true);
+    let (_, line, basis) = text::headline(&day, &day, true, &utc);
     assert!(
-        line.ends_with("That cannot be compared with earlier checks."),
+        line.ends_with("They cannot be compared with earlier checks."),
         "{line}"
     );
     assert_eq!(
@@ -1941,26 +1975,32 @@ fn the_first_ten_checks_give_a_calm_page() {
     let set = Settings::default();
     let end = MONDAY + 20 * HOUR;
     let day = |phase| day_report(&all, phase, &set, end);
-    let (mood, line, basis) = text::headline(&day(Phase::Download), &day(Phase::Upload), true);
+    let (mood, line, basis) =
+        text::headline(&day(Phase::Download), &day(Phase::Upload), true, &utc);
     assert_eq!(mood, text::Mood::Unknown);
     assert_eq!(
         line,
-        "The medians of the last 24 h are 78.5 Mbit/s for the download and 77.5 Mbit/s for the \
-         upload. It is too early to say whether that is usual."
+        "Last 24 h: 78.5 Mbit/s down, 77.5 Mbit/s up. Too early to say whether that is usual."
     );
     assert_eq!(
         basis,
         "10 checks ran in the last 24 h, and all of them count. The best known test server has 0 \
-         of the 10 earlier checks that are needed. Enough checks are there for 0 of the 3 earlier \
-         days that are needed. A contracted speed in the settings can be compared at once."
+         of the 10 earlier checks that are needed. A contracted speed in the settings can be compared at once."
     );
     for earlier in [None, Some(&[][..])] {
         let calm = |t: &Tile| t.tone == Tone::Neutral;
         assert!(tiles_of(&checks, earlier).iter().all(calm));
         let none: Option<&[&Measurement]> = earlier.map(|_| &[][..]);
         let of = |phase| summarize(&all, none, phase, &set);
-        for line in text::insights(&of(Phase::Download), &of(Phase::Upload), &utc) {
-            assert!(line.contains("a test server needs 10 checks"), "{line}");
+        let speeds = [&of(Phase::Download), &of(Phase::Upload)];
+        let lines = text::insights(speeds, [&report(None); 2], &utc);
+        assert!(!lines.is_empty());
+        for line in lines {
+            let reason = match earlier {
+                None => "of the 10 checks that are needed",
+                Some(_) => "no check that counts is from before this time",
+            };
+            assert!(line.contains(reason), "{line}");
             assert!(!line.contains("low"), "nothing is called slow: {line}");
         }
     }
@@ -2038,7 +2078,12 @@ fn an_unclear_day_is_called_unclear() {
     let day = |kind| {
         let mut day = last(45.0, 60.0, kind).unwrap();
         day.trend = Trend::of(45.0, 60.0, false, &Settings::default());
-        text::headline(&report(Some(day)), &report(last(80.0, 81.0, kind)), true)
+        text::headline(
+            &report(Some(day)),
+            &report(last(80.0, 81.0, kind)),
+            true,
+            &utc,
+        )
     };
     let (mood, line, _) = day(ReferenceKind::Median);
     assert_eq!(mood, text::Mood::Unknown);

@@ -123,50 +123,61 @@ fn compared(days: &[(Phase, &LastDay)]) -> String {
 /// Both directions, or only the one that cannot be compared.
 type Early<'a> = [(Phase, &'a TooEarly)];
 
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).collect()
+}
+
+/// Which 24 hours are meant.
+fn last_24_h(until_now: bool) -> &'static str {
+    if until_now {
+        "last 24 h"
+    } else {
+        "last 24 h of the chosen time"
+    }
+}
+
 /// The speeds that are known, and why they are not compared.
 fn known_so_far(early: &Early, time: &str) -> String {
-    let speeds = |of: fn(&TooEarly) -> Option<f64>| -> Vec<String> {
+    let speeds = |of: fn(&TooEarly) -> Option<f64>| {
         let one = |(p, t): &(Phase, &TooEarly)| {
-            let name = phase(*p).to_lowercase();
-            Some(format!("{} Mbit/s for the {name}", number(of(t)?)))
+            let way = match p {
+                Phase::Download => "down",
+                Phase::Upload => "up",
+            };
+            Some(format!("{} Mbit/s {way}", number(of(t)?)))
         };
-        early.iter().filter_map(one).collect()
+        let list: Vec<String> = early.iter().filter_map(one).collect();
+        (!list.is_empty()).then(|| list.join(", "))
     };
-    let known = speeds(|t| t.mbps);
-    if !known.is_empty() {
-        let are = if known.len() == 1 {
-            "median of {} is"
-        } else {
-            "medians of {} are"
-        };
+    if let Some(known) = speeds(|t| t.mbps) {
         let lacks = |need| early.iter().any(|(_, t)| t.lacks(need));
         let why = if lacks(Need::Checks) {
-            "Too few checks count to compare that."
+            "Too few checks to compare them."
         } else if lacks(Need::Provider) {
-            "That cannot be compared with earlier checks."
+            "They cannot be compared with earlier checks."
         } else {
-            "It is too early to say whether that is usual."
+            "Too early to say whether that is usual."
         };
-        let are = are.replace("{}", time);
-        return format!("The {are} {}. {why}", known.join(" and "));
+        return format!("{}: {known}. {why}", capital(time));
     }
-    let busy = speeds(|t| t.busy_mbps);
-    if !busy.is_empty() {
+    if let Some(busy) = speeds(|t| t.busy_mbps) {
         return format!(
-            "Speeds were measured only while the computer was busy: {} in {time}. They say \
-             little about the line.",
-            busy.join(" and ")
+            "{}: {busy}, measured only while the computer was busy. That says little about the \
+             line.",
+            capital(time)
         );
     }
     if early.iter().all(|(_, t)| t.checks.all == 0) {
-        format!("Not enough data in {time}: no check ran.")
+        format!("Not enough data in the {time}: no check ran.")
     } else {
-        format!("Not enough data in {time}: no check measured a speed.")
+        format!("Not enough data in the {time}: no check measured a speed.")
     }
 }
 
 /// How many checks count, and why the others do not.
-fn who_counts(c: &DayChecks) -> String {
+fn who_counts(c: &Counts) -> String {
     let others = c.all - c.counted;
     let start = match (c.counted, c.all) {
         (0, 1) => "it does not count".to_string(),
@@ -216,11 +227,26 @@ fn who_counts(c: &DayChecks) -> String {
     }
 }
 
-fn counts(early: &Early, time: &str) -> String {
+/// When the newest check was, and why there may be none after it.
+fn newest(last_ms: i64, off: Offset) -> String {
+    format!(
+        "The newest check is from {}. SCSC measures only while the computer is awake and the \
+         collector runs.",
+        date_time(last_ms, off)
+    )
+}
+
+fn counts(early: &Early, time: &str, off: Offset) -> String {
+    let last_ms = early.iter().find_map(|(_, t)| t.last_ms);
     let all = match early.first().map_or(0, |(_, t)| t.checks.all) {
-        0 => return "The collector did not run then, or the filters leave its checks out.".into(),
-        1 => format!("1 check ran in {time}"),
-        n => format!("{n} checks ran in {time}"),
+        0 => {
+            return last_ms.map_or_else(
+                || "The collector did not run then, or the filters leave its checks out.".into(),
+                |last| newest(last, off),
+            );
+        }
+        1 => format!("1 check ran in the {time}"),
+        n => format!("{n} checks ran in the {time}"),
     };
     let mut each: Vec<(Phase, String)> = early
         .iter()
@@ -243,6 +269,7 @@ fn missing(need: Need, have: &str, least: usize) -> String {
             format!("A comparison needs at least {least} checks that count, and it has {have}.")
         }
         Need::Provider => format!("Nothing to compare with: {UNNAMED}."),
+        Need::Earlier => "There is no earlier check that counts.".into(),
         Need::Server => format!(
             "The best known test server has {have} of the {least} earlier checks that are needed."
         ),
@@ -291,22 +318,72 @@ fn conditions(early: &Early) -> Vec<String> {
     texts
 }
 
+/// What a contracted speed would change. With too few checks it does not help either.
+fn contract_hint(t: &TooEarly) -> Option<String> {
+    if t.lacks(Need::Checks) {
+        return None;
+    }
+    match (t.contract, &t.connection) {
+        (ContractUse::NotEntered, _) => {
+            Some("A contracted speed in the settings can be compared at once.".into())
+        }
+        (ContractUse::OtherConnection, Some(c)) => Some(format!(
+            "Your contracted speed does not count for this connection ({}): tick it in the \
+             settings.",
+            connection(c)
+        )),
+        _ => None,
+    }
+}
+
 /// The counts, what is missing, and what helps.
-fn reasons(early: &Early, time: &str) -> String {
-    let mut parts = vec![counts(early, time)];
+fn reasons(early: &Early, time: &str, off: Offset) -> String {
+    let mut parts = vec![counts(early, time, off)];
     parts.extend(conditions(early));
-    let mut only: Vec<String> = early
-        .iter()
-        .filter_map(|(_, t)| t.only.as_ref().map(connection))
-        .collect();
-    only.dedup();
-    parts.extend(only.iter().map(|name| {
-        format!("Earlier checks on other connections than this one ({name}) do not count.")
-    }));
-    if early.iter().any(|(_, t)| t.contract_helps) {
-        parts.push("A contracted speed in the settings can be compared at once.".into());
+    let others = |t: &TooEarly| {
+        let name = t.connection.as_ref().filter(|_| t.others_before)?;
+        Some(format!(
+            "Earlier checks on other connections than this one ({}) do not count.",
+            connection(name)
+        ))
+    };
+    // With too few checks nothing else matters yet.
+    let enough = || early.iter().filter(|(_, t)| !t.lacks(Need::Checks));
+    let more = enough().filter_map(|(_, t)| others(t));
+    for text in more.chain(early.iter().filter_map(|(_, t)| contract_hint(t))) {
+        if !parts.contains(&text) {
+            parts.push(text);
+        }
     }
     parts.join(" ")
+}
+
+/// How many checks a verdict rests on, when not all of them could be compared.
+fn partly_compared(known: &[(Phase, &LastDay)]) -> Vec<String> {
+    let mut texts: Vec<(Phase, String)> = known
+        .iter()
+        .filter(|(_, d)| d.compared < d.recent.count)
+        .map(|(p, d)| {
+            let others = match d.recent.count - d.compared {
+                1 => "other one",
+                _ => "others",
+            };
+            let text = format!(
+                "only {} of the {} checks could be compared: the {others} used a test server or \
+                 an hour of the day with too few earlier checks.",
+                d.compared, d.recent.count
+            );
+            (*p, text)
+        })
+        .collect();
+    let all = texts.len() == known.len();
+    texts.dedup_by(|b, a| a.1 == b.1);
+    let single = all && texts.len() == 1;
+    let name = |(p, text): &(Phase, String)| match single {
+        true => capital(text),
+        false => format!("{}: {text}", phase(*p)),
+    };
+    texts.iter().map(name).collect()
 }
 
 /// The direction that is not compared, next to the one that is.
@@ -327,13 +404,14 @@ const UNNAMED: &str = "the provider is not known (its lookup is off or failed), 
 
 /// Was the last day slower? The worse direction comes first. `until_now`: the chosen time
 /// ends now, otherwise the text says which day it means.
-pub fn headline(down: &DayReport, up: &DayReport, until_now: bool) -> (Mood, String, String) {
-    let time = if until_now {
-        "the last 24 h"
-    } else {
-        "the last 24 h of the chosen time"
-    };
-    let when = format!("in {time}");
+pub fn headline(
+    down: &DayReport,
+    up: &DayReport,
+    until_now: bool,
+    off: Offset,
+) -> (Mood, String, String) {
+    let time = last_24_h(until_now);
+    let when = format!("in the {time}");
     let mut known: Vec<(Phase, &LastDay)> = Vec::new();
     let mut early: Vec<(Phase, &TooEarly)> = Vec::new();
     for (p, report) in [(Phase::Download, down), (Phase::Upload, up)] {
@@ -342,7 +420,8 @@ pub fn headline(down: &DayReport, up: &DayReport, until_now: bool) -> (Mood, Str
             DayReport::TooEarly(t) => early.push((p, t)),
         }
     }
-    let mut basis = compared(&known);
+    let mut basis = vec![compared(&known)];
+    basis.extend(partly_compared(&known));
     let rank = |d: &LastDay| match mood(d) {
         Mood::Bad => 0,
         Mood::Warn => 1,
@@ -354,7 +433,7 @@ pub fn headline(down: &DayReport, up: &DayReport, until_now: bool) -> (Mood, Str
         return (
             Mood::Unknown,
             known_so_far(&early, time),
-            reasons(&early, time),
+            reasons(&early, time, off),
         );
     };
     let usual = |d: &LastDay| d.trend == Trend::Same && d.base.kind == ReferenceKind::Median;
@@ -364,7 +443,7 @@ pub fn headline(down: &DayReport, up: &DayReport, until_now: bool) -> (Mood, Str
     {
         let (d, u) = (number(d.recent.median), number(u.recent.median));
         let text = format!("Download and upload are as fast as usual: {d} and {u} Mbit/s {when}.");
-        return (Mood::Good, text, basis);
+        return (Mood::Good, text, basis.join(" "));
     }
     let lead = format!(
         "{} {}: {} {when}.",
@@ -379,9 +458,10 @@ pub fn headline(down: &DayReport, up: &DayReport, until_now: bool) -> (Mood, Str
         .collect();
     if let [(p, t)] = early.as_slice() {
         rest.push(not_compared(*p, t));
-        basis.push_str(&format!(" {}: {}", phase(*p), reasons(&early, time)));
+        basis.push(format!("{}: {}", phase(*p), reasons(&early, time, off)));
     }
-    (mood(first), format!("{lead} {}", rest.join(" ")), basis)
+    let line = format!("{lead} {}", rest.join(" "));
+    (mood(first), line, basis.join(" "))
 }
 
 fn period(p: Period) -> &'static str {
@@ -446,67 +526,203 @@ fn each(title: &str, list: &[Usual], second: Option<&[Usual]>) -> Option<String>
     (!parts.is_empty()).then(|| format!("{title}: {}", parts.join("; ")))
 }
 
-/// Why there is no share of slow checks.
-pub fn no_share(s: &PhaseSummary) -> String {
-    match s.usual.period {
-        _ if s.measured < MIN_CHECKS => "not enough data in the chosen time".into(),
-        _ if s.unnamed => UNNAMED.into(),
-        Period::Before => format!(
-            "too little earlier data to compare with, a test server needs {MIN_SERVER_CHECKS} \
-             checks on the same connection"
+fn checks(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "check" } else { "checks" })
+}
+
+/// Why a number of the chosen time has no comparison, in a few words. `counts` are the checks
+/// of that time, and `period` says where the checks to compare with come from.
+pub fn not_known(m: Missing, counts: &Counts, period: Period) -> String {
+    let (have, least) = (m.have, m.least);
+    match m.need {
+        Need::Checks if counts.all == 0 => "no check in this time".into(),
+        Need::Checks => {
+            let count = if have == 1 { "counts" } else { "count" };
+            let mut text = if have == counts.all {
+                format!("only {} in this time, and {least} are needed", checks(have))
+            } else {
+                format!(
+                    "{have} of {} in this time {count}, and {least} are needed",
+                    checks(counts.all)
+                )
+            };
+            if counts.busy > 0 {
+                text.push_str(&format!("; the computer was busy during {}", counts.busy));
+            }
+            if counts.incomplete > 0 {
+                let is = if counts.incomplete == 1 { "is" } else { "are" };
+                text.push_str(&format!("; {} {is} incomplete", counts.incomplete));
+            }
+            if counts.other_connection > 0 {
+                let n = counts.other_connection;
+                text.push_str(&format!("; {n} used another connection"));
+            }
+            text
+        }
+        Need::Provider => UNNAMED.into(),
+        Need::Earlier => "too little earlier data to compare with: no check that counts is from \
+                          before this time. Choose \"All\" to compare with the whole time"
+            .into(),
+        Need::Server => {
+            let earlier = match period {
+                Period::Before => "earlier ",
+                Period::WholeTime => "",
+            };
+            format!(
+                "the best known test server has {have} of the {least} {earlier}checks that are \
+                 needed"
+            )
+        }
+        Need::KnownServers => format!(
+            "only {} had enough to compare with on the same connection and server, and {least} \
+             are needed",
+            checks(have)
         ),
-        Period::WholeTime => format!(
-            "not enough data, a test server needs {MIN_SERVER_CHECKS} checks on the same connection"
+        Need::KnownHours => format!(
+            "only {} ran at hours of the day with enough earlier ones, and {least} are needed",
+            checks(have)
         ),
+        Need::SimilarHours => format!(
+            "the time before has {have} of the {least} checks at similar hours of the day that \
+             are needed"
+        ),
+        Need::Days => {
+            format!("enough checks are there for {have} of the {least} earlier days")
+        }
     }
 }
 
-pub fn insights(down: &PhaseSummary, up: &PhaseSummary, off: Offset) -> Vec<String> {
-    let line = |(name, s): (&str, &PhaseSummary)| {
-        let mut line = match s.share.percent() {
-            None => format!("{name}: {}.", no_share(s)),
-            Some(pct) => {
+/// Why there is no share of slow checks.
+pub fn no_share(s: &PhaseSummary) -> String {
+    let text = |m| not_known(m, &s.checks, s.usual.period);
+    s.missing.map(text).unwrap_or_default()
+}
+
+/// The lines below the banner. `day` is what the banner says: a reason that stands there is
+/// not said again.
+pub fn insights(speeds: [&PhaseSummary; 2], day: [&DayReport; 2], off: Offset) -> Vec<String> {
+    let said = |m: &Missing| {
+        let has = |d: &&DayReport| match d {
+            DayReport::TooEarly(t) => t.missing.contains(m),
+            DayReport::Compared(_) => false,
+        };
+        day.iter().any(has)
+    };
+    let line = |s: &PhaseSummary| {
+        let mut parts = Vec::new();
+        match (s.share.percent(), s.missing) {
+            (None, Some(m)) if !said(&m) => {
+                parts.push(format!("{}.", no_share(s)));
+                if let Some(first) = s.first_ms.filter(|_| m.need == Need::Earlier) {
+                    parts.push(format!(
+                        "The first check is from {}.",
+                        date_time(first, off)
+                    ));
+                }
+            }
+            (None, _) => {}
+            (Some(pct), _) => {
                 let usual = s.usually_slow_pct.map_or(String::new(), |usual| {
                     format!(", at these hours usually {usual:.0} %")
                 });
-                format!(
-                    "{name}: {} of {} checks were slow ({pct:.0} %){usual}.",
+                parts.push(format!(
+                    "{} of {} checks were slow ({pct:.0} %){usual}.",
                     s.share.slow, s.share.judged
-                )
+                ));
+                let open = s.measured - s.share.judged;
+                if open > 0 {
+                    parts.push(format!(
+                        "{open} more have too little to compare with on their connection and \
+                         server."
+                    ));
+                }
             }
-        };
-        let open = s.measured - s.share.judged;
-        if open > 0 && s.share.percent().is_some() {
-            line.push_str(&format!(
-                " {open} more have too little to compare with on their connection and server."
-            ));
         }
         if s.share.hides_slow() {
-            line.push_str(&format!(
-                " {} more were below the limit too, but this line usually scatters that much, so \
+            parts.push(format!(
+                "{} more were below the limit too, but this line usually scatters that much, so \
                  they are not counted.",
                 s.share.scattered
             ));
         }
         if let Some(h) = s.slowest_hours {
-            line.push_str(&format!(
-                " Slowest hours: {} to {} h, {:.0} % of the median of the same day.",
+            parts.push(format!(
+                "Slowest hours: {} to {} h, {:.0} % of the median of the same day.",
                 h.from,
                 h.to,
                 h.share * 100.0
             ));
         }
         if let Some(p) = s.longest_slow {
-            line.push_str(&format!(
-                " Longest slow period: {} from {} ({} checks).",
+            parts.push(format!(
+                "Longest slow period: {} from {} ({} checks).",
                 duration(p.to_ms - p.from_ms),
                 date_time(p.from_ms, off),
                 p.checks
             ));
         }
-        line
+        parts.join(" ")
     };
-    [("Download", down), ("Upload", up)].map(line).to_vec()
+    let [down, up] = speeds.map(line);
+    if down == up && !down.is_empty() {
+        return vec![format!("Download and upload: {down}")];
+    }
+    let named = [("Download", down), ("Upload", up)];
+    let some = named.into_iter().filter(|(_, text)| !text.is_empty());
+    some.map(|(name, text)| format!("{name}: {text}")).collect()
+}
+
+/// The box that stands in for the charts when no check fits.
+#[derive(Debug, PartialEq)]
+pub struct NoMatch {
+    pub title: &'static str,
+    pub text: String,
+    /// What the button does that takes back the filters and the time.
+    pub button: Option<&'static str>,
+}
+
+/// `in_time`: checks in the chosen time, whatever the filters say. `filtered`: some filter is
+/// set. `usual_time`: the chosen time is the one that the page starts with.
+pub fn no_match(
+    in_time: usize,
+    filtered: bool,
+    usual_time: bool,
+    last_ms: Option<i64>,
+    watched_ms: i64,
+    off: Offset,
+) -> NoMatch {
+    let button = match (filtered, usual_time) {
+        (true, _) => Some("Reset the filters"),
+        (false, false) => Some("Show the last 7 days"),
+        (false, true) => None,
+    };
+    if in_time > 0 {
+        let fits = if in_time == 1 {
+            "1 check is in this time, but it does not fit the filters.".into()
+        } else {
+            format!("{in_time} checks are in this time, but none fits the filters.")
+        };
+        return NoMatch {
+            title: "Nothing matches",
+            text: fits,
+            button,
+        };
+    }
+    let mut parts: Vec<String> = last_ms.map(|last| newest(last, off)).into_iter().collect();
+    if watched_ms > 0 {
+        parts.push(format!(
+            "The ping of every minute ran for {} of this time.",
+            duration(watched_ms)
+        ));
+    }
+    if button.is_none() {
+        parts.push("Choose \"All\" to see older checks.".into());
+    }
+    NoMatch {
+        title: "No check in this time",
+        text: parts.join(" "),
+        button,
+    }
 }
 
 pub fn server_verdict(v: &ServerVerdict) -> String {
@@ -1013,35 +1229,88 @@ mod tests {
             .collect()
     }
 
+    fn utc(_: f64) -> i32 {
+        0
+    }
+
+    fn day_of(checks: &[Measurement], set: &Settings, end: i64) -> [DayReport; 2] {
+        let all: Vec<&Measurement> = checks.iter().collect();
+        [Phase::Download, Phase::Upload].map(|phase| day_report(&all, phase, set, end))
+    }
+
+    fn say(checks: &[Measurement], end: i64) -> (String, String) {
+        let [down, up] = day_of(checks, &Settings::default(), end);
+        let (mood, line, basis) = headline(&down, &up, true, &utc);
+        assert_eq!(mood, Mood::Unknown);
+        (line, basis)
+    }
+
     // REQ-013
     #[test]
     fn too_early_gives_the_speeds_the_counts_and_what_is_missing() {
         let checks = owners_line();
-        let all: Vec<&Measurement> = checks.iter().collect();
         let end = MONDAY + 54 * HOUR - 1;
-        let day = |phase| day_report(&all, phase, &Settings::default(), end);
-        let (mood, line, basis) = headline(&day(Phase::Download), &day(Phase::Upload), true);
-        assert_eq!(mood, Mood::Unknown);
+        let (line, basis) = say(&checks, end);
         assert_eq!(
             line,
-            "The medians of the last 24 h are 60 Mbit/s for the download and 40 Mbit/s for the \
-             upload. It is too early to say whether that is usual."
+            "Last 24 h: 60 Mbit/s down, 40 Mbit/s up. Too early to say whether that is usual."
         );
+        let counts = "24 checks ran in the last 24 h, and 8 of them count. The other 16 do not, \
+                      because the computer was busy. The best known test server has 3 of the 10 \
+                      earlier checks that are needed.";
         assert_eq!(
             basis,
-            "24 checks ran in the last 24 h, and 8 of them count. The other 16 do not, because \
-             the computer was busy. The best known test server has 3 of the 10 earlier checks \
-             that are needed. Enough checks are there for 2 of the 3 earlier days that are \
-             needed. A contracted speed in the settings can be compared at once."
+            format!("{counts} A contracted speed in the settings can be compared at once.")
+        );
+        // There is a contract, but its box is not ticked for this wifi.
+        let set = Settings {
+            contract_down_mbps: Some(100.0),
+            contract_up_mbps: Some(40.0),
+            ..Settings::default()
+        };
+        let [down, up] = day_of(&checks, &set, end);
+        let (_, line, basis) = headline(&down, &up, false, &utc);
+        assert!(line.starts_with("Last 24 h of the chosen time: "), "{line}");
+        assert!(
+            basis.ends_with(
+                "Your contracted speed does not count for this connection (Wifi Home, Net): tick \
+                 it in the settings."
+            ),
+            "{basis}"
         );
     }
 
-    fn say(checks: &[Measurement], end: i64) -> (String, String) {
+    // REQ-013
+    #[test]
+    fn the_lines_below_the_banner_do_not_repeat_it() {
+        let checks = owners_line();
         let all: Vec<&Measurement> = checks.iter().collect();
-        let day = |phase| day_report(&all, phase, &Settings::default(), end);
-        let (mood, line, basis) = headline(&day(Phase::Download), &day(Phase::Upload), true);
-        assert_eq!(mood, Mood::Unknown);
-        (line, basis)
+        let set = Settings::default();
+        let day = day_of(&checks, &set, MONDAY + 54 * HOUR - 1);
+        let below = |now: &[&Measurement], before: Option<&[&Measurement]>| {
+            let of = |phase| summarize(now, before, phase, &set);
+            let [down, up] = &day;
+            insights([&of(Phase::Download), &of(Phase::Upload)], [down, up], &utc)
+        };
+        // The last 24 h: the reason is the one of the banner.
+        assert!(below(&all[30..], Some(&all[..30])).is_empty());
+        // Seven days, with nothing before them.
+        assert_eq!(
+            below(&all, Some(&[])),
+            [
+                "Download and upload: too little earlier data to compare with: no check that \
+                 counts is from before this time. Choose \"All\" to compare with the whole time. \
+                 The first check is from 1 Jan 2024, 00:00."
+            ]
+        );
+        // The whole time: a server has five of the checks.
+        assert_eq!(
+            below(&all, None),
+            [
+                "Download and upload: the best known test server has 5 of the 10 checks that are \
+              needed."
+            ]
+        );
     }
 
     // REQ-013
@@ -1052,8 +1321,8 @@ mod tests {
         let (line, basis) = say(&checks, MONDAY + 54 * HOUR - 1);
         assert_eq!(
             line,
-            "Speeds were measured only while the computer was busy: 61 Mbit/s for the download \
-             and 40 Mbit/s for the upload in the last 24 h. They say little about the line."
+            "Last 24 h: 61 Mbit/s down, 40 Mbit/s up, measured only while the computer was busy. \
+             That says little about the line."
         );
         assert_eq!(
             basis,
@@ -1064,7 +1333,7 @@ mod tests {
 
     // REQ-013
     #[test]
-    fn few_checks_and_mixed_reasons_are_counted_for_each_direction() {
+    fn few_checks_are_the_only_reason_and_counted_for_each_direction() {
         let mut checks = owners_line();
         checks.truncate(6);
         for (i, m) in checks.iter_mut().enumerate() {
@@ -1075,34 +1344,29 @@ mod tests {
         let (line, basis) = say(&checks, MONDAY + 6 * HOUR);
         assert_eq!(
             line,
-            "The medians of the last 24 h are 61.5 Mbit/s for the download and 40 Mbit/s for the \
-             upload. Too few checks count to compare that."
+            "Last 24 h: 61.5 Mbit/s down, 40 Mbit/s up. Too few checks to compare them."
         );
-        let known = "The best known test server has 0 of the 10 earlier checks that are needed. \
-                     Enough checks are there for 0 of the 3 earlier days that are needed.";
         assert_eq!(
             basis,
-            format!(
-                "6 checks ran in the last 24 h. Download: 4 of them count. The other 2 do not: \
-                 the computer was busy during 1, 1 used another connection. Upload: 3 of them \
-                 count. The other 3 do not: the computer was busy during 1, 1 is incomplete, 1 \
-                 used another connection. A comparison needs at least 5 checks that count, and \
-                 it has 4 (download) and 3 (upload). {known}"
-            )
+            "6 checks ran in the last 24 h. Download: 4 of them count. The other 2 do not: the \
+             computer was busy during 1, 1 used another connection. Upload: 3 of them count. The \
+             other 3 do not: the computer was busy during 1, 1 is incomplete, 1 used another \
+             connection. A comparison needs at least 5 checks that count, and it has 4 \
+             (download) and 3 (upload)."
         );
         // One check is no plural, and neither is one direction.
         checks[0].upload_mbps = None;
         let (line, _) = say(&checks[..1], MONDAY + HOUR);
         assert_eq!(
             line,
-            "The median of the last 24 h is 60 Mbit/s for the download. Too few checks count to \
-             compare that."
+            "Last 24 h: 60 Mbit/s down. Too few checks to compare them."
         );
         checks[0].upload_mbps = Some(40.0);
         let (_, basis) = say(&checks[..1], MONDAY + HOUR);
-        assert!(
-            basis.starts_with("1 check ran in the last 24 h, and it counts. A comparison needs"),
-            "{basis}"
+        assert_eq!(
+            basis,
+            "1 check ran in the last 24 h, and it counts. A comparison needs at least 5 checks \
+             that count, and it has 1."
         );
         let (_, basis) = say(&checks[..2], MONDAY + 2 * HOUR);
         assert!(
@@ -1116,13 +1380,19 @@ mod tests {
 
     // REQ-013
     #[test]
-    fn a_day_without_a_check_says_so() {
+    fn a_day_without_a_check_names_the_newest_one() {
         let (line, basis) = say(&owners_line(), MONDAY + 200 * HOUR);
         assert_eq!(line, "Not enough data in the last 24 h: no check ran.");
         assert_eq!(
             basis,
-            "The collector did not run then, or the filters leave its checks out. A comparison \
-             needs at least 5 checks that count, and it has 0."
+            "The newest check is from 3 Jan 2024, 05:00. SCSC measures only while the computer is \
+             awake and the collector runs. A comparison needs at least 5 checks that count, and it \
+             has 0."
+        );
+        let (_, basis) = say(&[], MONDAY);
+        assert!(
+            basis.starts_with("The collector did not run then, or the filters leave its"),
+            "{basis}"
         );
     }
 
@@ -1130,34 +1400,84 @@ mod tests {
     #[test]
     fn a_direction_that_lacks_more_has_its_own_sentence() {
         let mut checks = owners_line();
-        // Only the download is compared with one server, and one connection was left behind.
+        // The download always used one server, and another wifi was in use at first.
         for (i, m) in checks.iter_mut().enumerate() {
             m.under_load = false;
             m.download_server = Some("one".into());
-            if i < 3 {
+            if i < 6 {
                 m.ssid = Some("Office".into());
             }
         }
         let (_, basis) = say(&checks, MONDAY + 54 * HOUR - 1);
         assert_eq!(
             basis,
-            "24 checks ran in the last 24 h, and all of them count. Enough checks are \
+            "24 checks ran in the last 24 h, and all of them count. Download: Enough checks are \
              there for 2 of the 3 earlier days that are needed. Upload: The best known test \
-             server has 6 of the 10 earlier checks that are needed. Earlier checks on other \
+             server has 5 of the 10 earlier checks that are needed. Earlier checks on other \
              connections than this one (Wifi Home, Net) do not count. A contracted speed in the \
              settings can be compared at once."
         );
     }
 
+    // REQ-013
+    #[test]
+    fn checks_that_could_not_be_compared_are_named() {
+        let mut checks = owners_line();
+        for (i, m) in checks.iter_mut().enumerate() {
+            m.under_load = false;
+            m.started_at_ms += 24 * HOUR;
+            m.download_server = Some("one".into());
+            m.upload_server = Some("one".into());
+            if i >= 48 {
+                m.download_server = Some("new".into());
+            }
+        }
+        // The day before had checks too, so that three earlier days are known.
+        let mut all = owners_line();
+        all.truncate(24);
+        for m in &mut all {
+            m.under_load = false;
+            m.download_server = Some("one".into());
+            m.upload_server = Some("one".into());
+        }
+        all.append(&mut checks);
+        let end = MONDAY + 78 * HOUR - 1;
+        let [down, up] = day_of(&all, &Settings::default(), end);
+        let (_, line, basis) = headline(&down, &up, true, &utc);
+        assert_eq!(
+            line,
+            "Download and upload are as fast as usual: 61 and 40 Mbit/s in the last 24 h."
+        );
+        let only = "only 18 of the 24 checks could be compared: the others used a test server or \
+                    an hour of the day with too few earlier checks.";
+        assert!(basis.ends_with(&format!(" Download: {only}")), "{basis}");
+        let (_, _, basis) = headline(&down, &down, true, &utc);
+        assert!(basis.ends_with(&capital(only)), "{basis}");
+        let DayReport::Compared(mut day) = down else {
+            panic!("{down:?}");
+        };
+        day.compared = 23;
+        assert_eq!(
+            partly_compared(&[(Phase::Download, &day)]),
+            [
+                "Only 23 of the 24 checks could be compared: the other one used a test server or an \
+              hour of the day with too few earlier checks."
+            ]
+        );
+    }
+
+    // REQ-013
     #[test]
     fn a_direction_without_a_comparison_keeps_its_speed() {
         let mut early = TooEarly {
-            checks: DayChecks::default(),
+            checks: Counts::default(),
             mbps: Some(40.0),
             busy_mbps: None,
             missing: Vec::new(),
-            only: None,
-            contract_helps: false,
+            connection: None,
+            others_before: false,
+            contract: ContractUse::Counts,
+            last_ms: None,
         };
         let say = |t: &TooEarly| not_compared(Phase::Upload, t);
         assert_eq!(say(&early), "Upload: 40 Mbit/s, not compared yet.");
@@ -1166,19 +1486,112 @@ mod tests {
             say(&early),
             "Upload: 20 Mbit/s, measured only while the computer was busy."
         );
+    }
+
+    // REQ-013
+    #[test]
+    fn each_missing_condition_has_its_numbers() {
+        let counts = Counts {
+            all: 9,
+            counted: 4,
+            busy: 3,
+            incomplete: 1,
+            other_connection: 1,
+        };
+        let short =
+            |need, have, least| not_known(Missing { need, have, least }, &counts, Period::Before);
         assert_eq!(
-            missing(Need::KnownServers, "3", 5),
-            "A comparison needs at least 5 checks with a test server that has enough earlier \
-             ones, and it has 3."
+            short(Need::Checks, 4, 5),
+            "4 of 9 checks in this time count, and 5 are needed; the computer was busy during 3; \
+             1 is incomplete; 1 used another connection"
         );
+        let one = Counts {
+            all: 1,
+            counted: 1,
+            ..Counts::default()
+        };
+        let few = Missing {
+            need: Need::Checks,
+            have: 1,
+            least: 5,
+        };
         assert_eq!(
-            missing(Need::KnownHours, "14", 20),
-            "A comparison needs at least 20 checks at hours of the day with enough earlier ones, \
-             and it has 14."
+            not_known(few, &one, Period::Before),
+            "only 1 check in this time, and 5 are needed"
         );
+        let only = "A comparison needs at least";
+        for (need, long, text) in [
+            (
+                Need::KnownServers,
+                format!(
+                    "{only} 5 checks with a test server that has enough earlier ones, and it has 3."
+                ),
+                "only 3 checks had enough to compare with on the same connection and server, and \
+                 5 are needed",
+            ),
+            (
+                Need::KnownHours,
+                format!(
+                    "{only} 5 checks at hours of the day with enough earlier ones, and it has 3."
+                ),
+                "only 3 checks ran at hours of the day with enough earlier ones, and 5 are needed",
+            ),
+            (
+                Need::SimilarHours,
+                "The time before has 3 of the 5 checks at similar hours of the day that are \
+                 needed."
+                    .into(),
+                "the time before has 3 of the 5 checks at similar hours of the day that are needed",
+            ),
+            (
+                Need::Days,
+                "Enough checks are there for 3 of the 5 earlier days that are needed.".into(),
+                "enough checks are there for 3 of the 5 earlier days",
+            ),
+        ] {
+            assert_eq!(missing(need, "3", 5), long);
+            assert_eq!(short(need, 3, 5), text);
+        }
         assert_eq!(
-            missing(Need::SimilarHours, "8", 10),
-            "The time before has 8 of the 10 checks at similar hours of the day that are needed."
+            missing(Need::Earlier, "0", 1),
+            "There is no earlier check that counts."
+        );
+    }
+
+    // REQ-012
+    #[test]
+    fn an_empty_time_names_the_newest_check_and_the_way_back() {
+        let last = Some(MONDAY + 14 * HOUR);
+        let say = |in_time, filtered, usual, watched| {
+            no_match(in_time, filtered, usual, last, watched, &utc)
+        };
+        let newest = "The newest check is from 1 Jan 2024, 14:00. SCSC measures only while the \
+                      computer is awake and the collector runs.";
+        // A day switched off, and no filter is set.
+        assert_eq!(
+            say(0, false, false, 2 * HOUR),
+            NoMatch {
+                title: "No check in this time",
+                text: format!("{newest} The ping of every minute ran for 2 h of this time."),
+                button: Some("Show the last 7 days"),
+            }
+        );
+        let week = say(0, false, true, 0);
+        assert_eq!(
+            week.text,
+            format!("{newest} Choose \"All\" to see older checks.")
+        );
+        assert_eq!(week.button, None, "the button would change nothing");
+        let hidden = say(3, true, true, 0);
+        assert_eq!(hidden.title, "Nothing matches");
+        assert_eq!(
+            hidden.text,
+            "3 checks are in this time, but none fits the filters."
+        );
+        assert_eq!(hidden.button, Some("Reset the filters"));
+        assert_eq!(
+            say(1, true, true, 0).text,
+            "1 check is in this time, but it does not fit the filters."
         );
     }
 

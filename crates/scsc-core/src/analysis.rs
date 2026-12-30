@@ -35,7 +35,7 @@ pub use stats::{
     Spread, chi_square_tail, kruskal_wallis, mean, median, percentile, weighted_median,
 };
 pub use verdict::{
-    Change, DayChecks, DayReport, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind,
-    Settings, Share, SlowHours, SlowPeriod, TooEarly, Trend, change, day_report, earlier_from,
-    is_slow, last_day, last_day_unnamed, summarize,
+    Change, ContractUse, Counts, DayReport, LastDay, MIN_CHECKS, PhaseSummary, Reference,
+    ReferenceKind, Settings, Share, SlowHours, SlowPeriod, TooEarly, Trend, change,
+    change_or_missing, day_report, earlier_from, is_slow, last_day, last_day_unnamed, summarize,
 };

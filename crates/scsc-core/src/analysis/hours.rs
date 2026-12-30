@@ -13,7 +13,6 @@ const MIN_PER_HOUR: usize = 3;
 
 /// Fewer earlier days cannot tell how much days differ anyway.
 pub const MIN_EARLIER_DAYS: usize = 3;
-const DAY: i64 = 86_400_000;
 
 /// What a comparison needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +21,8 @@ pub enum Need {
     Checks,
     /// The name of the provider, or of the wifi.
     Provider,
+    /// Any check from before.
+    Earlier,
     /// Earlier checks with the best known one of the servers that are in use now.
     Server,
     /// Checks with a server that has enough earlier ones.
@@ -100,15 +101,6 @@ fn comparable(now: &[AtHour], earlier: &[usize; 24]) -> Result<[usize; 24], Miss
     missing.map_or(Ok(hours), Err)
 }
 
-fn few_days(days: &[f64]) -> Option<Missing> {
-    Missing::below(Need::Days, days.len(), MIN_EARLIER_DAYS)
-}
-
-/// Whether the earlier checks are from too few days, whatever their servers and hours are.
-pub(super) fn too_few_days(times: &[i64], values: &[AtHour]) -> Option<Missing> {
-    few_days(&by_day(times, values, &windows(values)))
-}
-
 /// Weight of an earlier check at each hour, so that together they have the hours of `now`.
 fn weights(now: &[usize; 24], earlier: &[usize; 24]) -> [f64; 24] {
     let mut weights = [0.0; 24];
@@ -131,13 +123,14 @@ pub(super) fn usual_mean(now: &[AtHour], before: &[AtHour]) -> Option<f64> {
 }
 
 impl Hours {
-    /// The times say which checks belong to the same day. `Err` when there are too few earlier
+    /// `before` starts with the local day of each check. `Err` when there are too few earlier
     /// checks at these hours, or too few earlier days.
     pub fn of(now: &[AtHour], before: (&[i64], &[AtHour])) -> Result<Self, Vec<Missing>> {
         let earlier = count(before.1);
         let windows = windows(before.1);
         let days = by_day(before.0, before.1, &windows);
-        match (comparable(now, &earlier), few_days(&days)) {
+        let few_days = Missing::below(Need::Days, days.len(), MIN_EARLIER_DAYS);
+        match (comparable(now, &earlier), few_days) {
             (Ok(used), None) => Ok(Self {
                 used,
                 earlier,
@@ -157,11 +150,12 @@ impl Hours {
         })
     }
 
-    /// Is the difference more than chance, for the checks and also for whole days?
-    pub fn differ(&self, times: &[i64], now: &[AtHour]) -> Option<bool> {
+    /// Is the difference more than chance, for the checks and also for whole days? `days` are
+    /// the local days of the checks.
+    pub fn differ(&self, days: &[i64], now: &[AtHour]) -> Option<bool> {
         /// Highest accepted chance that two times that are alike look this different.
         const CHANCE: f64 = 0.01;
-        let days = by_day(times, now, &self.windows);
+        let days = by_day(days, now, &self.windows);
         Some(days_moved(&days, &self.days)? && self.chance(now) < CHANCE)
     }
 
@@ -206,17 +200,22 @@ fn windows(before: &[AtHour]) -> Vec<Vec<f64>> {
 }
 
 /// One value for each day: the logarithm of the median of its checks, each as a share of what
-/// is usual at its hour. The checks of a day resemble each other, so many of them are not many proofs. With
-/// very few checks a day, a "day" lasts until it has enough of them.
-fn by_day(times: &[i64], values: &[AtHour], windows: &[Vec<f64>]) -> Vec<f64> {
+/// is usual at its hour. The checks of a day resemble each other, so many of them are not many
+/// proofs. A day is a local calendar day: with 24 hours from its first check, evenings that start
+/// earlier or later would slip from one day into the other. With very few checks a day, a "day"
+/// lasts until it has enough of them.
+fn by_day(local_days: &[i64], values: &[AtHour], windows: &[Vec<f64>]) -> Vec<f64> {
     const LEAST: usize = 3;
     let mut days: Vec<(i64, Vec<f64>)> = Vec::new();
-    for (time, (hour, v)) in times.iter().zip(values) {
+    for (local_day, (hour, v)) in local_days.iter().zip(values) {
         let usual = percentile(&windows[hour % 24], 0.5).filter(|u| *u > 0.0);
         let Some(usual) = usual else { continue };
         match days.last_mut() {
-            Some((start, day)) if time - *start < DAY || day.len() < LEAST => day.push(v / usual),
-            _ => days.push((*time, vec![v / usual])),
+            Some((last, day)) if last == local_day || day.len() < LEAST => {
+                *last = *local_day;
+                day.push(v / usual);
+            }
+            _ => days.push((*local_day, vec![v / usual])),
         }
     }
     let full = days.into_iter().filter(|(_, day)| day.len() >= LEAST);
@@ -228,15 +227,78 @@ fn by_day(times: &[i64], values: &[AtHour], windows: &[Vec<f64>]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::tests::{DAY, HOUR, MONDAY, Rng, hourly, refs};
+    use crate::analysis::{Settings, Trend, last_day};
+    use crate::{Measurement, Phase};
 
     /// With one check a day, a single check would be a weak proof for its day. Three of them
     /// count as one day, and a rest of fewer than three is left out.
     #[test]
     fn a_day_with_few_checks_lasts_until_it_has_enough() {
-        let times: Vec<i64> = (0..8).map(|day| day * DAY).collect();
+        let times: Vec<i64> = (0..8).collect();
         let speeds = [100.0, 100.0, 100.0, 50.0, 50.0, 50.0, 10.0, 10.0];
         let values: Vec<AtHour> = speeds.map(|v| (8, v)).to_vec();
         let days = by_day(&times, &values, &windows(&[(8, 100.0)]));
         assert_eq!(days, [0.0, 0.5_f64.ln()]);
+    }
+
+    // REQ-013
+    #[test]
+    fn evenings_that_start_earlier_or_later_are_days_of_their_own() {
+        let values = [(18, 100.0); 12];
+        // Three evenings with four checks each.
+        let evenings: Vec<i64> = (0..12).map(|i| i / 4).collect();
+        assert_eq!(by_day(&evenings, &values, &windows(&values)), [0.0; 3]);
+        // The first two checks need the next day to be enough, and that day stays whole.
+        let days = by_day(&[0, 0, 1, 1, 1, 1], &values[..6], &windows(&values));
+        assert_eq!(days, [0.0]);
+    }
+
+    /// Whole days differ, but no time is slower. The collector starts and stops at any hour, so
+    /// the first and the last day are only parts of one.
+    // REQ-013
+    #[test]
+    fn parts_of_days_and_evenings_are_no_finding() {
+        const RUNS: usize = 480;
+        let set = Settings::default();
+        let mut rng = Rng(91);
+        let named = |checks: &[Measurement], end: i64| {
+            let day = last_day(&refs(checks), Phase::Download, &set, end);
+            day.is_some_and(|d| !matches!(d.trend, Trend::Same | Trend::Unclear))
+        };
+        for differ in [0.1, 0.2] {
+            // Hours before the last day, then evenings.
+            for (hours, evenings) in [(42, 0), (60, 0), (130, 0), (0, 4), (0, 11)] {
+                let mut found = 0;
+                for run in 0..RUNS {
+                    let first = run % 24;
+                    let mut day = 0.0;
+                    let mut speed = |new_day: bool| {
+                        if new_day {
+                            day = differ * rng.normal();
+                        }
+                        100.0 * (day + 0.05 * rng.normal()).exp()
+                    };
+                    let mut checks = Vec::new();
+                    for evening in 0..evenings {
+                        let late = (run * 7 + evening * 25) % 60;
+                        let start = MONDAY + evening as i64 * DAY + 18 * HOUR;
+                        let list: Vec<f64> = (0..5).map(|i| speed(i == 0)).collect();
+                        checks.extend(hourly(start + late as i64 * 60_000, &list));
+                    }
+                    let mut end = MONDAY + evenings as i64 * DAY;
+                    if hours > 0 {
+                        let all = 0..first + hours + 24;
+                        let list: Vec<f64> = all.map(|h| speed(h % 24 == 0)).collect();
+                        checks = hourly(MONDAY + first as i64 * HOUR, &list[first..]);
+                        end = checks[checks.len() - 1].started_at_ms;
+                    }
+                    found += usize::from(named(&checks, end));
+                }
+                // 5 % of the runs, or 10 % when days differ a lot.
+                let most = if differ > 0.1 { RUNS / 10 } else { RUNS / 20 };
+                assert!(found <= most, "{differ}, {hours} h, {evenings}: {found}");
+            }
+        }
     }
 }

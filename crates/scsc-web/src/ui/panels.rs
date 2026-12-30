@@ -44,6 +44,7 @@ pub fn render(app: &mut App) {
 /// The parts that also change with new every-minute pings.
 pub fn render_pulses(app: &App) {
     render_tiles(app);
+    no_match(app);
     jitter(app);
     pulse_note(app);
 }
@@ -272,7 +273,7 @@ fn headline(app: &App) {
     let day = |phase| day_report(&checks, phase, set, end);
     let until_now = now - end < time::HOUR;
     let (down, up) = (day(Phase::Download), day(Phase::Upload));
-    let (mood, line, basis) = text::headline(&down, &up, until_now);
+    let (mood, line, basis) = text::headline(&down, &up, until_now, &dom::offset);
     set_text("headline", &line);
     set_text("basis", &basis);
     let (class, icon) = match mood {
@@ -283,6 +284,7 @@ fn headline(app: &App) {
     };
     with_id("headline-icon", |e| e.set_class_name(class));
     set_text("headline-icon", icon);
+    let day = [&down, &up];
     let (Some(down), Some(up)) = (app.summary(Phase::Download), app.summary(Phase::Upload)) else {
         return;
     };
@@ -295,10 +297,32 @@ fn headline(app: &App) {
     set_text("reference-text", &usual.unwrap_or_default());
     with_id("insights", |list| {
         dom::clear(list);
-        for line in text::insights(down, up, &dom::offset) {
+        for line in text::insights([down, up], day, &dom::offset) {
             add(list, &make("li", "", &line));
         }
     });
+}
+
+/// Whether the filters or the time leave nothing to show, and the way back.
+fn no_match(app: &App) {
+    let (from_ms, to_ms) = app.limits();
+    let time = Filter {
+        from_ms,
+        to_ms,
+        ..Filter::default()
+    };
+    let answer = text::no_match(
+        app.all.iter().filter(|m| time.matches(m)).count(),
+        app.prefs.filter != Filter::default(),
+        app.prefs.range == Range::default(),
+        app.all.last().map(|m| m.started_at_ms),
+        app.range_pulses.as_ref().map_or(0, |p| p.watched_ms),
+        &dom::offset,
+    );
+    set_text("nomatch-title", answer.title);
+    set_text("nomatch-text", &answer.text);
+    show("nomatch-reset", answer.button.is_some());
+    set_text("nomatch-reset", answer.button.unwrap_or_default());
 }
 
 fn render_tiles(app: &App) {
@@ -310,6 +334,7 @@ fn render_tiles(app: &App) {
         earlier: app.earlier().as_deref(),
         speeds: [down, up],
         pulses: app.range_pulses.as_ref(),
+        from_ms: app.bounds.from as i64,
         span_ms: (app.bounds.to - app.bounds.from) as i64,
         picked: app.prefs.filter.picks_connection(),
     });
