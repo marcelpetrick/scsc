@@ -103,7 +103,7 @@ pub enum MainOrigin {
     Between(Place, Place),
     /// At least half of the bad checks do not show where it starts.
     MostlyUnknown,
-    /// Several origins, none with half of the bad checks.
+    /// Several origins, none with more than half of the bad checks.
     Mixed,
 }
 
@@ -193,6 +193,10 @@ impl OriginShares {
         // "About equally" needs two that are close to each other and ahead of the rest.
         if second.1 * 3 >= first.1 * 2 && clear_lead(second.1, third.1) {
             return MainOrigin::Between(place(first), place(second));
+        }
+        // One place leads, but the lead may be chance: that is no mixture.
+        if first.1 * 2 > bad {
+            return MainOrigin::NotEnoughData;
         }
         MainOrigin::Mixed
     }
@@ -301,6 +305,7 @@ pub enum BloatPlace {
     /// Wifi or own router.
     HomeNetwork,
     Line,
+    /// Too few checks have a ping to the own router, or they do not show this delay.
     Unknown,
 }
 
@@ -313,8 +318,18 @@ pub struct Bufferbloat {
     pub place: BloatPlace,
 }
 
+fn bloat_grade(added_ms: f64) -> BloatGrade {
+    match added_ms {
+        v if v < 30.0 => BloatGrade::Good,
+        v if v < 60.0 => BloatGrade::Fair,
+        v if v < 200.0 => BloatGrade::Poor,
+        _ => BloatGrade::Bad,
+    }
+}
+
 /// `None` below `MIN_CHECKS` checks with both pings. The place needs as many checks that also
-/// have both pings to the own router, and compares only those.
+/// have both pings to the own router, and compares only those. They must be most of all checks
+/// or have the same grade: else they do not show the delay that the grade is about.
 pub fn bufferbloat(checks: &[&Measurement], phase: Phase) -> Option<Bufferbloat> {
     let more = |loaded: Option<f64>, idle: Option<f64>| Some((loaded? - idle?).max(0.0));
     let added = |m: &Measurement| {
@@ -335,13 +350,18 @@ pub fn bufferbloat(checks: &[&Measurement], phase: Phase) -> Option<Bufferbloat>
     if all.len() < MIN_CHECKS {
         return None;
     }
+    let count = all.len();
     let added_ms = median(all)?;
+    let grade = bloat_grade(added_ms);
     let (ways, homes): (Vec<f64>, Vec<f64>) = checks
         .iter()
         .filter_map(|m| Some((added(m)?, at_home(m)?)))
         .unzip();
     let place = match (median(ways), median(homes.iter().copied())) {
-        (Some(way), Some(home)) if homes.len() >= MIN_CHECKS => {
+        (Some(way), Some(home))
+            if homes.len() >= MIN_CHECKS
+                && (homes.len() * 2 > count || bloat_grade(way) == grade) =>
+        {
             if home * 2.0 >= way {
                 BloatPlace::HomeNetwork
             } else {
@@ -349,12 +369,6 @@ pub fn bufferbloat(checks: &[&Measurement], phase: Phase) -> Option<Bufferbloat>
             }
         }
         _ => BloatPlace::Unknown,
-    };
-    let grade = match added_ms {
-        v if v < 30.0 => BloatGrade::Good,
-        v if v < 60.0 => BloatGrade::Fair,
-        v if v < 200.0 => BloatGrade::Poor,
-        _ => BloatGrade::Bad,
     };
     Some(Bufferbloat {
         added_ms,
@@ -454,6 +468,51 @@ mod tests {
         };
         assert_eq!(main(4), MainOrigin::NotEnoughData);
         assert_eq!(main(5), MainOrigin::From(Origin::ProviderLine));
+    }
+
+    // REQ-010
+    /// One place has most of the bad checks, but too few to be sure: then it is wrong that
+    /// none stands out.
+    #[test]
+    fn a_leading_place_with_few_checks_is_not_called_a_mixture() {
+        let main = |calm: usize, home: usize, line: usize, unknown: usize| {
+            let paths = [
+                vec![path(1.0, Some(1.0), 1.0); calm],
+                vec![path(9.0, Some(10.0), 10.0); home],
+                vec![path(1.0, Some(10.0), 10.0); line],
+                vec![path(5.0, Some(5.0), 5.5); unknown],
+            ];
+            OriginShares::collect(paths.concat().into_iter(), 5.0).main()
+        };
+        assert_eq!(main(19, 4, 0, 1), MainOrigin::NotEnoughData);
+        assert_eq!(main(0, 6, 1, 0), MainOrigin::NotEnoughData);
+        assert_eq!(main(0, 4, 2, 2), MainOrigin::Mixed, "only half");
+    }
+
+    // REQ-010
+    /// The delay comes from the mobile network, whose router never answers. The few checks in
+    /// the wifi have no delay, so their router says nothing about it.
+    #[test]
+    fn the_place_of_a_delay_comes_from_checks_that_have_it() {
+        let slower = |added: f64, router: Option<f64>| {
+            let mut m = check(MONDAY, None);
+            (m.ping_ms, m.loaded_ping_ms) = (Some(20.0), Some(20.0 + added));
+            m.gateway_ping_ms = router.map(|_| 2.0);
+            m.gateway_loaded_ping_ms = router.map(|more| 2.0 + more);
+            m
+        };
+        let of = |checks: &[Measurement]| {
+            let b = bufferbloat(&refs(checks), Phase::Download).unwrap();
+            (b.added_ms, b.grade, b.place)
+        };
+        let mut checks = vec![slower(300.0, None); 30];
+        checks.extend(vec![slower(4.0, Some(3.0)); 10]);
+        assert_eq!(of(&checks), (300.0, BloatGrade::Bad, BloatPlace::Unknown));
+        // Most checks know the place; that their median has another grade does not matter.
+        let mut checks = vec![slower(28.0, Some(1.0)); 4];
+        checks.extend(vec![slower(40.0, Some(1.0)); 2]);
+        checks.extend(vec![slower(100.0, None); 4]);
+        assert_eq!(of(&checks), (40.0, BloatGrade::Fair, BloatPlace::Line));
     }
 
     /// The place when every check lost these percentages.

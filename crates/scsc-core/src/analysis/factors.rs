@@ -316,7 +316,9 @@ fn clear_pair(groups: &[Members]) -> Option<(&Side, &Side)> {
                 kruskal_wallis(&[a.values.clone(), b.values.clone()])
                     .is_some_and(|(_, p)| p * pairs < CHANCE)
             };
-            if times > largest && clear() {
+            // The time of day is tested by its days: they must say the same as all checks.
+            let agree = || median(a.values.clone()) > median(b.values.clone());
+            if times > largest && agree() && clear() {
                 largest = times;
                 found = Some((&a.side, &b.side));
             }
@@ -422,7 +424,7 @@ pub fn holm(chances: &[f64]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::tests::{MONDAY, check, refs};
+    use crate::analysis::tests::{DAY, HOUR, MONDAY, check, refs};
 
     /// A check with a lot of jitter or with little.
     fn jittery(high: bool) -> Measurement {
@@ -476,5 +478,34 @@ mod tests {
         let mut found = mirrors(&checks);
         found.sort_by_key(|(factor, _)| factor.label());
         assert_eq!(found, [(Factor::Battery, None), (Factor::PowerSave, None)]);
+    }
+
+    // REQ-010
+    /// Many checks on a few bad evenings raise the median of all evenings, but most evenings
+    /// were calmer than the mornings. The test counts days, so it must not name the evening.
+    #[test]
+    fn the_time_of_day_is_not_named_against_most_days() {
+        let found = |on_workdays: f64| {
+            let mut checks = Vec::new();
+            for day in 0..28 {
+                let mut add = |hour: i64, jitter: f64| {
+                    let mut m = check(MONDAY + day * DAY + hour * HOUR, None);
+                    m.ping_jitter_ms = Some(jitter + (day % 5) as f64 * 0.1);
+                    checks.push(m);
+                };
+                add(8, 5.0);
+                if day % 7 < 5 {
+                    add(18, on_workdays);
+                } else {
+                    (18..24).for_each(|hour| add(hour, 20.0));
+                }
+            }
+            let found = jitter_factors(&refs(&checks)).found;
+            let sides = |f: FactorResult| (f.factor, f.worse.label, f.better.label);
+            found.into_iter().map(sides).collect::<Vec<_>>()
+        };
+        assert_eq!(found(2.0), []);
+        let evening = ("evening (18-24 h)".into(), "morning (6-12 h)".into());
+        assert_eq!(found(15.0), [(Factor::TimeOfDay, evening.0, evening.1)]);
     }
 }

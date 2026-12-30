@@ -311,7 +311,7 @@ pub fn server_verdict(v: &ServerVerdict) -> String {
     match v {
         ServerVerdict::NotEnoughData => format!(
             "Not enough data to say whether the server matters: at least two servers need \
-             {MIN_SERVER_CHECKS} checks each on the same connection."
+             {MIN_SERVER_CHECKS} checks each on the same connection and during the same time."
         ),
         ServerVerdict::No => {
             "No clear difference between the servers: what is there is small or may be chance."
@@ -383,9 +383,9 @@ fn at_place(o: Origin) -> &'static str {
     }
 }
 
-fn about_equally(a: Place, b: Place) -> String {
+fn about_equally(a: Place, b: Place, of: &str) -> String {
     format!(
-        "about equally {} ({:.0} %) and {} ({:.0} % of the checks)",
+        "about equally {} ({:.0} %) and {} ({:.0} % of the {of})",
         at_place(a.origin),
         a.pct,
         at_place(b.origin),
@@ -432,7 +432,7 @@ pub fn heat_readout(cell: Option<String>, connections: usize) -> String {
 /// What the hint needs to know about the checks with its origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JitterFacts {
-    /// Most frequent connection type.
+    /// Most frequent connection type; wifi also below a VPN.
     pub conn: Option<ConnType>,
     /// Wifi power saving is mostly on.
     pub power_save: bool,
@@ -456,10 +456,10 @@ fn hint(o: Origin, facts: &JitterFacts) -> Option<String> {
             }
             text
         }
-        Origin::HomeNetwork if facts.conn.is_none() => {
-            "Compare wifi and a network cable for a day each.".into()
+        Origin::HomeNetwork if facts.conn == Some(ConnType::Ethernet) => {
+            "Try another cable or port, and restart the router.".into()
         }
-        Origin::HomeNetwork => "Try another cable or port, and restart the router.".into(),
+        Origin::HomeNetwork => "Compare wifi and a network cable for a day each.".into(),
         Origin::ProviderLine | Origin::ProviderOrBeyond if facts.queue_on_line => {
             "Ping rises a lot during transfers: limit the queue in the router (often called SQM \
              or QoS) to a little below the speed of the line."
@@ -503,7 +503,9 @@ pub fn jitter_answer(
         MainOrigin::From(o) => format!("Most high jitter starts in {}.", place(o)),
         MainOrigin::MostlyCalm => "The connection is mostly calm in the checks.".into(),
         MainOrigin::Mixed => "High jitter starts in different places, none stands out.".into(),
-        MainOrigin::Between(a, b) => format!("High jitter starts {}.", about_equally(a, b)),
+        MainOrigin::Between(a, b) => {
+            format!("High jitter starts {}.", about_equally(a, b, "checks"))
+        }
         MainOrigin::MostlyUnknown => {
             "There is high jitter, but most checks do not show where it starts.".into()
         }
@@ -519,7 +521,20 @@ pub fn jitter_answer(
         (_, MainOrigin::MostlyCalm) if checks != MainOrigin::MostlyCalm => {
             sentence.push_str(" The every-minute pings are mostly calm.");
         }
-        _ => {}
+        (_, MainOrigin::Between(a, b)) => {
+            let places = about_equally(a, b, "hours");
+            sentence.push_str(&format!(
+                " In the every-minute pings, high jitter starts {places}."
+            ));
+        }
+        (_, MainOrigin::Mixed) => sentence.push_str(
+            " In the every-minute pings, high jitter starts in different places, none stands out.",
+        ),
+        (_, MainOrigin::MostlyUnknown) => sentence.push_str(
+            " The every-minute pings show high jitter, but most hours do not show where it \
+             starts.",
+        ),
+        (_, MainOrigin::MostlyCalm | MainOrigin::NotEnoughData) => {}
     }
     let hint = from(checks)
         .or(from(pulses))
@@ -542,7 +557,9 @@ pub fn bufferbloat(p: Phase, b: Option<Bufferbloat>) -> String {
         (BloatGrade::Good, _) => "",
         (_, BloatPlace::HomeNetwork) => " It arises in the wifi or the own router.",
         (_, BloatPlace::Line) => " It arises on the line, not in the wifi.",
-        (_, BloatPlace::Unknown) => " The own router gave no value, so the place is not known.",
+        (_, BloatPlace::Unknown) => {
+            " The own router gave no value in too many checks, so the place is not known."
+        }
     };
     format!(
         "{name} adds {} ms to the ping ({grade}).{place}",
@@ -631,6 +648,88 @@ mod tests {
         assert_eq!(
             hint(true),
             format!("{cable} Wifi power saving is on: try to turn it off.")
+        );
+    }
+
+    // REQ-010
+    /// Only who uses a cable can try another one.
+    #[test]
+    fn the_hint_about_another_cable_is_only_for_a_cable() {
+        let hint = |conn| {
+            let facts = JitterFacts {
+                conn,
+                power_save: false,
+                queue_on_line: false,
+            };
+            hint(Origin::HomeNetwork, &facts).unwrap()
+        };
+        let cable = "Try another cable or port, and restart the router.";
+        let compare = "Compare wifi and a network cable for a day each.";
+        assert_eq!(hint(Some(ConnType::Ethernet)), cable);
+        assert_eq!(hint(Some(ConnType::Vpn)), compare);
+        assert_eq!(hint(Some(ConnType::Cellular)), compare);
+    }
+
+    // REQ-010
+    /// The bars below show the bad hours, so the text must not be silent about them.
+    #[test]
+    fn bad_every_minute_pings_are_named_also_without_one_place() {
+        let say = |pulses| {
+            let facts = |_| unreachable!("no single place, no hint");
+            jitter_answer(MainOrigin::MostlyCalm, pulses, facts).sentence
+        };
+        let place = |origin| Place { origin, pct: 50.0 };
+        let calm = "The connection is mostly calm in the checks.";
+        assert_eq!(
+            say(MainOrigin::Between(
+                place(Origin::HomeNetwork),
+                place(Origin::ProviderLine)
+            )),
+            format!(
+                "{calm} In the every-minute pings, high jitter starts about equally at home \
+                 (50 %) and in the line of the provider (50 % of the hours)."
+            )
+        );
+        assert_eq!(
+            say(MainOrigin::Mixed),
+            format!(
+                "{calm} In the every-minute pings, high jitter starts in different places, none \
+                 stands out."
+            )
+        );
+        assert_eq!(
+            say(MainOrigin::MostlyUnknown),
+            format!(
+                "{calm} The every-minute pings show high jitter, but most hours do not show \
+                 where it starts."
+            )
+        );
+        assert_eq!(say(MainOrigin::NotEnoughData), calm);
+    }
+
+    // REQ-009
+    #[test]
+    fn too_few_common_checks_of_the_servers_are_explained() {
+        assert_eq!(
+            server_verdict(&ServerVerdict::NotEnoughData),
+            "Not enough data to say whether the server matters: at least two servers need 10 \
+             checks each on the same connection and during the same time."
+        );
+    }
+
+    // REQ-010
+    /// Some checks can have a value of the router, only not enough of them.
+    #[test]
+    fn a_delay_without_a_place_says_why() {
+        let bloat = Bufferbloat {
+            added_ms: 300.0,
+            grade: BloatGrade::Bad,
+            place: BloatPlace::Unknown,
+        };
+        assert_eq!(
+            bufferbloat(Phase::Download, Some(bloat)),
+            "Download adds 300 ms to the ping (bad). The own router gave no value in too many \
+             checks, so the place is not known."
         );
     }
 

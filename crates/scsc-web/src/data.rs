@@ -9,7 +9,7 @@ use std::task::Poll;
 use scsc_core::analysis::{
     BloatGrade, BloatPlace, Bufferbloat, Origin, Path, Settings, bufferbloat,
 };
-use scsc_core::{Measurement, Phase};
+use scsc_core::{ConnType, Measurement, Phase};
 
 use crate::text::JitterFacts;
 
@@ -75,8 +75,13 @@ pub fn jitter_facts(checks: &[&Measurement], origin: Origin, set: &Settings) -> 
     let queue = |b: Bufferbloat| {
         b.place == BloatPlace::Line && matches!(b.grade, BloatGrade::Poor | BloatGrade::Bad)
     };
+    // Through a VPN the type is "VPN", but the values of the wifi below it are there.
+    let conn = |m: &&Measurement| {
+        let wifi = m.wifi_signal_dbm.is_some() || m.ssid.is_some();
+        if wifi { ConnType::Wifi } else { m.conn_type }
+    };
     JitterFacts {
-        conn: mostly(own.iter().map(|m| m.conn_type)),
+        conn: mostly(own.iter().map(conn)),
         power_save: mostly(own.iter().filter_map(|m| m.wifi_power_save)) == Some(true),
         queue_on_line: [Phase::Download, Phase::Upload]
             .into_iter()
@@ -152,5 +157,27 @@ mod tests {
         };
         assert!(!facts(280.0).queue_on_line, "the router is slow as well");
         assert!(facts(2.0).queue_on_line, "the router answers at once");
+    }
+
+    // REQ-010
+    /// A VPN hides the kind of the connection, but the values of the wifi are there.
+    #[test]
+    fn a_vpn_over_wifi_counts_as_wifi() {
+        let conn = |change: fn(&mut Measurement)| {
+            let mut m = check(1, 0, Some(90.0));
+            m.conn_type = ConnType::Vpn;
+            (m.ping_jitter_ms, m.gateway_jitter_ms) = (Some(10.0), Some(9.0));
+            change(&mut m);
+            jitter_facts(&[&m], Origin::HomeNetwork, &Settings::default()).conn
+        };
+        assert_eq!(
+            conn(|m| m.wifi_signal_dbm = Some(-60.0)),
+            Some(ConnType::Wifi)
+        );
+        assert_eq!(conn(|m| m.ssid = Some("Home".into())), Some(ConnType::Wifi));
+        assert_eq!(
+            conn(|m| m.link_speed_mbps = Some(1000.0)),
+            Some(ConnType::Vpn)
+        );
     }
 }
