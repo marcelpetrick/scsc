@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Proposes new stable versions once a week. The pipeline decides whether one fits (D-028).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build(deps)
+    groups:
+      # These must have the same version.
+      wasm-bindgen:
+        patterns:
+          - "wasm-bindgen*"
+      patches:
+        update-types:
+          - patch
+        exclude-patterns:
+          - "wasm-bindgen*"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci(deps)
+    groups:
+      actions:
+        patterns:
+          - "*"

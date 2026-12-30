@@ -13,6 +13,7 @@
 | 6 | v0.2.0: safe take-over of older databases, `scsc demo` can be stopped, clean paths in the terminal, updated crates, new pictures | REQ-017, 018, 019, 020 | done with the tag `v0.2.0` |
 | 7 | v0.3.0: state of the computer in every minute, waiting tasks, memory and swap; two new charts; service for the background | REQ-005, 020, 021, 022 | done with the tag `v0.3.0` |
 | 8 | v0.4.0: all-time totals, about screen, theme "Neon", lines over gaps, clear errors for files without write permission | REQ-018, 023, 024, 025, 026 | done with the tag `v0.4.0` |
+| 9 | v0.4.1: the answer at the top shows what is known and what is missing; findings of a review of the whole dashboard; Dependabot | REQ-009 to 013, 016, 018 | in work |
 
 ## Risks
 
@@ -54,3 +55,6 @@
 | 2026-12-28 | Why are the points not connected any more? | step 8, REQ-026 |
 | 2026-12-29 | Finish what is left, review everything again, fix all findings, update the documents, release v0.4.0 on GitHub | step 8 |
 | 2026-12-29 | Up to eight subagents for each coordinator | AGENTS.md |
+| 2026-12-30 | Review the whole dashboard and all its mechanics again, fix all findings | step 9 |
+| 2026-12-30 | "Not enough data" at the top is wrong, the data is there | step 9, REQ-013 |
+| 2026-12-30 | Turn on Dependabot and its help | step 9, D-028 |
