@@ -836,6 +836,7 @@ fn tiles_of(now: &[Measurement], earlier: Option<&[Measurement]>) -> Vec<Tile> {
     tiles(&Shown {
         now: &now,
         earlier,
+        known: &[],
         speeds: [&of(Phase::Download), &of(Phase::Upload)],
         pulses: None,
         from_ms: MONDAY,
@@ -988,6 +989,7 @@ fn the_outage_tile_says_how_long_it_watched() {
     let day = summarize(&[], None, Phase::Download, &Settings::default());
     let tile = |pulses: Option<&ApiPulses>, picked| {
         tiles(&Shown {
+            known: &[],
             now: &[],
             earlier: None,
             speeds: [&day, &day],

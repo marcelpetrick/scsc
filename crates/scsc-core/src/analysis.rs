@@ -32,7 +32,9 @@ pub use jitter::{
     OriginShares, OutageSummary, Path, Place, bufferbloat, jitter_origins, loss_place,
     outage_length_ms, outage_summary, pulse_origins,
 };
-pub use servers::{MIN_SERVER_CHECKS, ServerReport, ServerStat, ServerVerdict, by_server};
+pub use servers::{
+    MIN_SERVER_CHECKS, ServerReport, ServerStat, ServerVerdict, by_server, by_server_of_part,
+};
 pub use stats::{
     Spread, chi_square_tail, kruskal_wallis, mean, median, percentile, weighted_median,
 };

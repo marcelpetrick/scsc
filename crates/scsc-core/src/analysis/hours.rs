@@ -325,6 +325,8 @@ mod tests {
         let evenings = [(18, 21), (42, 45), (65, 69)];
         assert_eq!(whole(&evenings, 90), [-3, -2, -1]);
         assert_eq!(whole(&evenings, 6 * 24 + 18), [-6, -5, -4]);
+        // The later time begins late in the evening. Counted from there, the evenings would be cut.
+        assert_eq!(whole(&[(18, 21), (42, 45), (66, 69)], 92), [-3, -2, -1]);
         // The look is in the middle of an evening: the first half evening is no day.
         assert_eq!(whole(&[(18, 21), (42, 45), (66, 67)], 68), [-2, -1]);
         assert!(whole(&[], 5).is_empty());

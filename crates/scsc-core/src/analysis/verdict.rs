@@ -488,8 +488,8 @@ pub struct LastDay {
     /// from before, by a new list or by chance, and the two medians would tell something else.
     pub same_servers: Option<f64>,
     /// The share of the usual speed that the compared checks reached. Only set when the servers
-    /// are not the reason, but the other checks move the median: then it would contradict the
-    /// verdict.
+    /// alone are not the reason, but the other checks, or both together, move the median: then it
+    /// would contradict the verdict.
     pub compared_share: Option<f64>,
 }
 
@@ -500,7 +500,9 @@ impl LastDay {
         let share = |moved: f64| ((moved - 1.0).abs() > MOVED).then_some(pair.share);
         // Only the compared checks: the others say nothing about the servers.
         let same_servers = share(pair.now.median / pair.usual / pair.share);
-        let others = share(recent.median / pair.now.median);
+        // Each of the two can be small, and both together too much.
+        let others = share(recent.median / pair.now.median)
+            .or_else(|| share(recent.median / pair.usual / pair.share));
         Self {
             recent,
             compared: pair.now.count,
@@ -664,20 +666,21 @@ pub fn change(
     metric: Metric,
     least: f64,
 ) -> Option<Change> {
-    change_or_missing(now, earlier, metric, least).ok()
+    change_or_missing(now, earlier, &[], metric, least).ok()
 }
 
 /// Against similar hours of the earlier checks with the same servers on the same connection.
-/// `least`: smaller steps do not matter, whatever they are in percent. `Err` names the
-/// conditions of a comparison that are not met.
+/// `known`: the connections of all stored checks. `least`: smaller steps do not matter, whatever
+/// they are in percent. `Err` names the conditions of a comparison that are not met.
 pub fn change_or_missing(
     now: &[&Measurement],
     earlier: &[&Measurement],
+    known: &[Connection],
     metric: Metric,
     least: f64,
 ) -> Result<Change, Vec<Missing>> {
     const SIZEABLE_PCT: f64 = 10.0;
-    let pair = like_with_like(now, earlier, metric).map_err(|missing| {
+    let pair = like_with_like(now, earlier, known, metric).map_err(|missing| {
         // Without any earlier check, a server with 0 of them is only half of the reason.
         let counts = earlier.iter().filter(|m| metric.of_idle(m).is_some());
         match (
@@ -873,6 +876,55 @@ mod tests {
         let end = MONDAY + 4 * DAY - 1;
         let day = last_day(&refs(&checks), Phase::Download, &Settings::default(), end);
         assert_eq!(day.unwrap().trend, Trend::Same);
+    }
+
+    /// The other servers move the median by 9 %, and the checks that were not compared once more.
+    /// "A bit slower: 101 of 100 Mbit/s" would contradict itself.
+    // REQ-013
+    #[test]
+    fn two_small_reasons_together_are_one() {
+        let day = |recent: f64, compared: f64| {
+            let pair = Pair {
+                connection: Connection::of(&hourly(MONDAY, &[1.0])[0]),
+                now: Spread::of([compared]).unwrap(),
+                usual: 100.0,
+                share: 0.85,
+                clear: true,
+            };
+            LastDay::against_usual(Spread::of([recent]).unwrap(), pair, &Settings::default())
+        };
+        let both = day(101.0, 92.7);
+        assert_eq!((both.same_servers, both.compared_share), (None, Some(0.85)));
+        let one = day(92.7, 92.7);
+        assert_eq!((one.same_servers, one.compared_share), (None, None));
+    }
+
+    /// Two months ago this wifi had another provider, and only the caller knows it. So the tiles
+    /// and the servers must not be surer than the answer at the top.
+    // REQ-013
+    #[test]
+    fn a_second_provider_from_long_ago_counts_for_every_number() {
+        let mut checks = hourly(MONDAY, &[vec![100.0; 96], vec![40.0; 24]].concat());
+        for (i, m) in checks.iter_mut().enumerate() {
+            (m.conn_type, m.ssid) = (crate::ConnType::Wifi, Some("Home".into()));
+            m.isp = (i < 96).then(|| "Net".into());
+            m.download_server = Some("one".into());
+        }
+        let own = Connection::of(&checks[0]);
+        let other = Connection {
+            isp: Some("Other".into()),
+            ..own.clone()
+        };
+        let (all, known) = (refs(&checks), [own, other]);
+        let change =
+            |known| change_or_missing(&all[96..], &all[..96], known, Metric::Download, 0.0);
+        assert!(matches!(change(&[]), Ok(Change::Clear(_))));
+        let missing = change(&known).unwrap_err();
+        assert_eq!(missing[0].need, Need::Server);
+        let overall =
+            |known| crate::analysis::by_server_of_part(&all, known, Phase::Download).overall_mbps;
+        assert!(overall(&[]).is_some());
+        assert_eq!(overall(&known), None, "two lines have no common speed");
     }
 
     /// Five checks on a known server and five slow ones on a server with too few earlier checks.
@@ -1094,7 +1146,7 @@ mod tests {
             Some((Need::Provider, 0, 1))
         );
         // A key number has the same reasons.
-        let change = |now, before| change_or_missing(now, before, Metric::Download, 0.0);
+        let change = |now, before| change_or_missing(now, before, &[], Metric::Download, 0.0);
         let reason = |found: Result<Change, Vec<Missing>>| found.unwrap_err()[0].need;
         assert_eq!(reason(change(&all[72..], &[])), Need::Earlier);
         assert_eq!(reason(change(&all[72..], &all[..7])), Need::Server);

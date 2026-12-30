@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::connection::by_connection;
-use super::{Metric, Spread, kruskal_wallis, median};
+use super::connection::{Lines as Wifis, on_lines};
+use super::{Connection, Metric, Spread, kruskal_wallis, median};
 use crate::{Measurement, Phase};
 
 /// Servers with fewer checks are shown but not compared.
@@ -61,9 +61,10 @@ type Uses = Vec<(i64, f64)>;
 /// home and one that was only used at work differ by the line.
 type Lines<'a> = Vec<BTreeMap<&'a str, Uses>>;
 
-fn lines<'a>(checks: &[&'a Measurement], phase: Phase) -> Lines<'a> {
+fn lines<'a>(checks: &[&'a Measurement], known: &[Connection], phase: Phase) -> Lines<'a> {
     let mut lines = Lines::new();
-    for connection in by_connection(checks, Metric::speed(phase)) {
+    let wifis = Wifis::of(checks.iter().copied(), known);
+    for connection in on_lines(checks, Metric::speed(phase), &wifis) {
         let mut servers: BTreeMap<&str, Uses> = BTreeMap::new();
         for (m, mbps) in connection {
             if let Some(server) = server(m, phase) {
@@ -177,6 +178,15 @@ fn own_hosts<'a>(checks: &[&'a Measurement]) -> BTreeSet<(&'a str, &'a str)> {
 }
 
 pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
+    by_server_of_part(checks, &[], phase)
+}
+
+/// The same for a part of the checks. `known`: the connections of all of them.
+pub fn by_server_of_part(
+    checks: &[&Measurement],
+    known: &[Connection],
+    phase: Phase,
+) -> ServerReport {
     let metric = Metric::speed(phase);
     let hosts = own_hosts(checks);
     let mut groups: BTreeMap<&str, Group> = BTreeMap::new();
@@ -192,8 +202,9 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
             group.pings.extend(Metric::Ping.of(m));
         }
     }
-    let lines = lines(checks, phase);
-    let single = by_connection(checks, metric).len() == 1;
+    let lines = lines(checks, known, phase);
+    // One entry for each connection.
+    let single = lines.len() == 1;
     let speeds = groups.values().flat_map(|g| g.speeds.iter().copied());
     let overall_mbps = median(speeds).filter(|_| single);
     let mut rows: Vec<ServerStat> = groups

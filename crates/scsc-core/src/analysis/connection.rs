@@ -116,12 +116,7 @@ pub(super) fn first_unnamed(groups: &[Group]) -> bool {
 /// Checks and values of one connection.
 pub(super) type Group<'a> = Vec<(&'a Measurement, f64)>;
 
-/// The idle values of each connection, the most used one first; the later one wins a draw. For
-/// checks that are all there are; else see `on_lines`.
-pub(super) fn by_connection<'a>(checks: &[&'a Measurement], metric: Metric) -> Vec<Group<'a>> {
-    on_lines(checks, metric, &Lines::of(checks.iter().copied(), &[]))
-}
-
+/// The idle values of each connection, the most used one first; the later one wins a draw.
 pub(super) fn on_lines<'a>(
     checks: &[&'a Measurement],
     metric: Metric,
@@ -196,13 +191,15 @@ pub struct Pair {
 
 /// Takes the most used connection of `now` and its checks in `before`. Servers with too few
 /// earlier checks do not count. `Err` when too few checks are left on one side: another
-/// connection is no replacement, and neither are other hours or servers.
+/// connection is no replacement, and neither are other hours or servers. `known`: see
+/// `connections_of_part`.
 pub fn like_with_like(
     now: &[&Measurement],
     before: &[&Measurement],
+    known: &[Connection],
     metric: Metric,
 ) -> Result<Pair, Vec<Missing>> {
-    let lines = Lines::of(now.iter().chain(before).copied(), &[]);
+    let lines = Lines::of(now.iter().chain(before).copied(), known);
     let main = on_lines(now, metric, &lines).into_iter().next();
     compare(&main.unwrap_or_default(), before, metric, &lines)
 }
@@ -530,7 +527,7 @@ mod tests {
         checks.extend(hourly(MONDAY + 3 * DAY, &[50.0; 3]));
         let all = refs(&checks);
         let set = Settings::default();
-        let group = &by_connection(&all, Metric::Download)[0];
+        let group = &on_lines(&all, Metric::Download, &Lines::of(all.iter().copied(), &[]))[0];
         assert_eq!(without_slow_days(group, Metric::Download).len(), 9);
 
         let usual = References::of(&all, None, Phase::Download, &set);

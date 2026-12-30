@@ -76,6 +76,8 @@ pub struct Shown<'a> {
     pub now: &'a [&'a Measurement],
     /// The checks before the chosen time; `None` when all are shown.
     pub earlier: Option<&'a [&'a Measurement]>,
+    /// The connections of all stored checks.
+    pub known: &'a [Connection],
     /// Download and upload.
     pub speeds: [&'a PhaseSummary; 2],
     pub pulses: Option<&'a ApiPulses>,
@@ -95,7 +97,7 @@ fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
     let current = Spread::of(values);
     let change = shown
         .earlier
-        .map(|earlier| change_or_missing(shown.now, earlier, kind.metric, kind.least));
+        .map(|earlier| change_or_missing(shown.now, earlier, shown.known, kind.metric, kind.least));
     let (note, tone) = match change {
         _ if current.is_none() => {
             let busy = |m: &&Measurement| m.under_load && kind.metric.of(m).is_some();
@@ -278,6 +280,7 @@ mod tests {
         let list = tiles(&Shown {
             now: &now,
             earlier: None,
+            known: &[],
             speeds: [&down, &up],
             pulses: None,
             from_ms: 0,
@@ -314,6 +317,7 @@ mod tests {
             outage_tile(&Shown {
                 now: &[],
                 earlier: None,
+                known: &[],
                 speeds: [&day, &day],
                 pulses: Some(&pulses),
                 from_ms: 5 * DAY,
