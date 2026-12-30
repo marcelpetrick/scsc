@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use scsc_core::{Computer, Pulse, PulseReply};
 
+use super::Awake;
 use super::hop;
 use super::load::Meter;
 use super::netinfo::{self, INTERNET_V4, INTERNET_V6, Route};
@@ -33,10 +34,13 @@ pub struct Pulser {
     /// For networks without IPv4. Otherwise the watch would show one long outage there.
     internet_v6: SocketAddr,
     known: Known,
+    /// Since the ping before.
+    awake: Option<Awake>,
     meter: Meter,
 }
 
-/// Valid until the route changes.
+/// Valid until the route changes or is gone, or the computer sleeps. After that it can be in
+/// another network, also when the route looks the same: many routers have the same address.
 #[derive(Default)]
 struct Known {
     route: Option<Route>,
@@ -97,6 +101,7 @@ impl Pulser {
             internet_v4: (INTERNET_V4, PORT).into(),
             internet_v6: (INTERNET_V6, PORT).into(),
             known: Known::default(),
+            awake: None,
             meter: Meter::default(),
         }
     }
@@ -111,7 +116,12 @@ impl Pulser {
         let at_ms = Timestamp::now().as_millisecond();
         // First, so that the programs started below are not counted.
         let computer = self.meter.read(system);
+        let before = self.awake.replace(Awake::start(system));
+        if before.is_some_and(|awake| awake.slept(system)) {
+            self.known = Known::default();
+        }
         let Some(route) = netinfo::default_route(system) else {
+            self.known = Known::default();
             return offline(at_ms, computer);
         };
         let target = if route.ipv6_only {
@@ -389,6 +399,54 @@ mod tests {
         let (gateway, isp_hop, internet) = ping((Some("10.0.0.1"), false, false, false));
         assert_eq!((gateway, isp_hop), (NotTried, NotTried));
         assert!(matches!(internet, Ms(_)));
+    }
+
+    /// At home everything answers. The other network has the same address for its router, and
+    /// only TCP works in it.
+    #[test]
+    fn another_network_with_the_same_router_address_is_not_an_outage() {
+        use PulseReply::{Lost, Ms, NotTried};
+        let home = (Some("192.168.1.1"), true, true, true);
+        let elsewhere = (Some("192.168.1.1"), false, false, false);
+        let away = (None, false, false, false);
+        // What happens in between: seconds asleep, and whether a ping finds no network.
+        for (asleep, unplugged) in [(0, false), (120, false), (0, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("proc")).unwrap();
+            let uptime = |seconds: u32| {
+                let text = format!("{seconds}.25 99.00\n");
+                std::fs::write(dir.path().join("proc/uptime"), text).unwrap();
+            };
+            uptime(1_000);
+            let answers: Mutex<Answers> = Mutex::new(home);
+            let never = AtomicBool::new(false);
+            let system = System::fake(dir.path(), &never, |program, args| {
+                answer(*answers.lock().unwrap(), program, args)
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut pulser = Pulser {
+                internet_v4: listener.local_addr().unwrap(),
+                ..Pulser::default()
+            };
+            let mut ping = |now: Answers| {
+                *answers.lock().unwrap() = now;
+                let pulse = pulser.ping_on(&system);
+                (pulse.gateway, pulse.isp_hop, pulse.internet)
+            };
+            assert_eq!(ping(home), (Ms(1.0), Ms(5.0), Ms(9.0)));
+            if unplugged {
+                assert_eq!(ping(away), (NotTried, NotTried, Lost));
+            }
+            uptime(1_000 + asleep);
+            let found = ping(elsewhere);
+            if asleep == 0 && !unplugged {
+                // The same network: now they are silent.
+                assert_eq!(found, (Lost, Lost, Lost));
+            } else {
+                assert_eq!((found.0, found.1), (NotTried, NotTried), "{asleep}");
+                assert!(matches!(found.2, Ms(_)), "{asleep}: {found:?}");
+            }
+        }
     }
 
     #[test]

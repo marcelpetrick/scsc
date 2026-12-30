@@ -294,11 +294,18 @@ impl<H: Host> Collector<H> {
         if action == Action::Check && self.scheduler.may_check(now, &starts) {
             return self.check(now);
         }
-        let due = self.scheduler.plan(now, &starts);
+        let missed = self.scheduler.missed(now);
+        let time = report::local_time(self.scheduler.plan(now, &starts));
         if !std::mem::replace(&mut self.announced, true) {
-            let time = report::local_time(due);
             self.host
                 .log(&format!("Next check: {time}, then once in every hour"));
+        } else if let Some(missed) = missed {
+            // Else nothing explains an hour without a check.
+            self.host.log(&format!(
+                "The check planned for {} did not run, for example because the computer slept. \
+                 Next check: {time}",
+                report::local_time(missed)
+            ));
         }
         self.host.wait(Duration::ZERO)
     }
@@ -738,6 +745,32 @@ mod tests {
             assert!(c.store.interrupted().unwrap().is_empty());
             assert!(c.host.logs[0].contains("was interrupted"));
         }
+    }
+
+    #[test]
+    fn a_missed_moment_is_told_with_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = collector(dir.path(), fake(5), false);
+        c.step();
+        let missed = c.host.logs[0]
+            .strip_prefix("Next check: ")
+            .and_then(|l| l.split_once(','))
+            .unwrap()
+            .0
+            .to_string();
+        // The computer sleeps until the third hour.
+        c.host.now = T0 + 2 * HOUR + 10 * 60_000;
+        c.run();
+        let hours: Vec<i64> = c.host.checks.iter().map(|s| (s - T0) / HOUR).collect();
+        assert_eq!(hours, [2, 3, 4]);
+        let next = report::local_time(c.host.checks[0]);
+        let told = format!(
+            "The check planned for {missed} did not run, for example because the computer slept. \
+             Next check: {next}"
+        );
+        assert_eq!(c.host.logs[1], told);
+        // Once, and never for a check that ran.
+        assert_eq!(c.host.logs.len(), 2 + 3, "{:?}", c.host.logs);
     }
 
     #[test]

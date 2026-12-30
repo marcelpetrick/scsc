@@ -349,7 +349,7 @@ pub struct Db {
 impl Db {
     /// Opens the file read-only. `None` when there is no database yet.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>> {
-        if !path.exists() {
+        if !exists(path)? {
             return Ok(None);
         }
         let (conn, version, unchanging) = connect_to_read(path).map_err(|e| e.of(path))?;
@@ -465,8 +465,12 @@ impl Db {
             let (Some(first), Some(last)) = (edge("MIN")?, edge("MAX")?) else {
                 return Ok(no_pulses());
             };
-            let mut summary = PulseSummary::new(first, last, self.gateway_answers(first, last)?);
-            for pulse in self.lost_before(first)?.iter().rev() {
+            let before = self.lost_before(first)?;
+            // An outage can be longer than the time around the range in which the router is
+            // looked for, so look around its start.
+            let start = before.last().map_or(first, |pulse| pulse.at_ms);
+            let mut summary = PulseSummary::new(first, last, self.gateway_answers(start, last)?);
+            for pulse in before.iter().rev() {
                 summary.push_outside(pulse);
             }
             self.each_pulse("BETWEEN ?1 AND ?2 ORDER BY at_ms", [first, last], |pulse| {
@@ -630,15 +634,13 @@ impl Db {
         })
     }
 
-    /// Main file plus write-ahead log.
+    /// Main file plus write-ahead log, which lies beside the real file, not beside a link.
     fn size(&self) -> Result<u64> {
-        let main = std::fs::metadata(&self.path)
-            .map_err(|e| StoreError::Io(self.path.clone(), e))?
-            .len();
-        let mut wal = self.path.clone().into_os_string();
-        wal.push("-wal");
+        let real = self.path.canonicalize();
+        let main = real.and_then(|real| Ok((std::fs::metadata(&real)?.len(), real)));
+        let (main, real) = main.map_err(|e| StoreError::Io(self.path.clone(), e))?;
         // The log does not exist while nobody writes.
-        Ok(main + std::fs::metadata(wal).map_or(0, |m| m.len()))
+        Ok(main + std::fs::metadata(beside(&real, "-wal")).map_or(0, |m| m.len()))
     }
 
     fn pragma(&self, name: &str) -> Result<u64> {
@@ -677,7 +679,7 @@ impl Deref for Store {
 impl Store {
     /// True when opening this file would change its format.
     pub fn is_older(path: &Path) -> Result<bool> {
-        if !path.exists() {
+        if !exists(path)? {
             return Ok(false);
         }
         let version = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -707,7 +709,7 @@ impl Store {
     }
 
     fn open_checked(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
-        if path.exists() {
+        if exists(path)? {
             // Look first without write access: a foreign file must stay untouched.
             let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             schema_version(&conn, path)?;
@@ -1067,6 +1069,16 @@ fn read_computer(r: &Row<'_>) -> rusqlite::Result<Computer> {
         cpu_wait_pct: share(9)?,
         mem_wait_pct: share(10)?,
     })
+}
+
+/// An error when nobody can tell, for example in a folder that the user may not enter: a file
+/// that cannot be reached is not a missing one.
+fn exists(path: &Path) -> Result<bool> {
+    match path.try_exists() {
+        // Nothing can lie below a file.
+        Err(e) if e.kind() == ErrorKind::NotADirectory => Ok(false),
+        found => found.map_err(|e| StoreError::Io(path.into(), e)),
+    }
 }
 
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -2319,6 +2331,32 @@ mod tests {
     }
 
     #[test]
+    fn a_long_outage_has_the_same_place_for_every_range() {
+        const MINUTE: i64 = 60_000;
+        let (_dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        // The router answers for ten minutes, then nothing does for three days.
+        let last = 10 + 3 * 1_440;
+        let pulses: Vec<Pulse> = (0..=last)
+            .map(|m| {
+                let mut p = pulse(m * MINUTE);
+                if m >= 10 {
+                    p.gateway = PulseReply::Lost;
+                    p.internet = PulseReply::Lost;
+                }
+                p
+            })
+            .collect();
+        store.insert_pulses(&pulses).unwrap();
+        let all = store.pulses(None, None).unwrap().outages;
+        assert_eq!((all.len(), all[0].gateway_lost), (1, Some(true)));
+        for minutes in [1_440, 60] {
+            let from = Some((last - minutes) * MINUTE);
+            assert_eq!(store.pulses(from, None).unwrap().outages, all);
+        }
+    }
+
+    #[test]
     fn one_insert_deletes_one_tenth_even_far_above_the_limit() {
         let (_dir, path) = temp();
         let mut store = Store::open(&path, NO_LIMIT).unwrap();
@@ -2813,6 +2851,47 @@ mod tests {
         std::fs::write(beside(&real, "-wal"), "").unwrap();
         assert!(log_exists(&real) && log_exists(&link));
         assert!(log_exists(&dir.path().join("none.db")), "not known");
+    }
+
+    #[test]
+    fn the_size_holds_the_log_also_through_a_link() {
+        let (dir, path) = temp();
+        let mut store = Store::open(&path, NO_LIMIT).unwrap();
+        // A stored check empties the log, but the mark of its start stays there.
+        store.begin_check(1).unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let size = store.info().unwrap().size_bytes;
+        assert!(size > std::fs::metadata(&path).unwrap().len(), "no log");
+        let linked = Db::open_read_only(&link).unwrap().unwrap();
+        assert_eq!(linked.info().unwrap().size_bytes, size);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_reached_is_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("closed");
+        let path = folder.join("a.db");
+        drop(Store::open(&path, NO_LIMIT).unwrap());
+        let rights = |mode| {
+            std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        rights(0o000);
+        // Nothing is forbidden to root.
+        let forbidden = std::fs::metadata(&path).is_err();
+        let read = Db::open_read_only(&path).map(|db| db.is_some());
+        let older = Store::is_older(&path);
+        let opened = Store::open(&path, None).map(|_| true);
+        rights(0o700);
+        if forbidden {
+            for result in [read, older, opened] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, StoreError::Io(..)), "{error}");
+                let start = format!("{}: ", path.display());
+                assert!(error.to_string().starts_with(&start), "{error}");
+            }
+        }
     }
 
     #[test]

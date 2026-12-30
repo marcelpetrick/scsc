@@ -336,6 +336,57 @@ fn offline_is_failed_with_a_reason() {
     assert!(server.requests().is_empty());
 }
 
+#[test]
+fn a_check_during_which_the_computer_slept_has_failed() {
+    let server = TestServer::start(Mode::Normal);
+    let mut plan = local_plan(&server, &server);
+    plan.lookup_isp = false;
+    // Time since the start of the system before and after the pings, and whether that was sleep.
+    for (before, after, slept) in [
+        (Some("500.10 9.00"), Some("30500.10 9.00"), true),
+        (Some("500.10 9.00"), Some("500.90 9.00"), false),
+        (Some("500.10 9.00"), None, false),
+        (None, Some("30500.10 9.00"), false),
+        (Some("500.10 9.00"), Some("strange"), false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        laptop(root.path());
+        let uptime = |text: Option<&str>| {
+            let path = root.path().join("proc/uptime");
+            match text {
+                Some(text) => fs::write(path, text).unwrap(),
+                None => drop(fs::remove_file(path)),
+            }
+        };
+        uptime(before);
+        let calls = AtomicUsize::new(0);
+        let system = System::fake(root.path(), &NEVER, |program, args| {
+            if program == "ping" {
+                uptime(after);
+            }
+            tools(&calls, program, args)
+        });
+        let outcome = run_on(&plan, &system);
+        let m = outcome.measurement;
+        assert_eq!(m.status == Status::Failed, slept, "{before:?} {after:?}");
+        if !slept {
+            assert!(m.download_mbps.is_some() && m.ping_ms.is_some());
+            continue;
+        }
+        let reason = "the computer slept during the check";
+        assert_eq!(m.error.as_deref(), Some(reason));
+        assert_eq!(
+            (m.hostname.as_str(), m.conn_type),
+            ("laptop", ConnType::Other)
+        );
+        assert!(m.finished_at_ms >= m.started_at_ms);
+        // Nothing is known, and nothing is zero.
+        assert_eq!((m.ping_ms, m.packet_loss_pct), (None, None));
+        assert_eq!((m.download_mbps, m.upload_mbps), (None, None));
+        assert!(outcome.samples.is_empty() && outcome.pings.is_empty());
+    }
+}
+
 /// Uses the real tools of this computer, but the stop comes before any traffic.
 #[test]
 fn stopped_check_gives_nothing() {

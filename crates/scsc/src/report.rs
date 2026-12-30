@@ -8,7 +8,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use scsc_core::{Measurement, Outage, Status, Totals};
+use scsc_core::{ApiPulses, Measurement, Outage, Status, Totals};
 
 use crate::store::{Cleanup, Info};
 
@@ -178,6 +178,32 @@ pub fn outage(o: &Outage) -> String {
     )
 }
 
+/// The outages of the last `span_ms`, one line each, for `scsc status`. "None" alone could mean
+/// that nobody looked, so the watched time follows.
+pub fn outages(watch: &ApiPulses, span_ms: i64) -> String {
+    if watch.watched_ms == 0 {
+        return "  unknown, the every-minute watch did not run\n".into();
+    }
+    // Edges and pauses are rounded, so the watch can seem longer than the time.
+    let watched = duration(watch.watched_ms.min(span_ms));
+    let watched = format!("watched for {watched} of {}\n", duration(span_ms));
+    if watch.outages.is_empty() {
+        return format!("  none, {watched}");
+    }
+    let lines = watch.outages.iter().map(|o| format!("  {}\n", outage(o)));
+    lines.collect::<String>() + "  " + &watched
+}
+
+fn duration(ms: i64) -> String {
+    let minutes = ms / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "less than 1 min".into(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
 /// What was done since the beginning, several lines for `scsc status`.
 pub fn totals(t: &Totals) -> String {
     let Some(since) = t.since_ms else {
@@ -311,6 +337,40 @@ mod tests {
         assert!(outage(&o).contains("did not answer either"));
         o.gateway_lost = Some(false);
         assert!(outage(&o).contains("2 pings lost, the own router answered"));
+    }
+
+    #[test]
+    fn no_outage_says_how_long_it_was_watched() {
+        const MINUTE: i64 = 60_000;
+        const DAY: i64 = 1_440 * MINUTE;
+        let mut watch = crate::store::no_pulses();
+        let unknown = "  unknown, the every-minute watch did not run\n";
+        assert_eq!(outages(&watch, DAY), unknown);
+        for (minutes, time) in [
+            (1, "1 min"),
+            (60, "1 h"),
+            (125, "2 h 5 min"),
+            (1_440, "24 h"),
+            // Edges are rounded, so the watch can seem longer than the time.
+            (1_442, "24 h"),
+        ] {
+            watch.watched_ms = minutes * MINUTE;
+            let none = format!("  none, watched for {time} of 24 h\n");
+            assert_eq!(outages(&watch, DAY), none);
+        }
+        watch.watched_ms = MINUTE / 2;
+        assert!(outages(&watch, DAY).contains("none, watched for less than 1 min of"));
+        let lost = Outage {
+            first_lost_ms: 0,
+            last_lost_ms: MINUTE,
+            lost_pings: 2,
+            gateway_lost: None,
+        };
+        watch.watched_ms = 60 * MINUTE;
+        watch.outages = vec![lost.clone(), lost.clone()];
+        let line = format!("  {}\n", outage(&lost));
+        let all = format!("{line}{line}  watched for 1 h of 24 h\n");
+        assert_eq!(outages(&watch, DAY), all);
     }
 
     #[test]

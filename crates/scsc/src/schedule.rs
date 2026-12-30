@@ -71,6 +71,11 @@ impl Scheduler {
         due
     }
 
+    /// The planned moment if it has passed without a check. The next plan replaces it.
+    pub fn missed(&self, now: i64) -> Option<i64> {
+        self.due.filter(|due| now - due > MAX_LATE)
+    }
+
     /// False when another check, for example `scsc once`, came first.
     pub fn may_check(&self, now: i64, starts: &[i64]) -> bool {
         starts

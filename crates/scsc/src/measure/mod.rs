@@ -54,15 +54,58 @@ pub fn run_until(plan: &Plan, stop: &AtomicBool) -> Option<Outcome> {
 
 /// After a stop, each step ends at once and the next ones do nothing.
 fn run_on(plan: &Plan, system: &System) -> Outcome {
+    let awake = Awake::start(system);
     let blank = blank(system);
-    match netinfo::connection(system) {
+    let slept = Measurement {
+        // Not `None`: that would claim that there was no connection.
+        conn_type: ConnType::Other,
+        ..blank.clone()
+    };
+    let outcome = match netinfo::connection(system) {
         Some(connection) => check(plan, system, &connection, blank),
-        None => offline(blank),
+        None => unmeasured(blank, "offline: no default route"),
+    };
+    if awake.slept(system) {
+        // Speed, loss and times can all be wrong then, and nothing tells which of them.
+        return unmeasured(slept, "the computer slept during the check");
+    }
+    outcome
+}
+
+/// Notices whether the computer slept. `Instant` rests during a sleep, but the time since the
+/// start of the system goes on. Nobody can set either of them, unlike the clock.
+struct Awake {
+    begin: Instant,
+    /// Seconds. `None` when not known; then no sleep is noticed.
+    uptime: Option<f64>,
+}
+
+impl Awake {
+    /// A shorter sleep looks like one slow answer.
+    const SHORTEST_SLEEP: f64 = 1.0;
+
+    /// `begin` comes first here and is asked last in `slept`. So a delay in between counts as
+    /// time awake, never as a sleep.
+    fn start(system: &System) -> Self {
+        let begin = Instant::now();
+        let uptime = uptime(system);
+        Awake { begin, uptime }
+    }
+
+    fn slept(&self, system: &System) -> bool {
+        let (Some(before), Some(now)) = (self.uptime, uptime(system)) else {
+            return false;
+        };
+        now - before > self.begin.elapsed().as_secs_f64() + Self::SHORTEST_SLEEP
     }
 }
 
-fn offline(blank: Measurement) -> Outcome {
-    let measurement = finish(blank, vec!["offline: no default route".into()]);
+fn uptime(system: &System) -> Option<f64> {
+    maths::parse(system.read("proc/uptime")?.split_whitespace().next()?)
+}
+
+fn unmeasured(blank: Measurement, reason: &str) -> Outcome {
+    let measurement = finish(blank, vec![reason.into()]);
     Outcome {
         measurement,
         samples: Vec::new(),

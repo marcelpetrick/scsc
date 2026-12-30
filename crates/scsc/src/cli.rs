@@ -323,14 +323,7 @@ fn status(db_path: &Path) -> Outcome {
     text += &report::totals(&db.totals()?);
     text += "\nOutages in the last 24 hours:\n";
     let watch = db.pulses(Some(now_ms() - DAY_MS), None)?;
-    if watch.buckets.is_empty() {
-        text += "  unknown, the every-minute watch did not run\n";
-    } else if watch.outages.is_empty() {
-        text += "  none\n";
-    }
-    for outage in &watch.outages {
-        text += &format!("  {}\n", report::outage(outage));
-    }
+    text += &report::outages(&watch, DAY_MS);
     let running = CollectorLock::acquire(db_path).map(|lock| lock.is_none());
     text += match &running {
         Ok(true) => "\nThe collector is running.\n",
