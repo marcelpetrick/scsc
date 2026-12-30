@@ -95,7 +95,15 @@ fn median_tile(kind: &Kind, shown: &Shown) -> Tile {
         .earlier
         .and_then(|earlier| change(shown.now, earlier, kind.metric, kind.least));
     let (note, tone) = match (change, shown.earlier) {
-        _ if current.is_none() => ("not measured".into(), Tone::Neutral),
+        _ if current.is_none() => {
+            let busy = |m: &&Measurement| m.under_load && kind.metric.of(m).is_some();
+            let note = if shown.now.iter().any(busy) {
+                "measured only while the computer was busy, which does not count"
+            } else {
+                "not measured"
+            };
+            (note.into(), Tone::Neutral)
+        }
         (None, None) => ("median of the whole time".into(), Tone::Neutral),
         (None, Some(_)) if shown.speeds.iter().any(|s| s.unnamed) => (
             "median; not compared, because the provider is not known".into(),
@@ -235,6 +243,32 @@ mod tests {
     use super::*;
     use crate::tests::check;
     use scsc_core::Phase;
+
+    // REQ-013
+    #[test]
+    fn a_tile_without_a_value_says_when_only_a_busy_computer_measured_one() {
+        let mut m = check(1, 0, Some(50.0));
+        m.under_load = true;
+        let now = [&m];
+        let of = |phase| summarize(&now, None, phase, &Settings::default());
+        let (down, up) = (of(Phase::Download), of(Phase::Upload));
+        let list = tiles(&Shown {
+            now: &now,
+            earlier: None,
+            speeds: [&down, &up],
+            pulses: None,
+            span_ms: 0,
+            picked: false,
+        });
+        assert_eq!(
+            (list[0].value.as_str(), list[0].note.as_str()),
+            (
+                "",
+                "measured only while the computer was busy, which does not count"
+            )
+        );
+        assert_eq!(list[1].note, "not measured");
+    }
 
     /// Only one direction was measured: the other one would only say that there is no data.
     #[test]

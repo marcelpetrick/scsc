@@ -267,13 +267,12 @@ fn headline(app: &App) {
     let now = dom::now() as i64;
     let end = app.limits().1.unwrap_or(now).min(now);
     // "Usual" needs earlier checks too, so the start of the chosen time does not count here.
-    let filter = app.prefs.filter.any_time();
+    let filter = app.prefs.filter.for_day_report();
     let checks: Vec<&Measurement> = app.all.iter().filter(|m| filter.matches(m)).collect();
-    let day = |phase| last_day(&checks, phase, set, end);
+    let day = |phase| day_report(&checks, phase, set, end);
     let until_now = now - end < time::HOUR;
     let (down, up) = (day(Phase::Download), day(Phase::Upload));
-    let unnamed = last_day_unnamed(&checks, end);
-    let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), until_now, unnamed);
+    let (mood, line, basis) = text::headline(&down, &up, until_now);
     set_text("headline", &line);
     set_text("basis", &basis);
     let (class, icon) = match mood {

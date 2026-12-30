@@ -24,7 +24,7 @@ pub use buckets::{Bucket, bucket_width_ms, by_hour, by_weekday_hour, time_bucket
 pub use connection::{Connection, Pair, Period, References, Usual, connections, like_with_like};
 pub use factors::{Factor, FactorReport, FactorResult, Side, holm, jitter_factors, spearman};
 pub use filter::{Band, Filter, Metric};
-pub use hours::{MIN_EARLIER, MIN_EARLIER_DAYS};
+pub use hours::{MIN_EARLIER, MIN_EARLIER_DAYS, Missing, Need};
 pub use jitter::{
     BloatGrade, BloatPlace, Bufferbloat, HIGH_LOSS_PCT, LossPlace, MainOrigin, Origin,
     OriginShares, OutageSummary, Path, Place, bufferbloat, jitter_origins, loss_place,
@@ -35,7 +35,7 @@ pub use stats::{
     Spread, chi_square_tail, kruskal_wallis, mean, median, percentile, weighted_median,
 };
 pub use verdict::{
-    Change, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind, Settings, Share,
-    SlowHours, SlowPeriod, Trend, change, earlier_from, is_slow, last_day, last_day_unnamed,
-    summarize,
+    Change, DayChecks, DayReport, LastDay, MIN_CHECKS, PhaseSummary, Reference, ReferenceKind,
+    Settings, Share, SlowHours, SlowPeriod, TooEarly, Trend, change, day_report, earlier_from,
+    is_slow, last_day, last_day_unnamed, summarize,
 };

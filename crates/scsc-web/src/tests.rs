@@ -650,10 +650,19 @@ fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
     })
 }
 
+/// The report for a day, or for one without any speed.
+fn report(day: Option<LastDay>) -> DayReport {
+    let nothing = [&check(1, MONDAY, None)];
+    day.map_or_else(
+        || day_report(&nothing, Phase::Download, &Settings::default(), MONDAY),
+        DayReport::Compared,
+    )
+}
+
 #[test]
 fn the_headline_answers_in_plain_words() {
     let say = |down: Option<LastDay>, up: Option<LastDay>, now| {
-        let (mood, line, basis) = text::headline(down.as_ref(), up.as_ref(), now, false);
+        let (mood, line, basis) = text::headline(&report(down), &report(up), now);
         (mood, format!("{line}|{basis}"))
     };
     let usual = ReferenceKind::Median;
@@ -672,13 +681,13 @@ fn the_headline_answers_in_plain_words() {
     let (_, line) = say(last(61.0, 100.0, ReferenceKind::Contract), None, false);
     assert_eq!(
         line,
-        "Download is below the contracted speed: 61 of 100 Mbit/s in the last 24 h of the chosen time. Upload: not enough data.|Compared with the contract for Cable, Net A."
+        "Download is below the contracted speed: 61 of 100 Mbit/s in the last 24 h of the chosen time. Upload: not measured.|Compared with the contract for Cable, Net A. Upload: 1 check ran in the last 24 h of the chosen time, and it does not count, because it is incomplete. A comparison needs at least 5 checks that count, and it has 0."
     );
     let (mood, line) = say(None, None, true);
     assert_eq!(mood, text::Mood::Unknown);
-    assert!(
-        line.starts_with("Not enough data") && line.contains("same connection"),
-        "{line}"
+    assert_eq!(
+        line,
+        "Not enough data in the last 24 h: no check measured a speed.|1 check ran in the last 24 h, and it does not count, because it is incomplete. A comparison needs at least 5 checks that count, and it has 0."
     );
     let mut other = last(41.0, 40.0, usual).unwrap();
     other.connection = Connection {
@@ -1342,14 +1351,14 @@ fn every_trend_has_words() {
             trend: Trend::of(median, 100.0, true, &set),
             same_servers: None,
         };
-        let (mood, line, _) = text::headline(None, Some(&day), true, false);
+        let (mood, line, _) = text::headline(&report(None), &report(Some(day)), true);
         (mood, line)
     };
     let usual = ReferenceKind::Median;
     let contract = ReferenceKind::Contract;
     assert_eq!(
         say(80.0, usual).1,
-        "Upload is a little slower than usual: 80 of 100 Mbit/s in the last 24 h. Download: not enough data."
+        "Upload is a little slower than usual: 80 of 100 Mbit/s in the last 24 h. Download: not measured."
     );
     assert_eq!(say(80.0, usual).0, text::Mood::Warn);
     assert!(
@@ -1671,10 +1680,9 @@ fn hints_for_the_line_and_for_a_missing_start() {
 fn both_directions_below_the_contract() {
     let contract = ReferenceKind::Contract;
     let (mood, line, basis) = text::headline(
-        last(95.0, 100.0, contract).as_ref(),
-        last(20.0, 40.0, contract).as_ref(),
+        &report(last(95.0, 100.0, contract)),
+        &report(last(20.0, 40.0, contract)),
         true,
-        false,
     );
     assert_eq!(basis, "Compared with the contract for Cable, Net A.");
     assert_eq!(mood, text::Mood::Bad);
@@ -1862,7 +1870,7 @@ fn other_servers_and_a_missing_provider_are_explained() {
     let mut day = last(43.0, 40.0, ReferenceKind::Median).unwrap();
     day.trend = Trend::Slower;
     day.same_servers = Some(0.6);
-    let (_, line, basis) = text::headline(Some(&day), None, true, false);
+    let (_, line, basis) = text::headline(&report(Some(day)), &report(None), true);
     assert!(
         line.starts_with(
             "Download is slower than usual: 43 Mbit/s, 60 % of the usual speed of the same test \
@@ -1874,10 +1882,6 @@ fn other_servers_and_a_missing_provider_are_explained() {
         basis.contains("The mix of test servers differs from before"),
         "{basis}"
     );
-    let (_, line, basis) = text::headline(None, None, true, true);
-    assert!(line.starts_with("Not enough data"));
-    assert!(basis.contains("lookup is off or failed"), "{basis}");
-
     let nameless = |from: i64, n: i64, down: f64| {
         let mut checks = hourly(from, n, down, 2.0);
         for m in &mut checks {
@@ -1886,6 +1890,21 @@ fn other_servers_and_a_missing_provider_are_explained() {
         checks
     };
     let before = nameless(MONDAY - 96 * HOUR, 96, 100.0);
+    let day = nameless(MONDAY, 24, 50.0);
+    let all: Vec<&Measurement> = before.iter().chain(&day).collect();
+    let end = MONDAY + 24 * HOUR - 1;
+    let day = day_report(&all, Phase::Download, &Settings::default(), end);
+    let (_, line, basis) = text::headline(&day, &day, true);
+    assert!(
+        line.ends_with("That cannot be compared with earlier checks."),
+        "{line}"
+    );
+    assert_eq!(
+        basis,
+        "24 checks ran in the last 24 h, and all of them count. Nothing to compare with: the \
+         provider is not known (its lookup is off or failed), so earlier checks may be from \
+         another line. A contracted speed in the settings can be compared at once."
+    );
     let t = tiles_of(&nameless(MONDAY, 24, 50.0), Some(&before));
     assert_eq!((t[0].value.as_str(), t[0].tone), ("50", Tone::Neutral));
     assert!(
@@ -1921,22 +1940,20 @@ fn the_first_ten_checks_give_a_calm_page() {
     let all: Vec<&Measurement> = checks.iter().collect();
     let set = Settings::default();
     let end = MONDAY + 20 * HOUR;
-    let day = |phase| last_day(&all, phase, &set, end);
-    let (mood, line, basis) = text::headline(
-        day(Phase::Download).as_ref(),
-        day(Phase::Upload).as_ref(),
-        true,
-        last_day_unnamed(&all, end),
-    );
+    let day = |phase| day_report(&all, phase, &set, end);
+    let (mood, line, basis) = text::headline(&day(Phase::Download), &day(Phase::Upload), true);
     assert_eq!(mood, text::Mood::Unknown);
-    assert_eq!(line, "Not enough data to compare in the last 24 h.");
-    for missing in [
-        "10 checks with the same test server",
-        "3 days",
-        "contracted speed",
-    ] {
-        assert!(basis.contains(missing), "{missing}: {basis}");
-    }
+    assert_eq!(
+        line,
+        "The medians of the last 24 h are 78.5 Mbit/s for the download and 77.5 Mbit/s for the \
+         upload. It is too early to say whether that is usual."
+    );
+    assert_eq!(
+        basis,
+        "10 checks ran in the last 24 h, and all of them count. The best known test server has 0 \
+         of the 10 earlier checks that are needed. Enough checks are there for 0 of the 3 earlier \
+         days that are needed. A contracted speed in the settings can be compared at once."
+    );
     for earlier in [None, Some(&[][..])] {
         let calm = |t: &Tile| t.tone == Tone::Neutral;
         assert!(tiles_of(&checks, earlier).iter().all(calm));
@@ -2021,7 +2038,7 @@ fn an_unclear_day_is_called_unclear() {
     let day = |kind| {
         let mut day = last(45.0, 60.0, kind).unwrap();
         day.trend = Trend::of(45.0, 60.0, false, &Settings::default());
-        text::headline(Some(&day), last(80.0, 81.0, kind).as_ref(), true, false)
+        text::headline(&report(Some(day)), &report(last(80.0, 81.0, kind)), true)
     };
     let (mood, line, _) = day(ReferenceKind::Median);
     assert_eq!(mood, text::Mood::Unknown);

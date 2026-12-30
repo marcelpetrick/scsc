@@ -15,6 +15,40 @@ const MIN_PER_HOUR: usize = 3;
 pub const MIN_EARLIER_DAYS: usize = 3;
 const DAY: i64 = 86_400_000;
 
+/// What a comparison needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// Checks that count.
+    Checks,
+    /// The name of the provider, or of the wifi.
+    Provider,
+    /// Earlier checks with the best known one of the servers that are in use now.
+    Server,
+    /// Checks with a server that has enough earlier ones.
+    KnownServers,
+    /// Checks at hours of the day that have enough earlier ones.
+    KnownHours,
+    /// Earlier checks at the hours of the checks.
+    SimilarHours,
+    /// Earlier days with enough checks.
+    Days,
+}
+
+/// A condition of a comparison that is not met: what is there, and the least that is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Missing {
+    pub need: Need,
+    pub have: usize,
+    pub least: usize,
+}
+
+impl Missing {
+    /// `None` when the condition is met.
+    pub(super) fn below(need: Need, have: usize, least: usize) -> Option<Self> {
+        (have < least).then_some(Self { need, have, least })
+    }
+}
+
 /// Local hour of a check and its value.
 pub(super) type AtHour = (usize, f64);
 
@@ -29,6 +63,9 @@ pub(super) struct Matched {
 pub(super) struct Hours {
     used: [usize; 24],
     earlier: [usize; 24],
+    /// See `windows` and `by_day`, both of the earlier values.
+    windows: Vec<Vec<f64>>,
+    days: Vec<f64>,
 }
 
 fn near(hour: usize) -> [usize; 3] {
@@ -43,9 +80,9 @@ fn count(values: &[AtHour]) -> [usize; 24] {
     counts
 }
 
-/// How many of `now` have which hour, only hours with enough earlier checks. `None` when that
+/// How many of `now` have which hour, only hours with enough earlier checks. `Err` when that
 /// leaves out more than a fifth: the rest would not stand for the whole.
-fn comparable(now: &[AtHour], earlier: &[usize; 24]) -> Option<[usize; 24]> {
+fn comparable(now: &[AtHour], earlier: &[usize; 24]) -> Result<[usize; 24], Missing> {
     let mut hours = count(now);
     for (hour, n) in hours.iter_mut().enumerate() {
         if near(hour).iter().map(|h| earlier[*h]).sum::<usize>() < MIN_PER_HOUR {
@@ -57,7 +94,19 @@ fn comparable(now: &[AtHour], earlier: &[usize; 24]) -> Option<[usize; 24]> {
         .filter(|h| near(*h).iter().any(|k| hours[*k] > 0))
         .map(|h| earlier[h])
         .sum();
-    (used >= MIN_CHECKS && used * 5 >= now.len() * 4 && around >= MIN_EARLIER).then_some(hours)
+    let least = (now.len() * 4).div_ceil(5).max(MIN_CHECKS);
+    let missing = Missing::below(Need::KnownHours, used, least)
+        .or_else(|| Missing::below(Need::SimilarHours, around, MIN_EARLIER));
+    missing.map_or(Ok(hours), Err)
+}
+
+fn few_days(days: &[f64]) -> Option<Missing> {
+    Missing::below(Need::Days, days.len(), MIN_EARLIER_DAYS)
+}
+
+/// Whether the earlier checks are from too few days, whatever their servers and hours are.
+pub(super) fn too_few_days(times: &[i64], values: &[AtHour]) -> Option<Missing> {
+    few_days(&by_day(times, values, &windows(values)))
 }
 
 /// Weight of an earlier check at each hour, so that together they have the hours of `now`.
@@ -75,18 +124,28 @@ fn weights(now: &[usize; 24], earlier: &[usize; 24]) -> [f64; 24] {
 /// Mean of the earlier values at the hours of `now`.
 pub(super) fn usual_mean(now: &[AtHour], before: &[AtHour]) -> Option<f64> {
     let earlier = count(before);
-    let weights = weights(&comparable(now, &earlier)?, &earlier);
+    let weights = weights(&comparable(now, &earlier).ok()?, &earlier);
     let sum: f64 = before.iter().map(|(h, v)| weights[h % 24] * v).sum();
     let all: f64 = before.iter().map(|(h, _)| weights[h % 24]).sum();
     Some(sum / all)
 }
 
 impl Hours {
-    /// `None` when there are too few earlier checks at these hours.
-    pub fn of(now: &[AtHour], before: &[AtHour]) -> Option<Self> {
-        let earlier = count(before);
-        let used = comparable(now, &earlier)?;
-        Some(Self { used, earlier })
+    /// The times say which checks belong to the same day. `Err` when there are too few earlier
+    /// checks at these hours, or too few earlier days.
+    pub fn of(now: &[AtHour], before: (&[i64], &[AtHour])) -> Result<Self, Vec<Missing>> {
+        let earlier = count(before.1);
+        let windows = windows(before.1);
+        let days = by_day(before.0, before.1, &windows);
+        match (comparable(now, &earlier), few_days(&days)) {
+            (Ok(used), None) => Ok(Self {
+                used,
+                earlier,
+                windows,
+                days,
+            }),
+            (used, few) => Err(used.err().into_iter().chain(few).collect()),
+        }
     }
 
     pub fn medians(&self, now: &[AtHour], before: &[AtHour]) -> Option<Matched> {
@@ -98,24 +157,19 @@ impl Hours {
         })
     }
 
-    /// Is the difference more than chance, for the checks and also for whole days? The times
-    /// say which checks belong to the same day. `None` with too few earlier days.
-    pub fn differ(&self, now: (&[i64], &[AtHour]), before: (&[i64], &[AtHour])) -> Option<bool> {
+    /// Is the difference more than chance, for the checks and also for whole days?
+    pub fn differ(&self, times: &[i64], now: &[AtHour]) -> Option<bool> {
         /// Highest accepted chance that two times that are alike look this different.
         const CHANCE: f64 = 0.01;
-        let windows = windows(before.1);
-        let days = |(times, values): (&[i64], &[AtHour])| by_day(times, values, &windows);
-        let earlier = days(before);
-        if earlier.len() < MIN_EARLIER_DAYS {
-            return None;
-        }
-        Some(days_moved(&days(now), &earlier)? && self.chance(now.1, &windows) < CHANCE)
+        let days = by_day(times, now, &self.windows);
+        Some(days_moved(&days, &self.days)? && self.chance(now) < CHANCE)
     }
 
     /// The rank test of Mann and Whitney, with each value ranked only among the earlier values
     /// of similar hours. The variance takes into account that neighbours share earlier values;
     /// with a single hour it is the one of the usual test.
-    fn chance(&self, now: &[AtHour], windows: &[Vec<f64>]) -> f64 {
+    fn chance(&self, now: &[AtHour]) -> f64 {
+        let windows = &self.windows;
         let hours = || self.used.iter().enumerate().filter(|(_, n)| **n > 0);
         let mut sum = 0.0;
         for (hour, v) in now.iter().filter(|(h, _)| self.used[h % 24] > 0) {

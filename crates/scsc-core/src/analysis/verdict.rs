@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::buckets::{hour_of_day, local_day};
 use super::connection::{
-    Group, Verdict, by_connection, first_unnamed, has_name, unnamed, without_slow_days,
+    Group, Verdict, by_connection, compare, first_unnamed, grouped, has_name, unnamed,
+    without_slow_days,
 };
-use super::hours::{AtHour, usual_mean};
+use super::hours::{AtHour, Missing, Need, usual_mean};
 use super::stats::{days_shift, ranks};
 use super::{
     Connection, Metric, Pair, References, Spread, chi_square_tail, like_with_like, mean, median,
@@ -428,6 +429,47 @@ fn on_one_side(values: &[f64], mbps: f64) -> bool {
     chi_square_tail(steps * steps / (half / 2.0), 1) < CHANCE
 }
 
+/// All checks of 24 hours, and why some of them do not count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DayChecks {
+    pub all: usize,
+    /// With a speed, on the most used connection, while the computer was not busy.
+    pub counted: usize,
+    pub busy: usize,
+    /// The speed is missing.
+    pub incomplete: usize,
+    pub other_connection: usize,
+}
+
+/// What is known about 24 hours that cannot be compared yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TooEarly {
+    pub checks: DayChecks,
+    /// Median of the checks that count.
+    pub mbps: Option<f64>,
+    /// Median of the checks on the busy computer. Only set when no check counts.
+    pub busy_mbps: Option<f64>,
+    /// The conditions that are not met.
+    pub missing: Vec<Missing>,
+    /// The most used connection, if earlier checks on other ones do not count.
+    pub only: Option<Connection>,
+    /// A contracted speed would be enough.
+    pub contract_helps: bool,
+}
+
+impl TooEarly {
+    pub fn lacks(&self, need: Need) -> bool {
+        self.missing.iter().any(|m| m.need == need)
+    }
+}
+
+/// The answer for 24 hours.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DayReport {
+    Compared(LastDay),
+    TooEarly(TooEarly),
+}
+
 /// `None` when either side has too few checks.
 pub fn last_day(
     checks: &[&Measurement],
@@ -435,6 +477,14 @@ pub fn last_day(
     set: &Settings,
     end_ms: i64,
 ) -> Option<LastDay> {
+    match day_report(checks, phase, set, end_ms) {
+        DayReport::Compared(day) => Some(day),
+        DayReport::TooEarly(_) => None,
+    }
+}
+
+/// Compares the 24 hours up to a point in time, or says what is missing for that.
+pub fn day_report(checks: &[&Measurement], phase: Phase, set: &Settings, end_ms: i64) -> DayReport {
     let start = end_ms - DAY;
     let metric = Metric::speed(phase);
     let between = |from: i64, to: i64| -> Vec<&Measurement> {
@@ -442,25 +492,59 @@ pub fn last_day(
         checks.iter().filter(inside).copied().collect()
     };
     let last = between(start, end_ms);
-    let main = by_connection(&last, metric).into_iter().next()?;
-    let connection = Connection::of(main.first()?.0);
-    let Some(mbps) = set.contract(phase, &connection) else {
-        let earlier = between(start - USUAL_DAYS * DAY, start);
-        let pair = like_with_like(&last, &earlier, metric)?;
-        return Some(LastDay::against_usual(pair, set));
-    };
+    let main = by_connection(&last, metric).into_iter().next();
+    let main = main.unwrap_or_default();
     let speeds: Vec<f64> = main.iter().map(|(_, v)| *v).collect();
-    let clear = on_one_side(&speeds, mbps);
-    let recent = Spread::of(speeds).filter(|s| s.count >= MIN_CHECKS)?;
-    Some(LastDay {
-        recent,
-        trend: Trend::of(recent.median, mbps, clear, set),
-        base: Reference {
-            mbps,
-            kind: ReferenceKind::Contract,
+    let few = Missing::below(Need::Checks, main.len(), MIN_CHECKS);
+    let connection = main.first().map(|(m, _)| Connection::of(m));
+    let contract = connection.as_ref().and_then(|c| set.contract(phase, c));
+    let earlier = between(start - USUAL_DAYS * DAY, start);
+    let missing = match (contract, Spread::of(speeds.iter().copied()), &connection) {
+        (Some(mbps), Some(recent), Some(connection)) if few.is_none() => {
+            let clear = on_one_side(&speeds, mbps);
+            return DayReport::Compared(LastDay {
+                recent,
+                trend: Trend::of(recent.median, mbps, clear, set),
+                base: Reference {
+                    mbps,
+                    kind: ReferenceKind::Contract,
+                },
+                connection: connection.clone(),
+                same_servers: None,
+            });
+        }
+        (None, Some(_), _) => match compare(&main, &earlier, metric) {
+            Ok(pair) => return DayReport::Compared(LastDay::against_usual(pair, set)),
+            Err(missing) => missing,
         },
-        connection,
-        same_servers: None,
+        // Without a check that counts, nobody knows which earlier ones it needs.
+        _ => few.into_iter().collect(),
+    };
+    let busy: Vec<&Measurement> = last.iter().filter(|m| m.under_load).copied().collect();
+    let idle = last.len() - busy.len();
+    let measured = last.iter().filter(|m| metric.of_idle(m).is_some()).count();
+    let of_busy = || grouped(&busy, |m| metric.of(m)).into_iter().next();
+    let only = |c: &Connection| {
+        let other = |m: &&Measurement| metric.of_idle(m).is_some() && !c.has(m);
+        contract.is_none() && earlier.iter().any(other)
+    };
+    DayReport::TooEarly(TooEarly {
+        checks: DayChecks {
+            all: last.len(),
+            counted: main.len(),
+            busy: busy.len(),
+            incomplete: idle - measured,
+            other_connection: measured - main.len(),
+        },
+        busy_mbps: if main.is_empty() {
+            of_busy().and_then(|group| median(group.iter().map(|(_, v)| *v)))
+        } else {
+            None
+        },
+        mbps: median(speeds),
+        missing,
+        only: connection.filter(only),
+        contract_helps: contract.is_none() && few.is_none(),
     })
 }
 
@@ -542,6 +626,109 @@ mod tests {
         assert_eq!(contract(f64::NAN), None);
         assert_eq!(contract(0.0), None);
         assert_eq!(contract(100.0), Some(100.0));
+    }
+
+    fn early(checks: &[Measurement], set: &Settings, end: i64) -> TooEarly {
+        match day_report(&refs(checks), Phase::Download, set, end) {
+            DayReport::TooEarly(early) => early,
+            DayReport::Compared(day) => panic!("{day:?}"),
+        }
+    }
+
+    fn missing(early: &TooEarly) -> Vec<(Need, usize, usize)> {
+        let one = |m: &Missing| (m.need, m.have, m.least);
+        early.missing.iter().map(one).collect()
+    }
+
+    /// Hourly checks with the servers in turn.
+    fn in_turn(speeds: usize, servers: usize) -> Vec<Measurement> {
+        let mut checks = hourly(MONDAY, &vec![60.0; speeds]);
+        for (i, m) in checks.iter_mut().enumerate() {
+            m.ssid = Some("Home".into());
+            m.download_server = Some(format!("server {}", i % servers));
+        }
+        checks
+    }
+
+    // REQ-013
+    #[test]
+    fn a_busy_day_names_its_counts_and_only_what_is_missing() {
+        let mut checks = in_turn(54, 5);
+        for (i, m) in checks.iter_mut().enumerate() {
+            m.under_load = if i < 30 { i % 2 == 1 } else { i % 3 != 0 };
+        }
+        let set = Settings::default();
+        let end = MONDAY + 54 * HOUR - 1;
+        let found = early(&checks, &set, end);
+        let counts = DayChecks {
+            all: 24,
+            counted: 8,
+            busy: 16,
+            ..DayChecks::default()
+        };
+        assert_eq!((found.checks, found.mbps), (counts, Some(60.0)));
+        assert_eq!((found.busy_mbps, &found.only), (None, &None));
+        assert_eq!(missing(&found), [(Need::Server, 3, 10), (Need::Days, 2, 3)]);
+        assert!(found.contract_helps);
+        // The day is still not compared, and with a contract it is.
+        assert_eq!(last_day(&refs(&checks), Phase::Download, &set, end), None);
+        let agreed = Settings {
+            contract_down_mbps: Some(60.0),
+            contract_for: vec![Connection::of(&checks[0])],
+            ..set.clone()
+        };
+        let day = last_day(&refs(&checks), Phase::Download, &agreed, end).unwrap();
+        assert_eq!((day.recent.count, day.trend), (8, Trend::Same));
+
+        // A busy computer all the time: its speeds are known, but of one connection only.
+        for (i, m) in checks.iter_mut().enumerate() {
+            m.under_load = true;
+            if i % 4 == 0 {
+                (m.ssid, m.download_mbps) = (Some("Office".into()), Some(900.0));
+            }
+        }
+        let found = early(&checks, &set, end);
+        assert_eq!((found.checks.counted, found.checks.busy), (0, 24));
+        assert_eq!((found.mbps, found.busy_mbps), (None, Some(60.0)));
+        assert_eq!(missing(&found), [(Need::Checks, 0, 5)]);
+        assert!(!found.contract_helps, "a contract needs checks too");
+    }
+
+    // REQ-013
+    #[test]
+    fn each_condition_is_named_when_it_is_not_met() {
+        let set = Settings::default();
+        let of = |checks: &[Measurement], hours: i64| {
+            missing(&early(checks, &set, MONDAY + hours * HOUR - 1))
+        };
+        // Two days before, one server: every hour was seen there only twice. With one hour
+        // more or less that is enough, so only a day is missing.
+        assert_eq!(of(&in_turn(72, 1), 72), [(Need::Days, 2, 3)]);
+        // Most checks of the last day used a server that is new.
+        let mut checks = in_turn(96, 1);
+        for m in &mut checks[75..] {
+            m.download_server = Some("new".into());
+        }
+        assert_eq!(of(&checks, 96), [(Need::KnownServers, 3, 12)]);
+        // The evenings are known, the mornings are not.
+        let mut checks = in_turn(96, 1);
+        checks.retain(|m| m.started_at_ms >= MONDAY + 72 * HOUR || hour_of_day(m) >= 12);
+        assert_eq!(of(&checks, 96), [(Need::KnownHours, 14, 20)]);
+        // Each hour from 7 to 11 has three earlier checks nearby, but only six in all; the
+        // other six were in the evening.
+        let mut checks = in_turn(96, 1);
+        checks.retain(|m| match (m.started_at_ms - MONDAY) / DAY {
+            3 => (7..12).contains(&hour_of_day(m)),
+            _ => [8, 10, 18, 19].contains(&hour_of_day(m)),
+        });
+        assert_eq!(of(&checks, 96), [(Need::SimilarHours, 6, 10)]);
+        // Fewer than five checks: that their hours are not known is no second reason.
+        assert_eq!(of(&in_turn(75, 1), 96), [(Need::Checks, 3, 5)]);
+        let mut checks = in_turn(96, 1);
+        checks
+            .iter_mut()
+            .for_each(|m| (m.ssid, m.isp) = (None, None));
+        assert_eq!(of(&checks, 96), [(Need::Provider, 0, 1)]);
     }
 
     /// A ping of 15 ms instead of 10 ms is half more, but nobody feels five milliseconds.

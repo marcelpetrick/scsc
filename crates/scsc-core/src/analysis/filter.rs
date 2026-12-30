@@ -93,6 +93,15 @@ impl Filter {
             ..self.clone()
         }
     }
+
+    /// For the answer about 24 hours. Checks under load never count there, but the answer says
+    /// how many there are, also when the charts hide them.
+    pub fn for_day_report(&self) -> Self {
+        Self {
+            hide_under_load: false,
+            ..self.any_time()
+        }
+    }
 }
 
 /// One of the measured values.
@@ -151,6 +160,22 @@ mod tests {
         assert!(hide.matches(&m));
         m.under_load = true;
         assert!(!hide.matches(&m));
+    }
+
+    // REQ-013
+    #[test]
+    fn the_answer_for_a_day_also_knows_the_hidden_checks_under_load() {
+        let hide = Filter {
+            from_ms: Some(MONDAY),
+            isp: Some("Net".into()),
+            hide_under_load: true,
+            ..Filter::default()
+        };
+        let want = Filter {
+            isp: Some("Net".into()),
+            ..Filter::default()
+        };
+        assert_eq!(hide.for_day_report(), want);
     }
 
     #[test]
