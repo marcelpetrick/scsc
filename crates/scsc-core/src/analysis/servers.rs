@@ -160,12 +160,18 @@ fn ping_host(m: &Measurement) -> Option<&str> {
     Some(target.split_once(" (").map_or(target, |(host, _)| host))
 }
 
+/// Whether the error text says anything against the ping or the download.
+fn idle_problem(m: &Measurement) -> bool {
+    let mut problems = m.error.iter().flat_map(|e| e.split("; "));
+    problems.any(|p| !p.starts_with("upload: "))
+}
+
 /// The servers with the hosts they were pinged at. A spare server that steps in for the ping or
 /// for the download leaves an error text, so without one both belong to the same server.
 fn own_hosts<'a>(checks: &[&'a Measurement]) -> BTreeSet<(&'a str, &'a str)> {
     checks
         .iter()
-        .filter(|m| m.error.is_none())
+        .filter(|m| !idle_problem(m))
         .filter_map(|m| Some((server(m, Phase::Download)?, ping_host(m)?)))
         .collect()
 }
@@ -181,7 +187,7 @@ pub fn by_server(checks: &[&Measurement], phase: Phase) -> ServerReport {
         let group = groups.entry(server).or_default();
         group.speeds.push(mbps);
         let own_ping =
-            || m.error.is_none() || ping_host(m).is_some_and(|h| hosts.contains(&(server, h)));
+            || !idle_problem(m) || ping_host(m).is_some_and(|h| hosts.contains(&(server, h)));
         if phase == Phase::Download && own_ping() {
             group.pings.extend(Metric::Ping.of(m));
         }
@@ -335,6 +341,8 @@ mod tests {
             Some("download: a: HTTP 429, used b instead"),
         );
         let of = |checks: &[Measurement]| by_server(&refs(checks), Phase::Download).rows[0].ping_ms;
+        let no_upload = ping("b.example (icmp)", 9.0, Some("upload: c: HTTP 503"));
+        assert_eq!(of(&[no_upload]), Some(9.0), "also when every upload fails");
         let mut checks = vec![stepped_in; 8];
         assert_eq!(of(&checks), None, "no ping of b is known");
         checks.extend(vec![ping("b.example (icmp)", 10.0, None); 4]);
