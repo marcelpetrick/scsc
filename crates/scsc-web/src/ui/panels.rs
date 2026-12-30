@@ -152,26 +152,30 @@ fn set_input(id: &str, value: &str) {
     }
 }
 
+/// The two date fields. An open side is empty. The field with the id `typed` stays as it is.
+pub fn dates(app: &App, typed: Option<&str>) {
+    let (from, to) = match &app.prefs.range {
+        Range::Custom { from, to } => (
+            from.clone().unwrap_or_default(),
+            to.clone().unwrap_or_default(),
+        ),
+        _ => (
+            time::date_input(app.bounds.from as i64, &dom::offset),
+            time::date_input(app.bounds.to as i64, &dom::offset),
+        ),
+    };
+    for (id, date) in [("from", from), ("to", to)] {
+        if typed != Some(id) {
+            set_input(id, &date);
+        }
+    }
+}
+
 fn controls(app: &App) {
     press("presets", "data-range", &name_of(&app.prefs.range));
     // While a date is being typed, writing into the field would destroy it.
-    let typing = dom::document()
-        .active_element()
-        .is_some_and(|e| ["from", "to"].contains(&e.id().as_str()));
-    if !typing {
-        let (from, to) = match &app.prefs.range {
-            Range::Custom { from, to } => (
-                from.clone().unwrap_or_default(),
-                to.clone().unwrap_or_default(),
-            ),
-            _ => (
-                time::date_input(app.bounds.from as i64, &dom::offset),
-                time::date_input(app.bounds.to as i64, &dom::offset),
-            ),
-        };
-        set_input("from", &from);
-        set_input("to", &to);
-    }
+    let typed = dom::document().active_element().map(|e| e.id());
+    dates(app, typed.as_deref());
     let names = |field: fn(&Measurement) -> Option<&str>| -> Vec<(String, String)> {
         choices(&app.all, field)
             .into_iter()

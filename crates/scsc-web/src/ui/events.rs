@@ -10,16 +10,18 @@ use web_sys::{
     Url, WheelEvent,
 };
 
-use super::app::{App, Drag, Hover, with};
+use super::app::{App, Drag, Hover, plot_width, with};
 use super::dom::{self, by_id, clicked, on, on_id};
 use super::draw::{LEFT, OVERVIEW, RIGHT, chart_ids};
 use super::{net, panels};
 use crate::csv;
-use crate::series::{Mode, count_visible, mode, nearest};
+use crate::series::{Mode, nearest};
 use crate::state::{Prefs, Range, Tab, by_name, positive};
 use crate::table::Column;
 use crate::time;
-use crate::view::{Part, Window, overview_drag, overview_part, pinch};
+use crate::view::{
+    Part, Window, next_check, overview_drag, overview_part, pinch, strip_held_at, strip_is_free,
+};
 
 pub fn listen() {
     page();
@@ -79,6 +81,9 @@ fn page() {
             with(hide_tip);
         }
     });
+    on(&dom::window(), "scroll", |_: Event| {
+        with(scrolled);
+    });
 }
 
 fn on_select(id: &'static str, set: impl Fn(&mut Prefs, Option<&str>) + 'static) {
@@ -108,17 +113,24 @@ fn filters() {
             });
         }
     });
-    for id in ["from", "to"] {
-        on_id(id, "change", |_: Event| {
-            let value = |id| by_id::<HtmlInputElement>(id).map(|i| i.value());
-            let date = |id| value(id).filter(|v| time::parse_date(v).is_some());
-            let (from, to) = (date("from"), date("to"));
-            with(|app| {
-                app.prefs.range = Range::Custom { from, to };
-                app.changed(true);
-            });
+    // Only the changed field is read. The other one can hold a date that nobody has chosen.
+    let date = |id| {
+        let value = by_id::<HtmlInputElement>(id).map(|i| i.value());
+        value.filter(|v| time::parse_date(v).is_some())
+    };
+    on_id("from", "change", move |_: Event| {
+        with(|app| {
+            app.prefs.range = app.prefs.range.with_from(date("from"));
+            app.changed(true);
         });
-    }
+    });
+    on_id("to", "change", move |_: Event| {
+        with(|app| {
+            let from = time::date_input(app.bounds.from as i64, &dom::offset);
+            app.prefs.range = app.prefs.range.with_to(date("to"), from);
+            app.changed(true);
+        });
+    });
     let owned = |v: Option<&str>| v.map(str::to_string);
     on_select("f-conn", |p, v| p.filter.conn_type = v.and_then(by_name));
     on_select("f-isp", move |p, v| p.filter.isp = owned(v));
@@ -155,6 +167,25 @@ fn hide_tip(app: &mut App) {
     }
 }
 
+fn hide_key_tip(app: &mut App) {
+    if app.hover.as_ref().is_some_and(|h| h.by_key) {
+        hide_tip(app);
+    }
+}
+
+/// The tooltip of the keyboard does not scroll with its chart. The browser can report a scroll
+/// late, so it goes only when the chart is no longer where it was.
+fn scrolled(app: &mut App) {
+    const MOVED: f64 = 2.0;
+    let Some(h) = app.hover.as_ref().filter(|h| h.by_key) else {
+        return;
+    };
+    let now = app.key_hover(h.canvas.clone(), h.t);
+    if now.is_none_or(|now| (now.y - h.y).abs() > MOVED) {
+        hide_tip(app);
+    }
+}
+
 /// Middle of the visible time.
 fn center(app: &App) -> f64 {
     (app.view.from + app.view.to) / 2.0
@@ -183,6 +214,12 @@ fn time_axis() {
     };
     for group in (0..groups.length()).filter_map(|i| groups.item(i)) {
         on(&group, "keydown", chart_key);
+        // Later, because the focus can also move while the state is in use.
+        on(&group, "focusout", |_: Event| {
+            dom::later(0, || {
+                with(hide_key_tip);
+            });
+        });
     }
 }
 
@@ -215,35 +252,20 @@ fn chart_key(e: KeyboardEvent) {
     }
 }
 
-/// Goes from check to check and shows the same as the pointer does.
+/// Goes from check to check, or from group to group, and shows the same as the pointer does.
 fn step(app: &mut App, group: Option<&Element>, by: isize) {
+    let canvas = group.and_then(|g| g.query_selector("canvas.plot").ok().flatten());
+    let Some(canvas) = canvas else { return };
     let points = app.points(Metric::Download);
-    let current = app
-        .hover
-        .as_ref()
-        .and_then(|h| nearest(points, h.t, &app.view));
-    let next = match current {
-        Some(i) => i.saturating_add_signed(by),
-        None => points
-            .partition_point(|p| p.t <= app.view.to)
-            .saturating_sub(1),
-    };
-    let Some(t) = points.get(next).map(|p| p.t) else {
+    let at = app.hover.as_ref().map(|h| h.t);
+    let mode = app.mode(plot_width(&canvas));
+    let Some(t) = next_check(points, at, by, &app.view, mode) else {
         return;
     };
     if !app.view.contains(t) {
         app.set_view(app.view.pan_by(t - center(app), &app.bounds));
     }
-    let canvas = group.and_then(|g| g.query_selector("canvas.plot").ok().flatten());
-    let Some(canvas) = canvas else { return };
-    let rect = canvas.get_bounding_client_rect();
-    let x = rect.left() + LEFT + app.view.x_of(t, rect.width() - LEFT - RIGHT);
-    app.hover = Some(Hover {
-        canvas: canvas.id(),
-        t,
-        x,
-        y: rect.top() + 20.0,
-    });
+    app.hover = app.key_hover(canvas.id(), t);
     app.redraw();
 }
 
@@ -256,9 +278,7 @@ fn open_hovered(app: &mut App) {
     // In a group of checks it would be chance which one opens. The width is that of the plot,
     // as in the drawing, or else both could disagree about what is a group.
     let canvas = app.hover.as_ref().and_then(|h| by_id::<Element>(&h.canvas));
-    let width = canvas.map_or(0.0, |c| f64::from(c.client_width()) - LEFT - RIGHT);
-    let sight = count_visible(points, &app.view);
-    let single = mode(sight, &app.view, width, 0) == Mode::Single;
+    let single = app.mode(canvas.map_or(0.0, |c| plot_width(&c))) == Mode::Single;
     let id = found
         .filter(|_| single)
         .and_then(|i| app.shown.get(i))
@@ -293,12 +313,17 @@ fn chart(id: &'static str) {
         };
         hold(&e);
         with(|app| {
+            let strip = matches!(app.drag, Drag::Overview { .. });
+            if strip && !strip_is_free(&app.pointers, e.pointer_id()) {
+                return;
+            }
             app.pointers.retain(|p| p.0 != e.pointer_id());
             app.pointers.push((e.pointer_id(), x));
             let t = app.view.time_at(x, width);
             app.drag = if e.shift_key() {
-                app.selection = Some((t, t));
-                Drag::Select { from: t }
+                let from = app.view.time_inside(x, width);
+                app.selection = Some((from, from));
+                Drag::Select { from }
             } else {
                 Drag::Pan
             };
@@ -359,6 +384,7 @@ fn point_at(app: &mut App, canvas: &str, e: &PointerEvent, t: f64) {
         t,
         x: f64::from(e.client_x()),
         y: f64::from(e.client_y()),
+        by_key: false,
     });
     app.redraw();
 }
@@ -381,7 +407,7 @@ fn moved(app: &mut App, id: &str, e: &PointerEvent, x: f64, width: f64) {
             point_at(app, id, e, app.view.time_at(x, width));
         }
         (Some(_), _, Drag::Select { from }) => {
-            let t = app.view.time_at(x, width).clamp(app.view.from, app.view.to);
+            let t = app.view.time_inside(x, width);
             app.selection = Some((*from, t));
             app.redraw();
         }
@@ -395,6 +421,8 @@ fn released(app: &mut App, e: &PointerEvent, finished: bool) {
     if let Some((a, b)) = selection.filter(|_| finished) {
         // A shaky click is no selection.
         if (a - b).abs() > app.view.span() / 100.0 {
+            // It stands where the selection began, and the pointer is somewhere else.
+            app.hover = None;
             app.set_view(Window::new(a.min(b), a.max(b)).clamped(&app.bounds));
         }
     }
@@ -409,8 +437,11 @@ fn overview() {
         let Some((x, width)) = place(&e).filter(|_| e.button() == 0) else {
             return;
         };
-        hold(&e);
         with(|app| {
+            if !strip_is_free(&app.pointers, e.pointer_id()) {
+                return;
+            }
+            hold(&e);
             let mut part = overview_part(&app.view, x, width, &app.bounds);
             if part == Part::Outside {
                 let t = app.bounds.time_at(x, width);
@@ -424,10 +455,11 @@ fn overview() {
     on_id(OVERVIEW, "pointermove", |e: PointerEvent| {
         let Some((x, width)) = place(&e) else { return };
         with(|app| {
-            let (Drag::Overview { part }, Some(last)) = (&app.drag, app.pointers.first()) else {
+            let last = strip_held_at(&app.pointers, e.pointer_id());
+            let (Drag::Overview { part }, Some(last)) = (&app.drag, last) else {
                 return;
             };
-            let view = overview_drag(&app.view, *part, x - last.1, width, &app.bounds);
+            let view = overview_drag(&app.view, *part, x - last, width, &app.bounds);
             app.pointers = vec![(e.pointer_id(), x)];
             app.set_view(view);
         });

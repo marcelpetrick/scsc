@@ -6,14 +6,16 @@ use std::cell::RefCell;
 use scsc_core::analysis::*;
 use scsc_core::{ApiInfo, ApiPulses, ApiSamples, Measurement, Phase};
 use wasm_bindgen::prelude::*;
-use web_sys::AbortController;
+use web_sys::{AbortController, Element};
 
+use super::draw::{LEFT, RIGHT};
 use super::{dom, draw, net, panels};
 use crate::data::choices;
-use crate::series::{Point, max_gap, points};
-use crate::state::{Prefs, assign_slots};
+use crate::series::{Mode, Point, count_visible, max_gap, mode, points};
+use crate::state::{Prefs, assign_slots, time_before};
 use crate::table::Table;
-use crate::view::{Part, Window};
+use crate::time;
+use crate::view::{Held, Part, Window, line_at};
 
 const STORE: &str = "scsc";
 const METRICS: [Metric; 8] = [
@@ -53,6 +55,8 @@ pub struct Hover {
     /// Position on the screen, for the tooltip.
     pub x: f64,
     pub y: f64,
+    /// Set by the keyboard: it belongs to its check, not to a place on the screen.
+    pub by_key: bool,
 }
 
 pub enum Drag {
@@ -105,7 +109,7 @@ pub struct App {
     pub selection: Option<(f64, f64)>,
     pub drag: Drag,
     /// Pressed pointers with their position in the plot.
-    pub pointers: Vec<(i32, f64)>,
+    pub pointers: Held,
     pub heat_cell: Option<(usize, usize)>,
     pub table: Table,
     pub detail: Option<Detail>,
@@ -226,11 +230,10 @@ impl App {
             .filter(|i| filter.matches(&self.all[*i]))
             .collect();
 
-        self.before = from_ms.map(|from| {
-            let end = to_ms.unwrap_or(now as i64);
+        self.before = time_before((from_ms, to_ms), now as i64).map(|(from, to)| {
             let before = Filter {
-                from_ms: Some(earlier_from(from, end)),
-                to_ms: Some(from - 1),
+                from_ms: Some(from),
+                to_ms: Some(to),
                 ..self.prefs.filter.clone()
             };
             (0..self.all.len())
@@ -241,13 +244,14 @@ impl App {
         let first = self.all.first().map_or(now, |m| m.started_at_ms as f64);
         let from = from_ms.map_or(first, |t| t as f64);
         let bounds = Window::new(from, to_ms.map_or(now, |t| t as f64).min(now).max(from));
-        self.view = if show_all {
+        let view = if show_all {
             bounds
         } else {
             self.view.follow(&self.bounds, &bounds)
         };
         self.bounds = bounds;
         self.derive();
+        self.move_view(view);
     }
 
     fn derive(&mut self) {
@@ -288,6 +292,9 @@ impl App {
             let page = self.table.page;
             self.prefs = prefs;
             self.apply(new_time);
+            if new_time {
+                panels::dates(self, None);
+            }
             if same_checks && page > 0 {
                 self.table.page = page;
                 panels::render(self);
@@ -299,10 +306,14 @@ impl App {
         self.table.page = 0;
         self.hover = None;
         self.recompute(new_time);
+        if new_time {
+            // They belong to the time before, also those that are still on their way.
+            self.range_pulses = None;
+            self.view_pulses = None;
+            self.pulse_turn += 1;
+        }
         panels::render(self);
         if new_time {
-            // They belong to the time before and would hide the new ones.
-            self.view_pulses = None;
             net::load_range_pulses(self);
             net::load_view_pulses_soon(self);
         }
@@ -310,10 +321,49 @@ impl App {
 
     pub fn set_view(&mut self, view: Window) {
         if view != self.view {
-            self.view = view;
+            self.move_view(view);
             net::load_view_pulses_soon(self);
             self.redraw();
         }
+    }
+
+    /// The tooltip and its line stay together: that of a pointer stays below the pointer and
+    /// gets another time, that of the keyboard goes along with its check.
+    fn move_view(&mut self, view: Window) {
+        let before = std::mem::replace(&mut self.view, view);
+        self.hover = self.hover.take().and_then(|h| {
+            if h.by_key {
+                return self.key_hover(h.canvas, h.t);
+            }
+            Some(Hover {
+                t: view.same_place(h.t, &before),
+                ..h
+            })
+        });
+    }
+
+    /// Single checks or groups, as the charts with this plot width draw them.
+    pub fn mode(&self, width: f64) -> Mode {
+        let sight = count_visible(self.points(Metric::Download), &self.view);
+        let offset_ms = i64::from(dom::offset(self.bounds.to)) * time::MINUTE;
+        mode(sight, &self.view, width, offset_ms)
+    }
+
+    /// The tooltip of the keyboard, at the line for this check. `None` when it is out of sight.
+    pub fn key_hover(&self, canvas: String, t: f64) -> Option<Hover> {
+        let element = dom::by_id::<Element>(&canvas)?;
+        let (rect, width) = (element.get_bounding_client_rect(), plot_width(&element));
+        if width <= 0.0 || !self.view.contains(t) {
+            return None;
+        }
+        let line = line_at(t, &self.view, self.mode(width));
+        Some(Hover {
+            canvas,
+            t,
+            x: rect.left() + LEFT + self.view.x_of(line, width),
+            y: rect.top() + 20.0,
+            by_key: true,
+        })
     }
 
     /// Draws with the next frame; many calls give one drawing.
@@ -331,6 +381,11 @@ impl App {
             .request_animation_frame(callback.unchecked_ref())
             .is_ok();
     }
+}
+
+/// Width inside the axes, as in the drawing.
+pub fn plot_width(canvas: &Element) -> f64 {
+    f64::from(canvas.client_width()) - LEFT - RIGHT
 }
 
 fn storage() -> Option<web_sys::Storage> {

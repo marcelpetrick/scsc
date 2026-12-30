@@ -2,7 +2,7 @@
 //! What the browser remembers between visits.
 
 use scsc_core::Phase;
-use scsc_core::analysis::{Filter, Settings};
+use scsc_core::analysis::{Filter, Settings, earlier_from};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +44,33 @@ impl Range {
             }
         }
     }
+
+    /// After a new date in "From". An end that nobody has chosen stays open.
+    pub fn with_from(&self, from: Option<String>) -> Self {
+        let to = match self {
+            Self::Custom { to, .. } => to.clone(),
+            _ => None,
+        };
+        Self::Custom { from, to }
+    }
+
+    /// After a new date in "To". The start is the chosen one, or else the one that is shown.
+    pub fn with_to(&self, to: Option<String>, shown_from: String) -> Self {
+        let from = match self {
+            Self::Custom { from, .. } => from.clone(),
+            _ => Some(shown_from),
+        };
+        Self::Custom { from, to }
+    }
+}
+
+/// First and last moment of the time before the chosen one, which says what is usual. `None`
+/// when nothing can be before it.
+pub fn time_before((from, to): (Option<i64>, Option<i64>), now: i64) -> Option<(i64, i64)> {
+    let from = from?;
+    // An end that is still to come would reach further back than the time that is shown.
+    let end = to.map_or(now, |t| t.min(now));
+    Some((earlier_from(from, end), from - 1))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +269,41 @@ pub fn positive(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An open end written as a date far away is the same as no end.
+    #[test]
+    fn an_end_that_is_still_to_come_does_not_stretch_the_time_before() {
+        let (from, now) = (1_000 * DAY, 1_029 * DAY);
+        let open = time_before((Some(from), None), now);
+        assert_eq!(open, Some((from - 30 * DAY, from - 1)));
+        assert_eq!(time_before((Some(from), Some(from + 396 * DAY)), now), open);
+        // An end that is over counts as it is.
+        let long = (Some(from), Some(from + 90 * DAY));
+        let before = Some((from - 90 * DAY, from - 1));
+        assert_eq!(time_before(long, from + 200 * DAY), before);
+        assert_eq!(time_before((None, Some(now)), now), None);
+    }
+
+    #[test]
+    fn one_changed_date_leaves_the_other_as_it_was_chosen() {
+        let date = |text: &str| Some(text.to_string());
+        let custom = |from, to| Range::Custom { from, to };
+        let (first, last) = (date("2026-12-01"), date("2026-12-20"));
+        // The page has filled in today, and tomorrow that would hide the new checks.
+        let open = Range::Week.with_from(first.clone());
+        assert_eq!(open, custom(first.clone(), None));
+        let both = open.with_to(last.clone(), "2026-12-23".into());
+        assert_eq!(both, custom(first.clone(), last.clone()));
+        let later = both.with_from(date("2026-12-05"));
+        assert_eq!(later, custom(date("2026-12-05"), last.clone()));
+        assert_eq!(
+            later.with_to(None, String::new()),
+            custom(date("2026-12-05"), None)
+        );
+        // The start that is shown is where the data in sight begins.
+        let ended = Range::Week.with_to(last.clone(), "2026-12-23".into());
+        assert_eq!(ended, custom(date("2026-12-23"), last));
+    }
 
     /// Rust reads these words as numbers, but no line has such a speed.
     #[test]

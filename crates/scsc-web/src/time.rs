@@ -51,10 +51,17 @@ pub fn to_local(ms: i64, off: Offset) -> i64 {
 }
 
 /// Local clock time (ms, as if it were UTC) to UTC. The second look at the offset gets the
-/// hours around a clock change right.
+/// hours around a clock change right. A time that the clocks skip gives one after the change.
 pub fn to_utc(local: i64, off: Offset) -> i64 {
     let guess = local - i64::from(off(local as f64)) * MINUTE;
-    local - i64::from(off(guess as f64)) * MINUTE
+    let exact = local - i64::from(off(guess as f64)) * MINUTE;
+    // West of UTC the second look sees the new offset, and with it a skipped time would be one
+    // before the change: midnight would be 23:00 of the day before.
+    if to_local(exact, off) < local {
+        guess
+    } else {
+        exact
+    }
 }
 
 pub fn civil(ms: i64, off: Offset) -> Civil {
@@ -145,6 +152,49 @@ pub fn day_start(days: i64, off: Offset) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clocks that go one hour ahead at a point in time: minutes from UTC before it, and the
+    /// date whose midnight is skipped.
+    const NO_MIDNIGHT: [(&str, i32, (i64, i64, i64)); 4] = [
+        ("Santiago", -240, (2026, 9, 6)),
+        ("Havana", -300, (2026, 3, 8)),
+        ("Azores", -60, (2026, 3, 29)),
+        ("Beirut", 120, (2026, 3, 29)),
+    ];
+
+    /// Such a day begins at 01:00, and the day before it is a whole one.
+    #[test]
+    fn a_day_without_a_midnight_begins_after_the_change_of_the_clocks() {
+        for (zone, minutes, (year, month, day)) in NO_MIDNIGHT {
+            let days = days_from_civil(year, month, day);
+            let change = days * DAY - i64::from(minutes) * MINUTE;
+            let off = move |ms: f64| minutes + if ms < change as f64 { 0 } else { 60 };
+            assert_eq!(day_start(days, &off), change, "{zone}");
+            assert_eq!(clock(change, &off), "01:00", "{zone}");
+            assert_eq!(change - day_start(days - 1, &off), DAY, "{zone}");
+            assert_eq!(day_start(days + 1, &off) - change, 23 * HOUR, "{zone}");
+            // All times but the skipped hour are found exactly.
+            for quarter in -96..96 {
+                let local = days * DAY + quarter * 15 * MINUTE;
+                let ahead = to_local(to_utc(local, &off), &off) - local;
+                let wanted = if (0..4).contains(&quarter) { HOUR } else { 0 };
+                assert_eq!(ahead, wanted, "{zone}, quarter {quarter}");
+            }
+
+            let week = crate::view::Window::new(
+                day_start(days - 2, &off) as f64,
+                day_start(days + 2, &off) as f64,
+            );
+            let ticks = crate::scale::time_ticks(&week, 500.0, &off);
+            let labels: Vec<String> = ticks.into_iter().map(|t| t.label).collect();
+            let wanted = (-2..=2).map(|n| day_month(day_start(days + n, &off), &off));
+            assert_eq!(labels, wanted.collect::<Vec<_>>(), "{zone}");
+            assert!(
+                labels[2].starts_with(&format!("{day} ")),
+                "{zone}: {labels:?}"
+            );
+        }
+    }
 
     /// These are real dates, but a date input can hold them while a year is being typed.
     #[test]
