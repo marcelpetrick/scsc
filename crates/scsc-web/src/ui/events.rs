@@ -15,6 +15,7 @@ use super::dom::{self, by_id, clicked, on, on_id};
 use super::draw::{LEFT, OVERVIEW, RIGHT, chart_ids};
 use super::{net, panels};
 use crate::csv;
+use crate::data::contract_for;
 use crate::series::{Mode, nearest};
 use crate::state::{Prefs, Range, Tab, by_name, positive};
 use crate::table::Column;
@@ -629,7 +630,10 @@ fn table_and_dialogs() {
         }
     });
     on_id("details", "close", |_: Event| {
-        with(|app| app.detail = None);
+        // Not inside of `with`: a new focus can call other listeners at once.
+        if let Some(detail) = with(|app| app.detail.take()).flatten() {
+            dom::focus_if_lost("rows", &detail.id.to_string());
+        }
     });
     on_click("about-open", |_| panels::open_dialog("about"));
     on_click("settings-open", |app| panels::open_settings(app));
@@ -646,10 +650,11 @@ fn table_and_dialogs() {
 fn save_settings() {
     let number = |id| by_id::<HtmlInputElement>(id).and_then(|i| positive(&i.value()));
     let usual = Settings::default();
+    let (down, up) = (number("s-down"), number("s-up"));
     let settings = Settings {
-        contract_down_mbps: number("s-down"),
-        contract_up_mbps: number("s-up"),
-        contract_for: panels::contract_chosen(),
+        contract_down_mbps: down,
+        contract_up_mbps: up,
+        contract_for: contract_for(panels::contract_chosen(), down, up),
         slow_below: number("s-slow").map_or(usual.slow_below, |p| p / 100.0),
         high_jitter_ms: number("s-jitter").unwrap_or(usual.high_jitter_ms),
     };

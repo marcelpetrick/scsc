@@ -9,8 +9,9 @@ use web_sys::{AbortController, AbortSignal, RequestInit, Response};
 
 use super::app::{App, Samples, with};
 use super::{dom, panels};
-use crate::data::{both, incomplete, merge};
+use crate::data::{another_file, both, merge, take_in};
 use crate::pulses::wanted;
+use crate::text::{NO_ANSWER, server_error};
 use crate::view::Window;
 
 const TIMEOUT_MS: u32 = 20_000;
@@ -23,20 +24,16 @@ async fn get<T: DeserializeOwned>(url: &str, signal: &AbortSignal) -> Result<T, 
     options.set_signal(Some(signal));
     let answer = JsFuture::from(dom::window().fetch_with_str_and_init(url, &options))
         .await
-        .map_err(|_| "The server does not answer. Is it running?".to_string())?;
+        .map_err(|_| NO_ANSWER.to_string())?;
     let response: Response = answer
         .dyn_into()
         .map_err(|_| "Unexpected answer".to_string())?;
+    let text = async { JsFuture::from(response.text()?).await }.await;
     if !response.ok() {
-        return Err(format!(
-            "The server answered with error {} for {url}",
-            response.status()
-        ));
+        let body = text.ok().and_then(|t| t.as_string()).unwrap_or_default();
+        return Err(server_error(response.status(), url, &body));
     }
-    let broken = |_| "The answer of the server broke off".to_string();
-    let text = JsFuture::from(response.text().map_err(broken)?)
-        .await
-        .map_err(broken)?;
+    let text = text.map_err(|_| "The answer of the server broke off".to_string())?;
     serde_json::from_str(&text.as_string().unwrap_or_default())
         .map_err(|e| format!("The answer of the server cannot be read: {e}"))
 }
@@ -60,15 +57,19 @@ async fn load(last: Option<i64>, first_time: bool) -> Result<(), String> {
     } else {
         (info.await?, new.await?)
     };
-    let (first_ms, counted) = (info.first_ms, info.measurement_count);
-    let held = with(|app| {
-        let known = std::mem::take(&mut app.all);
-        accept(app, merge(known, new.measurements, first_ms), first_time);
+    let reload = with(|app| {
+        let (known, old) = (std::mem::take(&mut app.all), app.info.as_ref());
+        if another_file(old, &info) {
+            // The time of that answer says nothing about the new file.
+            app.last_answer = None;
+        }
+        let (all, reload) = take_in(known, old, &info, new.measurements);
+        accept(app, all, first_time);
         app.info = Some(info);
-        app.all.len()
+        reload
     });
     // At once also means that a check can finish between the two answers.
-    if (last.is_some() || first_time) && held.is_some_and(|n| incomplete(n, counted)) {
+    if (last.is_some() || first_time) && reload == Some(true) {
         let all: ApiMeasurements = get("/api/measurements", &timeout()).await?;
         with(|app| accept(app, merge(Vec::new(), all.measurements, None), false));
     }

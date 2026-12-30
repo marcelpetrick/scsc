@@ -565,6 +565,28 @@ fn a_check_opens_with_its_curves() {
     page.assert_clean();
 }
 
+// REQ-012
+#[test]
+fn closed_details_give_the_focus_back_after_a_refresh() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("tab-checks");
+    page.wait_visible("rows", true);
+    let id = page.eval(
+        "(() => { window.pressed = document.querySelector('[data-testid=row] button'); \
+         window.pressed.focus(); window.pressed.click(); return window.pressed.dataset.focus; })()",
+    );
+    page.wait_visible("d-pings", true);
+    // The page looks once a minute, and then it builds the rows again.
+    page.eval("(() => { const now = Date.now; Date.now = () => now() + 61000; })()");
+    page.wait("new rows", "!window.pressed.isConnected");
+    page.key("Escape");
+    page.wait_visible("details", false);
+    let back = format!("document.activeElement.dataset.focus === {id}");
+    page.wait("the focus on the row of the check", &back);
+    page.assert_clean();
+}
+
 // REQ-021
 #[test]
 fn the_charts_of_the_computer_have_lines_and_a_tooltip() {
@@ -1144,6 +1166,55 @@ fn the_first_load_asks_side_by_side_and_shows_the_error_of_the_first_answer() {
     page.wait("a request for new checks", new);
     let all = "window.asked.filter(url => url === '/api/measurements').length";
     assert_eq!(page.eval(all), 2);
+    page.assert_clean();
+}
+
+// REQ-012, REQ-018
+#[test]
+fn the_reason_of_a_database_error_is_shown() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.before_load(
+        "const ask = window.fetch; window.fetch = async (...a) => { \
+         if (String(a[0]) !== '/api/info' || window.seen) return ask(...a); \
+         setTimeout(() => { window.seen = document.getElementById('state-error').textContent; }, 500); \
+         return new Response('{\"error\":\"a.db is damaged\"}', {status: 500}); };",
+    );
+    // The page tries again by itself, and then it is ready.
+    page.go();
+    let seen = page.eval("window.seen");
+    let seen = seen.as_str().expect("the text of the error");
+    assert!(seen.contains("The checks cannot be loaded"), "{seen}");
+    assert!(
+        seen.contains("The server reports an error: a.db is damaged"),
+        "{seen}"
+    );
+    page.assert_clean();
+}
+
+// REQ-012
+#[test]
+fn another_database_on_the_same_address_replaces_all_checks() {
+    let scsc = Scsc::with_demo();
+    let mut page = Page::open(&scsc.url());
+    page.click("range-all");
+    wait_count(&mut page, scsc.checks().len());
+    // From now on the server shows another file with as many checks at the same times.
+    page.eval(
+        "(() => { const ask = window.fetch; window.fetch = async (...a) => { \
+         const url = String(a[0]); const answer = await ask(...a); \
+         if (url !== '/api/info' && !/^\\/api\\/measurements(\\?|$)/.test(url)) return answer; \
+         const d = await answer.json(); if (d.db_path) d.db_path = 'other.db'; \
+         for (const m of d.measurements ?? []) m.isp = 'Other Net'; \
+         return new Response(JSON.stringify(d)); }; \
+         const now = Date.now; Date.now = () => now() + 61000; })()",
+    );
+    page.wait_text("storage", "other.db");
+    page.click("tab-checks");
+    let all_new = "[...document.querySelectorAll('[data-testid=row]')].every(r => \
+                   r.textContent.includes('Other Net'))";
+    page.wait("only checks of the other file", all_new);
+    assert_eq!(page.options("f-isp"), ["Other Net"]);
     page.assert_clean();
 }
 

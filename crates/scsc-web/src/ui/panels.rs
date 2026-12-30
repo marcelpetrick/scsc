@@ -9,7 +9,7 @@ use web_sys::{HtmlDialogElement, HtmlElement, HtmlInputElement, HtmlSelectElemen
 use super::app::{App, Detail, Samples};
 use super::dom::{self, add, by_id, make, percent, set_attr, set_text, show, with_id};
 use super::net;
-use crate::data::{choices, jitter_facts, page_state};
+use crate::data::{choices, contract_boxes, jitter_facts, page_state, shown_limits};
 use crate::details;
 use crate::format::{megabytes, number, value};
 use crate::scale::heat_level;
@@ -59,10 +59,17 @@ fn state(app: &App) {
     show("state-empty", state == "empty");
     show("state-error", state == "error");
     show("content", state == "ready");
-    let clock = |ms: f64| time::clock(ms as i64, &dom::offset);
     let problem = app.failed.clone().unwrap_or_default();
+    with_id("state-error", |e| {
+        let title = text::error_title(&problem);
+        let heading = e.query_selector("h2").ok().flatten();
+        if let Some(h) = heading.filter(|h| h.text_content().as_deref() != Some(title)) {
+            h.set_text_content(Some(title));
+        }
+    });
     set_text("error-text", &problem);
-    let last = app.last_answer.map(clock);
+    let answered = |ms: f64| text::answered_at(ms as i64, dom::now() as i64, &dom::offset);
+    let last = app.last_answer.map(answered);
     show("offline", app.failed.is_some());
     set_text("offline", &text::offline(&problem, last.as_deref()));
     let updated = last.map(|last| format!("Updated {last}"));
@@ -468,7 +475,7 @@ pub fn heat_map(app: &App) {
 pub fn servers(app: &App) {
     let phase = app.prefs.servers;
     press("server-switch", "data-phase", &name_of(&phase));
-    let (from_ms, to_ms) = app.limits();
+    let (from_ms, to_ms) = shown_limits(app.limits(), &app.bounds);
     let mut filter = Filter {
         from_ms,
         to_ms,
@@ -820,25 +827,19 @@ pub fn open_dialog(id: &str) {
     }
 }
 
-/// One box for each known connection. The first time the one is chosen that the shown checks
-/// used most: an old provider can have more checks in the whole time.
+/// One box for each known connection.
 fn contract_choices(app: &App) {
-    let chosen = &app.prefs.settings.contract_for;
-    let mut known = connections(&app.all.iter().collect::<Vec<_>>());
-    let current = connections(&app.checks());
-    let gone = chosen.iter().filter(|c| !known.contains(c)).cloned();
-    known.extend(gone.collect::<Vec<_>>());
+    let known = connections(&app.all.iter().collect::<Vec<_>>());
+    let boxes = contract_boxes(&app.prefs.settings, known, &connections(&app.checks()));
     with_id("s-for", |list| {
         dom::clear(list);
-        for (i, connection) in known.iter().enumerate() {
-            let on = chosen.contains(connection)
-                || (chosen.is_empty() && current.first() == Some(connection));
+        for (i, (connection, on)) in boxes.iter().enumerate() {
             let label = make("label", "check", "");
             let input = make("input", "", "");
             set_attr(&input, "type", "checkbox");
             set_attr(&input, "data-testid", &format!("s-for-{i}"));
             set_attr(&input, "value", &to_json(connection));
-            if on {
+            if *on {
                 set_attr(&input, "checked", "");
             }
             add(&label, &input);

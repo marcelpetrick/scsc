@@ -138,13 +138,31 @@ pub fn keep_focus(container: &Element, render: impl FnOnce()) {
         .filter(|e| container.contains(Some(e)))
         .and_then(|e| e.get_attribute("data-focus"));
     render();
-    let Some(key) = key else { return };
+    if let Some(key) = key {
+        focus_key(container, &key);
+    }
+}
+
+/// After a dialog has closed: the browser gives the focus back, but not to an element that was
+/// built again in the meantime. Then the one with this `data-focus` gets it.
+pub fn focus_if_lost(id: &str, key: &str) {
+    // The button in the closed dialog can keep the focus until the next drawing.
+    let lost = |e: Element| {
+        let hidden = e.closest("dialog:not([open])");
+        e.tag_name().eq_ignore_ascii_case("body") || hidden.is_ok_and(|d| d.is_some())
+    };
+    if document().active_element().is_none_or(lost) {
+        with_id(id, |container| focus_key(container, key));
+    }
+}
+
+fn focus_key(container: &Element, key: &str) {
     let Ok(all) = container.query_selector_all("[data-focus]") else {
         return;
     };
     for i in 0..all.length() {
         let found = all.item(i).and_then(|n| n.dyn_into::<HtmlElement>().ok());
-        if let Some(e) = found.filter(|e| e.get_attribute("data-focus").as_ref() == Some(&key)) {
+        if let Some(e) = found.filter(|e| e.get_attribute("data-focus").as_deref() == Some(key)) {
             focus_in_place(&e);
             return;
         }

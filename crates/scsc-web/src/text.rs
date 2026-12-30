@@ -5,7 +5,7 @@ use scsc_core::analysis::*;
 use scsc_core::{ConnType, Phase, Status};
 
 use crate::format::{duration, number, signed_pct};
-use crate::time::{Offset, date_time};
+use crate::time::{Offset, clock, date_input, date_time};
 
 pub fn conn_type(c: ConnType) -> &'static str {
     match c {
@@ -608,14 +608,50 @@ pub fn outages(s: &OutageSummary) -> String {
     parts.join(", ")
 }
 
-/// Above the old data, while the server does not answer. `last`: the clock time of the last whole
-/// answer, if there was one.
+/// The problem when no answer comes at all.
+pub const NO_ANSWER: &str = "The server does not answer. Is it running?";
+
+/// The title above a problem, while there are no checks to show.
+pub fn error_title(problem: &str) -> &'static str {
+    if problem == NO_ANSWER {
+        "No answer from the server"
+    } else {
+        "The checks cannot be loaded"
+    }
+}
+
+/// When the last whole answer came. A clock time alone would be read as one of today.
+pub fn answered_at(last_ms: i64, now_ms: i64, off: Offset) -> String {
+    if date_input(last_ms, off) == date_input(now_ms, off) {
+        clock(last_ms, off)
+    } else {
+        date_time(last_ms, off)
+    }
+}
+
+/// An answer with an error: the reason that the server names in its body, if there is one.
+pub fn server_error(status: u16, url: &str, body: &str) -> String {
+    let body: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let reason = body.as_ref().and_then(|b| b.get("error")?.as_str());
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!("The server reports an error: {reason}"),
+        None => format!("The server answered with error {status} for {url}"),
+    }
+}
+
+/// Above the old data, while the server does not answer. `last`: when the last whole answer came,
+/// if there was one.
 pub fn offline(problem: &str, last: Option<&str>) -> String {
     let data = last.map_or_else(
         || "Some data may be missing.".to_string(),
         |last| format!("You see the data from {last}."),
     );
-    format!("{problem} {data} Trying again every few seconds.")
+    let stop = if problem.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{problem}{stop} {data} Trying again every few seconds.")
 }
 
 #[cfg(test)]
@@ -763,5 +799,66 @@ mod tests {
             offline("No answer.", None),
             "No answer. Some data may be missing. Trying again every few seconds."
         );
+    }
+
+    // REQ-012
+    #[test]
+    fn an_error_of_the_server_names_its_reason() {
+        let say = |body| server_error(500, "/api/info", body);
+        assert_eq!(
+            say(r#"{"error":"/home/zoë/😀.db is not an scsc database"}"#),
+            "The server reports an error: /home/zoë/😀.db is not an scsc database"
+        );
+        for no_reason in [
+            "",
+            "not JSON",
+            "[]",
+            "{}",
+            r#"{"error":null}"#,
+            r#"{"error":5}"#,
+            r#"{"error":" "}"#,
+        ] {
+            assert_eq!(
+                say(no_reason),
+                "The server answered with error 500 for /api/info",
+                "{no_reason}"
+            );
+        }
+    }
+
+    // REQ-012
+    #[test]
+    fn the_title_says_no_answer_only_when_there_was_none() {
+        assert_eq!(error_title(NO_ANSWER), "No answer from the server");
+        let answered = server_error(500, "/api/info", r#"{"error":"a.db is damaged"}"#);
+        assert_eq!(error_title(&answered), "The checks cannot be loaded");
+    }
+
+    // REQ-012
+    #[test]
+    fn old_data_has_a_date_when_it_is_not_from_today() {
+        // One hour ahead of UTC. 2026-12-24 14:05 there.
+        let off = |_| 60;
+        let last = 1_798_117_500_000;
+        let at = |later_min: i64| answered_at(last, last + later_min * 60_000, &off);
+        assert_eq!(at(1), "14:05");
+        assert_eq!(at(9 * 60 + 54), "14:05", "23:59 on the same day");
+        assert_eq!(at(9 * 60 + 55), "24 Dec 2026, 14:05", "midnight");
+        assert_eq!(at(3 * 24 * 60), "24 Dec 2026, 14:05");
+    }
+
+    // REQ-012
+    #[test]
+    fn the_banner_ends_the_sentence_about_the_problem() {
+        for (problem, sentence) in [
+            ("It broke off", "It broke off."),
+            ("It broke off.", "It broke off."),
+            ("Is it running?", "Is it running?"),
+        ] {
+            assert_eq!(
+                offline(problem, Some("14:05")),
+                format!("{sentence} You see the data from 14:05. Trying again every few seconds.")
+            );
+        }
     }
 }
