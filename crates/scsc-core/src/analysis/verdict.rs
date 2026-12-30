@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::buckets::{hour_of_day, local_day};
 use super::connection::{
     Group, Verdict, best_server, by_connection, compare, example, find_line, first_unnamed,
-    grouped, has_name, key, unnamed, without_slow_days,
+    grouped, has_name, key, without_slow_days,
 };
 use super::hours::{AtHour, Missing, Need, usual_mean};
 use super::stats::{days_shift, ranks};
@@ -622,14 +622,6 @@ pub fn day_report(checks: &[&Measurement], phase: Phase, set: &Settings, end_ms:
         },
         last_ms: until_end.filter(|t| *t <= end_ms).max(),
     })
-}
-
-/// Whether the 24 hours up to a point in time cannot be compared because the provider is not
-/// known.
-pub fn last_day_unnamed(checks: &[&Measurement], end_ms: i64) -> bool {
-    let inside = |m: &&&Measurement| (1..=DAY).contains(&(m.started_at_ms - end_ms + DAY));
-    let last: Vec<&Measurement> = checks.iter().filter(inside).copied().collect();
-    unnamed(&last, Metric::Download)
 }
 
 /// Start of the time that says what is usual before a chosen time: at least 30 days, because

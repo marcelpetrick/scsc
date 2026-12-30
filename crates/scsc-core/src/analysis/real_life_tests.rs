@@ -148,6 +148,14 @@ fn a_slower_line_is_seen_through_another_list_of_servers() {
     assert_eq!((s.measured, s.share.judged), (24, 0));
 }
 
+/// Whether the answer for the day names the missing provider as the reason.
+fn no_provider(checks: &[&Measurement], end: i64) -> bool {
+    match day_report(checks, Phase::Download, &Settings::default(), end) {
+        DayReport::TooEarly(early) => early.lacks(Need::Provider),
+        DayReport::Compared(_) => false,
+    }
+}
+
 #[test]
 fn a_cable_without_a_provider_is_not_compared() {
     let set = Settings::default();
@@ -160,7 +168,7 @@ fn a_cable_without_a_provider_is_not_compared() {
         let (before, now) = all.split_at(720);
         let s = summarize(now, Some(before), Phase::Download, &set);
         let whole = summarize(&all, None, Phase::Download, &set);
-        assert_eq!(s.unnamed, last_day_unnamed(&all, end));
+        assert_eq!(s.unnamed, no_provider(&all, end));
         s.unnamed
             && last_day(&all, Phase::Download, &set, end).is_none()
             && change(now, before, Metric::Download, 0.0).is_none()

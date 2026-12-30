@@ -37,5 +37,5 @@ pub use stats::{
 pub use verdict::{
     Change, ContractUse, Counts, DayReport, LastDay, MIN_CHECKS, PhaseSummary, Reference,
     ReferenceKind, Settings, Share, SlowHours, SlowPeriod, TooEarly, Trend, change,
-    change_or_missing, day_report, earlier_from, is_slow, last_day, last_day_unnamed, summarize,
+    change_or_missing, day_report, earlier_from, is_slow, last_day, summarize,
 };

@@ -79,11 +79,6 @@ pub(super) fn has_name(m: &Measurement) -> bool {
     m.isp.is_some() || (m.conn_type == ConnType::Wifi && m.ssid.is_some())
 }
 
-/// The most used connection has no name, so its checks are not compared with earlier ones.
-pub(super) fn unnamed(checks: &[&Measurement], metric: Metric) -> bool {
-    first_unnamed(&by_connection(checks, metric))
-}
-
 pub(super) fn first_unnamed(groups: &[Group]) -> bool {
     groups.first().is_some_and(|g| !has_name(example(g)))
 }

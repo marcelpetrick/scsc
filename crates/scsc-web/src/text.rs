@@ -560,9 +560,7 @@ pub fn not_known(m: Missing, counts: &Counts, period: Period) -> String {
             text
         }
         Need::Provider => UNNAMED.into(),
-        Need::Earlier => "too little earlier data to compare with: no check that counts is from \
-                          before this time. Choose \"All\" to compare with the whole time"
-            .into(),
+        Need::Earlier => "no check that counts is from before this time".into(),
         Need::Server => {
             let earlier = match period {
                 Period::Before => "earlier ",
@@ -615,7 +613,7 @@ pub fn insights(speeds: [&PhaseSummary; 2], day: [&DayReport; 2], off: Offset) -
                 parts.push(format!("{}.", no_share(s)));
                 if let Some(first) = s.first_ms.filter(|_| m.need == Need::Earlier) {
                     parts.push(format!(
-                        "The first check is from {}.",
+                        "The first check is from {}. Choose \"All\" to compare with the whole time.",
                         date_time(first, off)
                     ));
                 }
@@ -1298,9 +1296,8 @@ mod tests {
         assert_eq!(
             below(&all, Some(&[])),
             [
-                "Download and upload: too little earlier data to compare with: no check that \
-                 counts is from before this time. Choose \"All\" to compare with the whole time. \
-                 The first check is from 1 Jan 2024, 00:00."
+                "Download and upload: no check that counts is from before this time. The first \
+                 check is from 1 Jan 2024, 00:00. Choose \"All\" to compare with the whole time."
             ]
         );
         // The whole time: a server has five of the checks.

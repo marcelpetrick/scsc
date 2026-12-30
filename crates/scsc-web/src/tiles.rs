@@ -349,7 +349,7 @@ mod tests {
             let tile = slow_tile(speeds);
             assert_eq!(tile.value, "");
             assert!(
-                tile.note.starts_with("too little earlier data"),
+                tile.note.starts_with("no check that counts is from before"),
                 "{}",
                 tile.note
             );

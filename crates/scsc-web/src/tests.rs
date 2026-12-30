@@ -857,9 +857,17 @@ fn tiles_show_the_change_and_whether_it_is_good() {
     assert_eq!(t[4].value, "100 / ?", "a slow time does not hide itself");
     assert!(t[4].note.contains("usually 0 / ? %"), "{}", t[4].note);
     let alone = tiles_of(&now, Some(&[]));
-    assert!(alone[0].note.contains("too little earlier data"));
+    assert!(
+        alone[0]
+            .note
+            .contains("no check that counts is from before")
+    );
     assert_eq!(alone[4].value, "");
-    assert!(alone[4].note.contains("too little earlier data to compare"));
+    assert!(
+        alone[4]
+            .note
+            .contains("no check that counts is from before")
+    );
     let all = tiles_of(&before, None);
     assert_eq!(all[0].note, "median of the whole time");
     assert_eq!(

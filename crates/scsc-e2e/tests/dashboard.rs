@@ -214,8 +214,8 @@ fn slow_checks_are_measured_by_the_time_before() {
     page.wait_text("tile-download", "median of the whole time");
     // The demo has 60 days, so nothing is known about the time before the last 90.
     page.click("range-quarter");
-    page.wait_text("insights", "too little earlier data to compare with");
-    page.wait_text("tile-slow", "too little earlier data to compare with");
+    page.wait_text("insights", "no check that counts is from before");
+    page.wait_text("tile-slow", "no check that counts is from before");
     page.assert_clean();
 }
 
