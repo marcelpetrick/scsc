@@ -21,7 +21,9 @@ mod tests;
 mod verdict;
 
 pub use buckets::{Bucket, bucket_width_ms, by_hour, by_weekday_hour, time_buckets};
-pub use connection::{Connection, Pair, Period, References, Usual, connections, like_with_like};
+pub use connection::{
+    Connection, Pair, Period, References, Usual, connections, connections_of_part, like_with_like,
+};
 pub use factors::{Factor, FactorReport, FactorResult, Side, holm, jitter_factors, spearman};
 pub use filter::{Band, Filter, Metric};
 pub use hours::{MIN_EARLIER, MIN_EARLIER_DAYS, Missing, Need};

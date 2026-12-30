@@ -2,10 +2,10 @@
 //! Answers in plain words.
 
 use scsc_core::analysis::*;
-use scsc_core::{ConnType, Phase, Status};
+use scsc_core::{ConnType, Measurement, Phase, Status};
 
 use crate::format::{duration, number, signed_pct};
-use crate::time::{Offset, clock, date_input, date_time};
+use crate::time::{self, Offset, clock, date_input, date_time};
 
 pub fn conn_type(c: ConnType) -> &'static str {
     match c {
@@ -67,6 +67,14 @@ fn speeds(day: &LastDay) -> String {
         let share = share * 100.0;
         return format!("{now} Mbit/s, {share:.0} % of the usual speed of the same test servers");
     }
+    // So would checks that could not be compared.
+    if let Some(share) = day.compared_share.filter(|_| day.trend != Trend::Same) {
+        let share = share * 100.0;
+        return format!(
+            "{now} Mbit/s, and the checks that could be compared had {share:.0} % of the usual \
+             speed"
+        );
+    }
     match (day.trend, day.base.kind) {
         (Trend::Same, _) => format!("{now} Mbit/s"),
         (Trend::Faster, _) => format!("{now} instead of {base} Mbit/s"),
@@ -120,6 +128,30 @@ fn compared(days: &[(Phase, &LastDay)]) -> String {
     parts.join(" ")
 }
 
+/// All checks that are stored, whatever the filters say.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stored {
+    /// In the 24 hours that the headline is about.
+    pub in_day: usize,
+    /// When the newest one of all started.
+    pub last_ms: Option<i64>,
+}
+
+impl Stored {
+    pub fn of(all: &[Measurement], end_ms: i64) -> Self {
+        let in_day = |m: &&Measurement| (0..time::DAY).contains(&(end_ms - m.started_at_ms));
+        Self {
+            in_day: all.iter().filter(in_day).count(),
+            last_ms: all.last().map(|m| m.started_at_ms),
+        }
+    }
+
+    /// Whether the filters hide some of the checks of the day.
+    fn hides(&self, early: &Early) -> bool {
+        early.iter().any(|(_, t)| self.in_day > t.checks.all)
+    }
+}
+
 /// Both directions, or only the one that cannot be compared.
 type Early<'a> = [(Phase, &'a TooEarly)];
 
@@ -139,7 +171,7 @@ fn last_24_h(until_now: bool) -> &'static str {
 }
 
 /// The speeds that are known, and why they are not compared.
-fn known_so_far(early: &Early, time: &str) -> String {
+fn known_so_far(early: &Early, time: &str, stored: &Stored) -> String {
     let speeds = |of: fn(&TooEarly) -> Option<f64>| {
         let one = |(p, t): &(Phase, &TooEarly)| {
             let way = match p {
@@ -170,7 +202,11 @@ fn known_so_far(early: &Early, time: &str) -> String {
         );
     }
     if early.iter().all(|(_, t)| t.checks.all == 0) {
-        format!("Not enough data in the {time}: no check ran.")
+        let why = match stored.hides(early) {
+            true => "no check fits the filters",
+            false => "no check ran",
+        };
+        format!("Not enough data in the {time}: {why}.")
     } else {
         format!("Not enough data in the {time}: no check measured a speed.")
     }
@@ -236,14 +272,22 @@ fn newest(last_ms: i64, off: Offset) -> String {
     )
 }
 
-fn counts(early: &Early, time: &str, off: Offset) -> String {
-    let last_ms = early.iter().find_map(|(_, t)| t.last_ms);
+fn counts(early: &Early, time: &str, stored: &Stored, off: Offset) -> String {
+    let stored_then = stored.in_day;
     let all = match early.first().map_or(0, |(_, t)| t.checks.all) {
+        0 if stored_then == 1 => {
+            return format!("1 check ran in the {time}, but it does not fit the filters.");
+        }
+        0 if stored_then > 0 => {
+            return format!("{stored_then} checks ran in the {time}, but none fits the filters.");
+        }
         0 => {
-            return last_ms.map_or_else(
-                || "The collector did not run then, or the filters leave its checks out.".into(),
-                |last| newest(last, off),
-            );
+            let last = stored.last_ms.map(|last| newest(last, off));
+            return last.unwrap_or_else(|| "There is no check yet.".into());
+        }
+        n if stored.hides(early) => {
+            let fit = if n == 1 { "fits" } else { "fit" };
+            format!("{n} of the {stored_then} checks in the {time} {fit} the filters")
         }
         1 => format!("1 check ran in the {time}"),
         n => format!("{n} checks ran in the {time}"),
@@ -337,8 +381,8 @@ fn contract_hint(t: &TooEarly) -> Option<String> {
 }
 
 /// The counts, what is missing, and what helps.
-fn reasons(early: &Early, time: &str, off: Offset) -> String {
-    let mut parts = vec![counts(early, time, off)];
+fn reasons(early: &Early, time: &str, stored: &Stored, off: Offset) -> String {
+    let mut parts = vec![counts(early, time, stored, off)];
     parts.extend(conditions(early));
     let others = |t: &TooEarly| {
         let name = t.connection.as_ref().filter(|_| t.others_before)?;
@@ -403,11 +447,13 @@ const UNNAMED: &str = "the provider is not known (its lookup is off or failed), 
                        may be from another line";
 
 /// Was the last day slower? The worse direction comes first. `until_now`: the chosen time
-/// ends now, otherwise the text says which day it means.
+/// ends now, otherwise the text says which day it means. `stored`: also the checks that the
+/// filters left out of the two reports.
 pub fn headline(
     down: &DayReport,
     up: &DayReport,
     until_now: bool,
+    stored: &Stored,
     off: Offset,
 ) -> (Mood, String, String) {
     let time = last_24_h(until_now);
@@ -432,8 +478,8 @@ pub fn headline(
     let Some((first_phase, first)) = known.first() else {
         return (
             Mood::Unknown,
-            known_so_far(&early, time),
-            reasons(&early, time, off),
+            known_so_far(&early, time, stored),
+            reasons(&early, time, stored, off),
         );
     };
     let usual = |d: &LastDay| d.trend == Trend::Same && d.base.kind == ReferenceKind::Median;
@@ -458,7 +504,11 @@ pub fn headline(
         .collect();
     if let [(p, t)] = early.as_slice() {
         rest.push(not_compared(*p, t));
-        basis.push(format!("{}: {}", phase(*p), reasons(&early, time, off)));
+        basis.push(format!(
+            "{}: {}",
+            phase(*p),
+            reasons(&early, time, stored, off)
+        ));
     }
     let line = format!("{lead} {}", rest.join(" "));
     (mood(first), line, basis.join(" "))
@@ -1238,7 +1288,8 @@ mod tests {
 
     fn say(checks: &[Measurement], end: i64) -> (String, String) {
         let [down, up] = day_of(checks, &Settings::default(), end);
-        let (mood, line, basis) = headline(&down, &up, true, &utc);
+        let stored = Stored::of(checks, end);
+        let (mood, line, basis) = headline(&down, &up, true, &stored, &utc);
         assert_eq!(mood, Mood::Unknown);
         (line, basis)
     }
@@ -1267,7 +1318,7 @@ mod tests {
             ..Settings::default()
         };
         let [down, up] = day_of(&checks, &set, end);
-        let (_, line, basis) = headline(&down, &up, false, &utc);
+        let (_, line, basis) = headline(&down, &up, false, &Stored::of(&checks, end), &utc);
         assert!(line.starts_with("Last 24 h of the chosen time: "), "{line}");
         assert!(
             basis.ends_with(
@@ -1387,8 +1438,73 @@ mod tests {
              has 0."
         );
         let (_, basis) = say(&[], MONDAY);
+        assert!(basis.starts_with("There is no check yet. "), "{basis}");
+    }
+
+    /// The filters leave out checks that ran. Sleep or the collector is not the reason then.
+    // REQ-013
+    #[test]
+    fn a_day_that_the_filters_empty_names_them() {
+        let all = owners_line();
+        let end = MONDAY + 54 * HOUR - 1;
+        let stored = Stored::of(&all, end);
+        assert_eq!(
+            (stored.in_day, stored.last_ms),
+            (24, Some(MONDAY + 53 * HOUR))
+        );
+        let say = |fits: &dyn Fn(&Measurement) -> bool, stored: &Stored| {
+            let shown: Vec<Measurement> = all.iter().filter(|m| fits(m)).cloned().collect();
+            let [down, up] = day_of(&shown, &Settings::default(), end);
+            let (_, line, basis) = headline(&down, &up, true, stored, &utc);
+            (line, basis)
+        };
+        let before = |m: &Measurement| m.started_at_ms < MONDAY + 20 * HOUR;
+        let (line, basis) = say(&before, &stored);
+        assert_eq!(
+            line,
+            "Not enough data in the last 24 h: no check fits the filters."
+        );
+        assert_eq!(
+            basis,
+            "24 checks ran in the last 24 h, but none fits the filters. A comparison needs at \
+             least 5 checks that count, and it has 0."
+        );
+        let one = Stored {
+            in_day: 1,
+            ..stored
+        };
         assert!(
-            basis.starts_with("The collector did not run then, or the filters leave its"),
+            say(&before, &one)
+                .1
+                .starts_with("1 check ran in the last 24 h, but it does not fit the filters. ")
+        );
+        // The newest check is the one of all: the box in place of the charts names it too.
+        let none = Stored {
+            in_day: 0,
+            ..stored
+        };
+        let (line, basis) = say(&before, &none);
+        assert_eq!(line, "Not enough data in the last 24 h: no check ran.");
+        assert!(
+            basis.starts_with("The newest check is from 3 Jan 2024, 05:00. "),
+            "{basis}"
+        );
+        // Some checks fit.
+        let some = |m: &Measurement| m.download_server.as_deref() == Some("server 0");
+        let (_, basis) = say(&some, &stored);
+        assert!(
+            basis.starts_with(
+                "5 of the 24 checks in the last 24 h fit the filters, and 2 of them count. The \
+                 other 3 do not, because the computer was busy. "
+            ),
+            "{basis}"
+        );
+        let last = |m: &Measurement| m.started_at_ms == MONDAY + 51 * HOUR;
+        let (_, basis) = say(&last, &stored);
+        assert!(
+            basis.starts_with(
+                "1 of the 24 checks in the last 24 h fits the filters, and it counts. "
+            ),
             "{basis}"
         );
     }
@@ -1409,7 +1525,7 @@ mod tests {
         assert_eq!(
             basis,
             "24 checks ran in the last 24 h, and all of them count. Download: Enough checks are \
-             there for 2 of the 3 earlier days that are needed. Upload: The best known test \
+             there for 1 of the 3 earlier days that are needed. Upload: The best known test \
              server has 5 of the 10 earlier checks that are needed. Earlier checks on other \
              connections than this one (Wifi Home, Net) do not count. A contracted speed in the \
              settings can be compared at once."
@@ -1422,25 +1538,26 @@ mod tests {
         let mut checks = owners_line();
         for (i, m) in checks.iter_mut().enumerate() {
             m.under_load = false;
-            m.started_at_ms += 24 * HOUR;
+            m.started_at_ms += 48 * HOUR;
             m.download_server = Some("one".into());
             m.upload_server = Some("one".into());
             if i >= 48 {
                 m.download_server = Some("new".into());
             }
         }
-        // The day before had checks too, so that three earlier days are known.
+        // The two days before had checks too, so that three earlier days are known.
         let mut all = owners_line();
-        all.truncate(24);
+        all.truncate(48);
         for m in &mut all {
             m.under_load = false;
             m.download_server = Some("one".into());
             m.upload_server = Some("one".into());
         }
         all.append(&mut checks);
-        let end = MONDAY + 78 * HOUR - 1;
+        let end = MONDAY + 102 * HOUR - 1;
         let [down, up] = day_of(&all, &Settings::default(), end);
-        let (_, line, basis) = headline(&down, &up, true, &utc);
+        let stored = Stored::of(&all, end);
+        let (_, line, basis) = headline(&down, &up, true, &stored, &utc);
         assert_eq!(
             line,
             "Download and upload are as fast as usual: 61 and 40 Mbit/s in the last 24 h."
@@ -1448,7 +1565,7 @@ mod tests {
         let only = "only 18 of the 24 checks could be compared: the others used a test server or \
                     an hour of the day with too few earlier checks.";
         assert!(basis.ends_with(&format!(" Download: {only}")), "{basis}");
-        let (_, _, basis) = headline(&down, &down, true, &utc);
+        let (_, _, basis) = headline(&down, &down, true, &stored, &utc);
         assert!(basis.ends_with(&capital(only)), "{basis}");
         let DayReport::Compared(mut day) = down else {
             panic!("{down:?}");
@@ -1474,7 +1591,6 @@ mod tests {
             connection: None,
             others_before: false,
             contract: ContractUse::Counts,
-            last_ms: None,
         };
         let say = |t: &TooEarly| not_compared(Phase::Upload, t);
         assert_eq!(say(&early), "Upload: 40 Mbit/s, not compared yet.");

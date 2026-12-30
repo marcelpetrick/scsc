@@ -7,14 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use super::buckets::{hour_of_day, local_day};
 use super::connection::{
-    Group, Verdict, best_server, by_connection, compare, example, find_line, first_unnamed,
-    grouped, has_name, key, without_slow_days,
+    Group, Lines, Verdict, best_server, compare, first_unnamed, grouped, has_name, on_lines,
+    without_slow_days,
 };
 use super::hours::{AtHour, Missing, Need, usual_mean};
 use super::stats::{days_shift, ranks};
 use super::{
-    Connection, Metric, Pair, References, Spread, Usual, chi_square_tail, like_with_like, mean,
-    median,
+    Connection, Metric, Pair, References, Spread, chi_square_tail, like_with_like, mean, median,
 };
 use crate::{Measurement, Phase};
 
@@ -34,6 +33,10 @@ pub struct Settings {
     pub contract_up_mbps: Option<f64>,
     /// Where the contracted speeds count. The line at home says nothing about a mobile network.
     pub contract_for: Vec<Connection>,
+    /// The connections of all stored checks, for a caller that hands over only a part of them. A
+    /// second provider of a wifi may be among the rest. This is no setting, so it is not stored.
+    #[serde(skip)]
+    pub known: Vec<Connection>,
     /// Slow means below this share of the reference.
     pub slow_below: f64,
     /// Jitter above this counts as high.
@@ -46,6 +49,7 @@ impl Default for Settings {
             contract_down_mbps: None,
             contract_up_mbps: None,
             contract_for: Vec::new(),
+            known: Vec::new(),
             slow_below: 0.7,
             high_jitter_ms: 5.0,
         }
@@ -81,8 +85,8 @@ impl Settings {
 
     /// The contracted speed, if it counts for this connection.
     pub fn contract(&self, phase: Phase, connection: &Connection) -> Option<f64> {
-        let ticked = || find_line(&self.contract_for, Connection::key, connection.key());
-        self.contract_mbps(phase).filter(|_| ticked().is_some())
+        self.contract_mbps(phase)
+            .filter(|_| self.contract_for.contains(connection))
     }
 }
 
@@ -140,11 +144,11 @@ fn judged<'a>(
     set: &Settings,
 ) -> Vec<Judged<'a>> {
     let mut all = Vec::new();
-    let of = |u: &Usual| find_line(groups, |g| key(example(g)), u.connection.key());
     for group in groups {
+        let own = usual.base(group[0].0);
         let mut known = usual.list().iter().enumerate();
         if let Some((connection, usual)) =
-            known.find(|(_, u)| of(u).is_some_and(|g| std::ptr::eq(g, group)))
+            known.find(|(_, u)| own.is_some_and(|own| std::ptr::eq(own, *u)))
         {
             all.extend(group.iter().filter_map(|(check, _)| {
                 Some(Judged {
@@ -364,22 +368,18 @@ fn missing_share(
     earlier: Option<&[Group]>,
     phase: Phase,
     set: &Settings,
+    lines: &Lines,
 ) -> Option<Missing> {
     let few_judged = Missing::below(Need::KnownServers, judged, MIN_CHECKS)?;
     let few = Missing::below(Need::Checks, measured, MIN_CHECKS);
     let Some(main) = groups.first().filter(|_| few.is_none()) else {
         return few;
     };
-    let connection = Connection::of_group(main);
-    if set.contract(phase, &connection).is_some() {
+    if set.contract(phase, &lines.at(main[0].0)).is_some() {
         return Some(few_judged);
     }
     let named = usize::from(!first_unnamed(groups));
-    let known = find_line(
-        earlier.unwrap_or(groups),
-        |g| key(example(g)),
-        connection.key(),
-    );
+    let known = lines.earlier(main, earlier.unwrap_or(groups));
     let known = known.cloned().unwrap_or_default();
     Missing::below(Need::Provider, named, 1)
         .or_else(|| Missing::below(Need::Earlier, earlier.map_or(1, <[Group]>::len), 1))
@@ -395,9 +395,13 @@ pub fn summarize(
     set: &Settings,
 ) -> PhaseSummary {
     let metric = Metric::speed(phase);
-    let groups = by_connection(checks, metric);
-    let before = earlier.map(|earlier| by_connection(earlier, metric));
-    let usual = References::of_groups(&groups, before.as_deref(), phase, set);
+    let lines = Lines::of(
+        checks.iter().chain(earlier.unwrap_or(&[])).copied(),
+        &set.known,
+    );
+    let groups = on_lines(checks, metric, &lines);
+    let before = earlier.map(|earlier| on_lines(earlier, metric, &lines));
+    let usual = References::of_groups(&groups, before.as_deref(), phase, set, lines.clone());
     let now = judged(&groups, phase, &usual, set);
     let known = before.clone();
     let before = before.unwrap_or_default();
@@ -414,7 +418,15 @@ pub fn summarize(
     PhaseSummary {
         checks: Counts::of(checks, metric, measured),
         first_ms: checks.first().map(|m| m.started_at_ms),
-        missing: missing_share(measured, now.len(), &groups, known.as_deref(), phase, set),
+        missing: missing_share(
+            measured,
+            now.len(),
+            &groups,
+            known.as_deref(),
+            phase,
+            set,
+            &lines,
+        ),
         measured,
         share: Share {
             judged: now.len(),
@@ -475,13 +487,20 @@ pub struct LastDay {
     /// The share of the usual speed of the same servers. Only set when the mix of servers differs
     /// from before, by a new list or by chance, and the two medians would tell something else.
     pub same_servers: Option<f64>,
+    /// The share of the usual speed that the compared checks reached. Only set when the servers
+    /// are not the reason, but the other checks move the median: then it would contradict the
+    /// verdict.
+    pub compared_share: Option<f64>,
 }
 
 impl LastDay {
     fn against_usual(recent: Spread, pair: Pair, set: &Settings) -> Self {
-        /// Servers that move the median by less need no explanation.
+        /// What moves a median by less needs no explanation.
         const MOVED: f64 = 0.1;
-        let moved = recent.median / pair.usual / pair.share - 1.0;
+        let share = |moved: f64| ((moved - 1.0).abs() > MOVED).then_some(pair.share);
+        // Only the compared checks: the others say nothing about the servers.
+        let same_servers = share(pair.now.median / pair.usual / pair.share);
+        let others = share(recent.median / pair.now.median);
         Self {
             recent,
             compared: pair.now.count,
@@ -491,7 +510,8 @@ impl LastDay {
             },
             trend: Trend::of(pair.share, 1.0, pair.clear, set),
             connection: pair.connection,
-            same_servers: (moved.abs() > MOVED).then_some(pair.share),
+            same_servers,
+            compared_share: others.filter(|_| same_servers.is_none()),
         }
     }
 }
@@ -521,8 +541,6 @@ pub struct TooEarly {
     /// There are earlier checks on other connections, which do not count.
     pub others_before: bool,
     pub contract: ContractUse,
-    /// The newest check of all, also from before these 24 hours.
-    pub last_ms: Option<i64>,
 }
 
 /// Whether a contracted speed is what the checks are compared with.
@@ -569,11 +587,12 @@ pub fn day_report(checks: &[&Measurement], phase: Phase, set: &Settings, end_ms:
         checks.iter().filter(inside).copied().collect()
     };
     let last = between(start, end_ms);
-    let main = by_connection(&last, metric).into_iter().next();
+    let lines = Lines::of(checks.iter().copied(), &set.known);
+    let main = on_lines(&last, metric, &lines).into_iter().next();
     let main = main.unwrap_or_default();
     let speeds: Vec<f64> = main.iter().map(|(_, v)| *v).collect();
     let few = Missing::below(Need::Checks, main.len(), MIN_CHECKS);
-    let connection = main.first().map(|_| Connection::of_group(&main));
+    let connection = main.first().map(|(m, _)| lines.at(m));
     let contract = connection.as_ref().and_then(|c| set.contract(phase, c));
     let earlier = between(start - USUAL_DAYS * DAY, start);
     let missing = match (contract, Spread::of(speeds.iter().copied()), &connection) {
@@ -589,9 +608,10 @@ pub fn day_report(checks: &[&Measurement], phase: Phase, set: &Settings, end_ms:
                 },
                 connection: connection.clone(),
                 same_servers: None,
+                compared_share: None,
             });
         }
-        (None, Some(recent), _) => match compare(&main, &earlier, metric) {
+        (None, Some(recent), _) => match compare(&main, &earlier, metric, &lines) {
             Ok(pair) => return DayReport::Compared(LastDay::against_usual(recent, pair, set)),
             Err(missing) => missing,
         },
@@ -599,11 +619,9 @@ pub fn day_report(checks: &[&Measurement], phase: Phase, set: &Settings, end_ms:
         _ => few.into_iter().collect(),
     };
     let busy: Vec<&Measurement> = last.iter().filter(|m| m.under_load).copied().collect();
-    let of_busy = || grouped(&busy, |m| metric.of(m)).into_iter().next();
-    let before = by_connection(&earlier, metric);
-    let same = |c: &Connection| find_line(&before, |g| key(example(g)), c.key()).is_some();
-    let same = usize::from(connection.as_ref().is_some_and(same));
-    let until_end = checks.iter().map(|m| m.started_at_ms);
+    let of_busy = || grouped(&busy, |m| metric.of(m), &lines).into_iter().next();
+    let before = on_lines(&earlier, metric, &lines);
+    let same = usize::from(lines.earlier(&main, &before).is_some());
     DayReport::TooEarly(TooEarly {
         checks: Counts::of(&last, metric, main.len()),
         busy_mbps: if main.is_empty() {
@@ -620,7 +638,6 @@ pub fn day_report(checks: &[&Measurement], phase: Phase, set: &Settings, end_ms:
             (None, Some(_)) => ContractUse::OtherConnection,
             (None, None) => ContractUse::NotEntered,
         },
-        last_ms: until_end.filter(|t| *t <= end_ms).max(),
     })
 }
 
@@ -876,7 +893,7 @@ mod tests {
         let day = last_day(&refs(&checks), Phase::Download, &set, end).unwrap();
         assert_eq!((day.recent.count, day.recent.median), (10, 62.0));
         assert_eq!((day.compared, day.trend), (5, Trend::Same));
-        assert_eq!(day.same_servers, Some(1.0), "the two medians need a reason");
+        assert_eq!((day.same_servers, day.compared_share), (None, Some(1.0)));
     }
 
     // REQ-013
@@ -927,6 +944,99 @@ mod tests {
             m.isp = None;
         }
         assert_eq!(of(&checks, &set), None);
+    }
+
+    /// One wifi name with two providers, and today the lookup fails. The settings show three boxes
+    /// then, and only the one of "Net" is ticked.
+    // REQ-013
+    #[test]
+    fn a_ticked_provider_does_not_stand_for_a_check_without_one() {
+        let mut checks = in_turn(104, 1);
+        for m in &mut checks[..40] {
+            m.isp = Some("Other".into());
+        }
+        let ticked = Connection::of(&checks[40]);
+        for m in &mut checks[80..] {
+            m.isp = None;
+        }
+        let set = Settings {
+            contract_down_mbps: Some(100.0),
+            contract_for: vec![ticked.clone()],
+            ..Settings::default()
+        };
+        assert_eq!(connections(&refs(&checks)).len(), 3);
+        let found = early(&checks, &set, MONDAY + 104 * HOUR - 1);
+        assert_eq!(found.contract, ContractUse::OtherConnection);
+        assert_eq!(found.connection, Some(Connection::of(&checks[80])));
+        let (before, now) = checks.split_at(80);
+        let s = summarize(&refs(now), Some(&refs(before)), Phase::Download, &set);
+        assert_eq!((s.share.judged, s.usual.list().len()), (0, 0));
+        assert_eq!(is_slow(&now[0], Phase::Download, &s.usual, &set), None);
+        // Also when only the caller knows the checks of the other provider.
+        let part = &checks[60..];
+        let known = connections(&refs(&checks));
+        let set = Settings { known, ..set };
+        let found = early(part, &set, MONDAY + 104 * HOUR - 1);
+        assert_eq!(found.contract, ContractUse::OtherConnection);
+        let usual = References::of(&refs(part), None, Phase::Download, &set);
+        let kind = |m| usual.base(m).map(|u| u.base.kind);
+        assert_eq!(kind(&part[0]), Some(ReferenceKind::Contract));
+        assert_eq!(kind(&now[0]), Some(ReferenceKind::Median));
+        // On the ticked connection the contract counts.
+        let s = summarize(&refs(&checks[40..80]), None, Phase::Download, &set);
+        assert_eq!((s.share.judged, s.share.slow), (40, 40));
+    }
+
+    /// The second provider of this wifi has too few checks for a usual speed. Checks without a
+    /// provider may be from it, so neither the count nor the chart may call them slow.
+    // REQ-013
+    #[test]
+    fn the_chart_marks_the_checks_that_are_counted() {
+        let mut checks = in_turn(71, 1);
+        for m in &mut checks[60..63] {
+            m.isp = Some("Other".into());
+        }
+        for m in &mut checks[63..] {
+            (m.isp, m.download_mbps) = (None, Some(20.0));
+        }
+        let (before, now) = checks.split_at(40);
+        let set = Settings::default();
+        let s = summarize(&refs(now), Some(&refs(before)), Phase::Download, &set);
+        let marks = now
+            .iter()
+            .filter_map(|m| is_slow(m, Phase::Download, &s.usual, &set));
+        let marks: Vec<bool> = marks.collect();
+        let slow = marks.iter().filter(|slow| **slow).count();
+        assert_eq!((s.share.judged, s.share.slow), (20, 0));
+        assert_eq!((marks.len(), slow), (s.share.judged, s.share.slow));
+    }
+
+    /// One server only. The evenings are known, and at the other hours, which are not, the
+    /// speed was another one.
+    // REQ-013
+    #[test]
+    fn hours_that_are_not_known_are_no_other_servers() {
+        let mut checks = in_turn(96, 1);
+        checks.retain(|m| {
+            hour_of_day(m) >= 12 || (75..78).contains(&((m.started_at_ms - MONDAY) / HOUR))
+        });
+        for m in &mut checks {
+            let hour = hour_of_day(m) as f64;
+            m.download_mbps = Some(if hour < 12.0 {
+                200.0
+            } else {
+                20.0 + 8.0 * (hour - 12.0)
+            });
+        }
+        let end = MONDAY + 96 * HOUR - 1;
+        let day = last_day(&refs(&checks), Phase::Download, &Settings::default(), end).unwrap();
+        assert_eq!((day.recent.count, day.compared), (15, 12));
+        assert_eq!((day.trend, day.same_servers), (Trend::Same, None));
+        assert_eq!(
+            day.compared_share,
+            Some(1.0),
+            "the two medians need a reason"
+        );
     }
 
     // REQ-013

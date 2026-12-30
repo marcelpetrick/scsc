@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::buckets::{hour_of_day, local_day};
-use super::hours::{AtHour, Hours, Missing, Need};
+use super::hours::{AtHour, Hours, Missing, Need, WholeDays};
 use super::{
     MIN_CHECKS, MIN_SERVER_CHECKS, Metric, Reference, ReferenceKind, Settings, Spread, median,
 };
@@ -40,37 +40,67 @@ impl Connection {
         (self.conn_type, self.isp.as_deref(), self.network.as_deref())
     }
 
-    pub(super) fn of_group(group: &Group) -> Self {
-        Self::of(example(group))
+    fn of_key((conn_type, isp, network): Key) -> Self {
+        Self {
+            conn_type,
+            isp: isp.map(Into::into),
+            network: network.map(Into::into),
+        }
     }
 }
 
-/// The check that says which connection a group has: one with a provider, if there is any.
-pub(super) fn example<'a>(group: &Group<'a>) -> &'a Measurement {
-    let mut checks = group.iter().map(|(m, _)| *m);
-    checks.find(|m| m.isp.is_some()).unwrap_or(group[0].0)
-}
+/// The wifis whose provider is known, each once. When the lookup of the provider failed, a wifi
+/// still has its name: with one provider for this name, that one is meant, and with two of them
+/// nobody knows which one. So this needs all checks that are looked at, and not only those of
+/// one time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Lines(Vec<Connection>);
 
-/// The entry with this connection. When the lookup of the provider failed, a wifi still has its
-/// name: then the entry with that name is meant, if there is only one. Not the other way round:
-/// an entry without a provider may be another line than the wanted one.
-pub(super) fn find_line<'t, T>(
-    all: &'t [T],
-    key_of: impl Fn(&'t T) -> Key<'t>,
-    wanted: Key,
-) -> Option<&'t T> {
-    let exact = all.iter().find(|t| key_of(t) == wanted);
-    exact.or_else(|| {
-        let (ConnType::Wifi, None, Some(name)) = wanted else {
-            return None;
+impl Lines {
+    /// `more`: connections of checks that are known, but not looked at.
+    pub fn of<'a>(
+        checks: impl IntoIterator<Item = &'a Measurement>,
+        more: &'a [Connection],
+    ) -> Self {
+        let mut wifis: Vec<Key> = Vec::new();
+        for key in checks
+            .into_iter()
+            .map(key)
+            .chain(more.iter().map(Connection::key))
+        {
+            if matches!(key, (ConnType::Wifi, Some(_), Some(_))) && !wifis.contains(&key) {
+                wifis.push(key);
+            }
+        }
+        Self(wifis.into_iter().map(Connection::of_key).collect())
+    }
+
+    /// With the provider, if it can be known.
+    fn key<'a>(&'a self, key: Key<'a>) -> Key<'a> {
+        let (ConnType::Wifi, None, Some(_)) = key else {
+            return key;
         };
-        let named = |t: &&'t T| {
-            let (conn_type, _, network) = key_of(t);
-            conn_type == ConnType::Wifi && network == Some(name)
-        };
-        let mut same = all.iter().filter(named);
-        same.next().filter(|_| same.next().is_none())
-    })
+        let mut same = self.0.iter().map(Connection::key).filter(|c| c.2 == key.2);
+        same.next().filter(|_| same.next().is_none()).unwrap_or(key)
+    }
+
+    /// The connection of a check.
+    pub fn at(&self, m: &Measurement) -> Connection {
+        Connection::of_key(self.key(key(m)))
+    }
+
+    pub fn is_at(&self, m: &Measurement, connection: &Connection) -> bool {
+        self.key(key(m)) == connection.key()
+    }
+
+    /// The earlier checks on the connection of these ones. Earlier ones that never had a
+    /// provider may be from another line than checks that have one.
+    pub fn earlier<'g, 'a>(&self, own: &Group, groups: &'g [Group<'a>]) -> Option<&'g Group<'a>> {
+        let named = |group: &Group| group.iter().any(|(m, _)| m.isp.is_some());
+        let line = self.at(own.first()?.0);
+        let same = groups.iter().find(|g| self.is_at(g[0].0, &line));
+        same.filter(|g| named(g) || !named(own))
+    }
 }
 
 /// Whether two checks with this connection surely used the same line. Without a provider,
@@ -80,37 +110,37 @@ pub(super) fn has_name(m: &Measurement) -> bool {
 }
 
 pub(super) fn first_unnamed(groups: &[Group]) -> bool {
-    groups.first().is_some_and(|g| !has_name(example(g)))
+    groups.first().is_some_and(|g| !has_name(g[0].0))
 }
 
 /// Checks and values of one connection.
 pub(super) type Group<'a> = Vec<(&'a Measurement, f64)>;
 
-/// The idle values of each connection, the most used one first; the later one wins a draw. Checks
-/// of a wifi whose provider is missing belong to the one provider that is known for its name.
+/// The idle values of each connection, the most used one first; the later one wins a draw. For
+/// checks that are all there are; else see `on_lines`.
 pub(super) fn by_connection<'a>(checks: &[&'a Measurement], metric: Metric) -> Vec<Group<'a>> {
-    grouped(checks, |m| metric.of_idle(m))
+    on_lines(checks, metric, &Lines::of(checks.iter().copied(), &[]))
+}
+
+pub(super) fn on_lines<'a>(
+    checks: &[&'a Measurement],
+    metric: Metric,
+    lines: &Lines,
+) -> Vec<Group<'a>> {
+    grouped(checks, |m| metric.of_idle(m), lines)
 }
 
 /// The same for any value of a check.
 pub(super) fn grouped<'a>(
     checks: &[&'a Measurement],
     value: impl Fn(&Measurement) -> Option<f64>,
+    lines: &Lines,
 ) -> Vec<Group<'a>> {
     let mut groups: HashMap<Key, Group> = HashMap::new();
     for m in checks {
         if let Some(v) = value(m) {
-            groups.entry(key(m)).or_default().push((m, v));
+            groups.entry(lines.key(key(m))).or_default().push((m, v));
         }
-    }
-    let nameless: Vec<Key> = groups.keys().filter(|k| k.1.is_none()).copied().collect();
-    for key in nameless {
-        let group = groups.remove(&key).unwrap_or_default();
-        let named: Vec<Key> = groups.keys().filter(|k| k.1.is_some()).copied().collect();
-        let own = groups.entry(find_line(&named, |k| *k, key).copied().unwrap_or(key));
-        let own = own.or_default();
-        own.extend(group);
-        own.sort_by_key(|(m, _)| (m.started_at_ms, m.id));
     }
     let mut groups: Vec<Group> = groups.into_values().collect();
     let last = |g: &Group| g.last().map(|(m, _)| (m.started_at_ms, m.id));
@@ -120,8 +150,14 @@ pub(super) fn grouped<'a>(
 
 /// All connections with a measured speed, the most used one first.
 pub fn connections(checks: &[&Measurement]) -> Vec<Connection> {
-    let groups = by_connection(checks, Metric::Download);
-    groups.iter().map(Connection::of_group).collect()
+    connections_of_part(checks, &[])
+}
+
+/// The same for a part of the checks. `known`: the connections of all of them.
+pub fn connections_of_part(checks: &[&Measurement], known: &[Connection]) -> Vec<Connection> {
+    let lines = Lines::of(checks.iter().copied(), known);
+    let groups = on_lines(checks, Metric::Download, &lines);
+    groups.iter().map(|g| lines.at(g[0].0)).collect()
 }
 
 /// The server that a value was measured with.
@@ -166,8 +202,9 @@ pub fn like_with_like(
     before: &[&Measurement],
     metric: Metric,
 ) -> Result<Pair, Vec<Missing>> {
-    let main = by_connection(now, metric).into_iter().next();
-    compare(&main.unwrap_or_default(), before, metric)
+    let lines = Lines::of(now.iter().chain(before).copied(), &[]);
+    let main = on_lines(now, metric, &lines).into_iter().next();
+    compare(&main.unwrap_or_default(), before, metric, &lines)
 }
 
 /// `like_with_like` for the checks of one connection. `Err` names the conditions that are not
@@ -177,16 +214,20 @@ pub(super) fn compare(
     main: &Group,
     before: &[&Measurement],
     metric: Metric,
+    lines: &Lines,
 ) -> Result<Pair, Vec<Missing>> {
     let few = Missing::below(Need::Checks, main.len(), MIN_CHECKS);
-    let unnamed = || Missing::below(Need::Provider, usize::from(has_name(example(main))), 1);
+    let unnamed = || Missing::below(Need::Provider, usize::from(has_name(main[0].0)), 1);
     if let Some(missing) = few.or_else(unnamed) {
         return Err(vec![missing]);
     }
-    let connection = Connection::of_group(main);
-    let before = by_connection(before, metric);
-    let before = find_line(&before, |g| key(example(g)), connection.key());
-    let before = before.cloned().unwrap_or_default();
+    let connection = lines.at(main[0].0);
+    // Also with a busy computer, or without a value: it was on then.
+    let on = before.iter().filter(|m| lines.is_at(m, &connection));
+    let (times, at): (Vec<i64>, Vec<usize>) = on.map(|m| (m.started_at_ms, hour_of_day(m))).unzip();
+    let whole = WholeDays::of(main[0].0.started_at_ms, (&times, &at));
+    let before = on_lines(before, metric, lines);
+    let before = lines.earlier(main, &before).cloned().unwrap_or_default();
     let usual: HashMap<Option<&str>, f64> = by_server(&before, metric)
         .into_iter()
         .filter_map(|(name, values)| Some((name, median(values).filter(|v| *v > 0.0)?)))
@@ -194,12 +235,12 @@ pub(super) fn compare(
     let now = Side::of(main, &usual, metric);
     // At least half of the checks, and as many as a comparison needs.
     let least = main.len().div_ceil(2).max(MIN_CHECKS);
-    if let Some(few_known) = Missing::below(Need::KnownServers, now.days.len(), least) {
+    if let Some(few_known) = Missing::below(Need::KnownServers, now.times.len(), least) {
         let best = best_server(main, &before, metric);
         return Err(vec![best.unwrap_or(few_known)]);
     }
     let before = Side::of(&before, &usual, metric);
-    let hours = Hours::of(&now.shares, (&before.days, &before.shares))?;
+    let hours = Hours::of(&now.shares, (&before.times, &before.shares), &whole)?;
     // Only without any speed above zero at an hour is there nothing to divide by.
     let pair = || {
         let plain = hours.medians(&now.values, &before.values)?;
@@ -209,7 +250,7 @@ pub(super) fn compare(
             now: plain.now,
             usual: plain.usual,
             share: shares.now.median / shares.usual,
-            clear: hours.differ(&now.days, &now.shares)?,
+            clear: hours.differ((&now.times, &now.shares))?,
         })
     };
     pair().ok_or_else(Vec::new)
@@ -229,8 +270,7 @@ pub(super) fn best_server(main: &Group, known: &Group, metric: Metric) -> Option
 /// The checks of one time whose server is known from before.
 #[derive(Default)]
 struct Side {
-    /// The local days.
-    days: Vec<i64>,
+    times: Vec<i64>,
     values: Vec<AtHour>,
     /// The values as shares of the usual value of their server.
     shares: Vec<AtHour>,
@@ -241,7 +281,7 @@ impl Side {
         let mut side = Self::default();
         for (m, v) in group {
             if let Some(usual) = usual.get(&server(m, metric)) {
-                side.days.push(local_day(m));
+                side.times.push(m.started_at_ms);
                 side.values.push((hour_of_day(m), *v));
                 side.shares.push((hour_of_day(m), v / usual));
             }
@@ -266,6 +306,8 @@ pub enum Period {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct References {
     list: Vec<Usual>,
+    /// Which connection a check has.
+    lines: Lines,
     pub period: Period,
 }
 
@@ -392,8 +434,13 @@ impl References {
         set: &Settings,
     ) -> Self {
         let metric = Metric::speed(phase);
-        let earlier = earlier.map(|earlier| by_connection(earlier, metric));
-        Self::of_groups(&by_connection(now, metric), earlier.as_deref(), phase, set)
+        let lines = Lines::of(
+            now.iter().chain(earlier.unwrap_or(&[])).copied(),
+            &set.known,
+        );
+        let earlier = earlier.map(|earlier| on_lines(earlier, metric, &lines));
+        let now = on_lines(now, metric, &lines);
+        Self::of_groups(&now, earlier.as_deref(), phase, set, lines)
     }
 
     pub(super) fn of_groups(
@@ -401,10 +448,11 @@ impl References {
         earlier: Option<&[Group]>,
         phase: Phase,
         set: &Settings,
+        lines: Lines,
     ) -> Self {
         let known = earlier.unwrap_or(now);
         let usual = |own: &Group| {
-            let connection = Connection::of_group(own);
+            let connection = lines.at(own[0].0);
             if let Some(mbps) = set.contract(phase, &connection) {
                 return Some(Usual {
                     connection,
@@ -415,11 +463,12 @@ impl References {
                     servers: Vec::new(),
                 });
             }
-            let same = find_line(known, |g| key(example(g)), connection.key())?;
-            Usual::of(connection, same, Metric::speed(phase)).filter(|_| has_name(example(same)))
+            let same = lines.earlier(own, known).filter(|_| has_name(own[0].0))?;
+            Usual::of(connection, same, Metric::speed(phase))
         };
         Self {
             list: now.iter().filter_map(usual).collect(),
+            lines,
             period: match earlier {
                 Some(_) => Period::Before,
                 None => Period::WholeTime,
@@ -429,7 +478,8 @@ impl References {
 
     /// `None` when there are too few checks to say what is usual on this connection.
     pub fn base(&self, m: &Measurement) -> Option<&Usual> {
-        find_line(&self.list, |u| u.connection.key(), key(m))
+        let mut list = self.list.iter();
+        list.find(|u| self.lines.is_at(m, &u.connection))
     }
 
     /// The most used connection comes first.
@@ -450,6 +500,25 @@ mod tests {
     use super::*;
     use crate::analysis::is_slow;
     use crate::analysis::tests::{DAY, MONDAY, check, hourly, refs};
+
+    /// The settings tick the connection of the shown checks. When the lookup of the provider failed
+    /// for all of them, the others say which one it is.
+    // REQ-013
+    #[test]
+    fn a_part_of_the_checks_has_the_connection_that_the_others_name() {
+        let mut checks = hourly(MONDAY, &[60.0; 6]);
+        for m in &mut checks {
+            m.ssid = Some("Home".into());
+        }
+        for m in &mut checks[3..] {
+            m.isp = None;
+        }
+        let all = refs(&checks);
+        let known = connections(&all);
+        assert_eq!(known, [Connection::of(&checks[0])]);
+        assert_eq!(connections_of_part(&all[3..], &known), known);
+        assert_eq!(connections(&all[3..]), [Connection::of(&checks[3])]);
+    }
 
     /// Without its one slow day, this server has fewer checks than it needs. The slow day then
     /// counts too: a server with enough checks must not lose its verdict.

@@ -648,6 +648,7 @@ fn last(median: f64, base: f64, kind: ReferenceKind) -> Option<LastDay> {
         base: Reference { mbps: base, kind },
         trend: Trend::of(median, base, true, &Settings::default()),
         same_servers: None,
+        compared_share: None,
     })
 }
 
@@ -663,7 +664,13 @@ fn report(day: Option<LastDay>) -> DayReport {
 #[test]
 fn the_headline_answers_in_plain_words() {
     let say = |down: Option<LastDay>, up: Option<LastDay>, now| {
-        let (mood, line, basis) = text::headline(&report(down), &report(up), now, &utc);
+        let (mood, line, basis) = text::headline(
+            &report(down),
+            &report(up),
+            now,
+            &text::Stored::default(),
+            &utc,
+        );
         (mood, format!("{line}|{basis}"))
     };
     let usual = ReferenceKind::Median;
@@ -1391,8 +1398,15 @@ fn every_trend_has_words() {
             base: Reference { mbps: 100.0, kind },
             trend: Trend::of(median, 100.0, true, &set),
             same_servers: None,
+            compared_share: None,
         };
-        let (mood, line, _) = text::headline(&report(None), &report(Some(day)), true, &utc);
+        let (mood, line, _) = text::headline(
+            &report(None),
+            &report(Some(day)),
+            true,
+            &text::Stored::default(),
+            &utc,
+        );
         (mood, line)
     };
     let usual = ReferenceKind::Median;
@@ -1724,6 +1738,7 @@ fn both_directions_below_the_contract() {
         &report(last(95.0, 100.0, contract)),
         &report(last(20.0, 40.0, contract)),
         true,
+        &text::Stored::default(),
         &utc,
     );
     assert_eq!(basis, "Compared with the contract for Cable, Net A.");
@@ -1912,7 +1927,13 @@ fn other_servers_and_a_missing_provider_are_explained() {
     let mut day = last(43.0, 40.0, ReferenceKind::Median).unwrap();
     day.trend = Trend::Slower;
     day.same_servers = Some(0.6);
-    let (_, line, basis) = text::headline(&report(Some(day)), &report(None), true, &utc);
+    let (_, line, basis) = text::headline(
+        &report(Some(day)),
+        &report(None),
+        true,
+        &text::Stored::default(),
+        &utc,
+    );
     assert!(
         line.starts_with(
             "Download is slower than usual: 43 Mbit/s, 60 % of the usual speed of the same test \
@@ -1924,6 +1945,20 @@ fn other_servers_and_a_missing_provider_are_explained() {
         basis.contains("The mix of test servers differs from before"),
         "{basis}"
     );
+    // Checks at other hours or with a new server move the median above the usual one.
+    let mut day = last(43.0, 40.0, ReferenceKind::Median).unwrap();
+    (day.trend, day.compared_share) = (Trend::Slower, Some(0.6));
+    let day = report(Some(day));
+    let (_, line, basis) =
+        text::headline(&day, &report(None), true, &text::Stored::default(), &utc);
+    assert!(
+        line.starts_with(
+            "Download is slower than usual: 43 Mbit/s, and the checks that could be compared had \
+             60 % of the usual speed in the last 24 h."
+        ),
+        "{line}"
+    );
+    assert!(!basis.contains("test servers"), "{basis}");
     let nameless = |from: i64, n: i64, down: f64| {
         let mut checks = hourly(from, n, down, 2.0);
         for m in &mut checks {
@@ -1936,7 +1971,7 @@ fn other_servers_and_a_missing_provider_are_explained() {
     let all: Vec<&Measurement> = before.iter().chain(&day).collect();
     let end = MONDAY + 24 * HOUR - 1;
     let day = day_report(&all, Phase::Download, &Settings::default(), end);
-    let (_, line, basis) = text::headline(&day, &day, true, &utc);
+    let (_, line, basis) = text::headline(&day, &day, true, &text::Stored::default(), &utc);
     assert!(
         line.ends_with("They cannot be compared with earlier checks."),
         "{line}"
@@ -1983,8 +2018,13 @@ fn the_first_ten_checks_give_a_calm_page() {
     let set = Settings::default();
     let end = MONDAY + 20 * HOUR;
     let day = |phase| day_report(&all, phase, &set, end);
-    let (mood, line, basis) =
-        text::headline(&day(Phase::Download), &day(Phase::Upload), true, &utc);
+    let (mood, line, basis) = text::headline(
+        &day(Phase::Download),
+        &day(Phase::Upload),
+        true,
+        &text::Stored::default(),
+        &utc,
+    );
     assert_eq!(mood, text::Mood::Unknown);
     assert_eq!(
         line,
@@ -2090,6 +2130,7 @@ fn an_unclear_day_is_called_unclear() {
             &report(Some(day)),
             &report(last(80.0, 81.0, kind)),
             true,
+            &text::Stored::default(),
             &utc,
         )
     };

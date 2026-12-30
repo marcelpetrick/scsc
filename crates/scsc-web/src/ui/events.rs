@@ -662,6 +662,7 @@ fn save_settings() {
         contract_for: contract_for(panels::contract_chosen(), down, up),
         slow_below: number("s-slow").map_or(usual.slow_below, |p| p / 100.0),
         high_jitter_ms: number("s-jitter").unwrap_or(usual.high_jitter_ms),
+        ..usual
     };
     with(|app| {
         app.prefs.settings = settings;

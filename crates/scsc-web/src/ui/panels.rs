@@ -264,7 +264,7 @@ fn statuses(app: &App) -> Vec<(String, String)> {
 }
 
 fn headline(app: &App) {
-    let set = &app.prefs.settings;
+    let set = &app.settings();
     let now = dom::now() as i64;
     let end = app.limits().1.unwrap_or(now).min(now);
     // "Usual" needs earlier checks too, so the start of the chosen time does not count here.
@@ -272,8 +272,9 @@ fn headline(app: &App) {
     let checks: Vec<&Measurement> = app.all.iter().filter(|m| filter.matches(m)).collect();
     let day = |phase| day_report(&checks, phase, set, end);
     let until_now = now - end < time::HOUR;
+    let stored = text::Stored::of(&app.all, end);
     let (down, up) = (day(Phase::Download), day(Phase::Upload));
-    let (mood, line, basis) = text::headline(&down, &up, until_now, &dom::offset);
+    let (mood, line, basis) = text::headline(&down, &up, until_now, &stored, &dom::offset);
     set_text("headline", &line);
     set_text("basis", &basis);
     let (class, icon) = match mood {
@@ -865,7 +866,8 @@ pub fn close_dialog(id: &str) {
 /// One box for each known connection.
 fn contract_choices(app: &App) {
     let known = connections(&app.all.iter().collect::<Vec<_>>());
-    let boxes = contract_boxes(&app.prefs.settings, known, &connections(&app.checks()));
+    let shown = connections_of_part(&app.checks(), &known);
+    let boxes = contract_boxes(&app.prefs.settings, known, &shown);
     with_id("s-for", |list| {
         dom::clear(list);
         for (i, (connection, on)) in boxes.iter().enumerate() {

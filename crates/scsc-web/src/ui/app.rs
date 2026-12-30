@@ -217,6 +217,15 @@ impl App {
         }
     }
 
+    /// The settings with the connections of all checks, as their dialog shows them: the filters
+    /// and the time may hide a second provider of a wifi.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            known: connections(&self.all.iter().collect::<Vec<_>>()),
+            ..self.prefs.settings.clone()
+        }
+    }
+
     /// Applies the filters. `show_all` also resets the zoom.
     pub fn recompute(&mut self, show_all: bool) {
         let now = dom::now();
@@ -255,7 +264,7 @@ impl App {
     }
 
     fn derive(&mut self) {
-        let set = &self.prefs.settings;
+        let set = &self.settings();
         let checks = self.checks();
         let earlier = self.earlier();
         let [down, up] = [Phase::Download, Phase::Upload]
