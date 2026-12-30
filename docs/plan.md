@@ -13,7 +13,7 @@
 | 6 | v0.2.0: safe take-over of older databases, `scsc demo` can be stopped, clean paths in the terminal, updated crates, new pictures | REQ-017, 018, 019, 020 | done with the tag `v0.2.0` |
 | 7 | v0.3.0: state of the computer in every minute, waiting tasks, memory and swap; two new charts; service for the background | REQ-005, 020, 021, 022 | done with the tag `v0.3.0` |
 | 8 | v0.4.0: all-time totals, about screen, theme "Neon", lines over gaps, clear errors for files without write permission | REQ-018, 023, 024, 025, 026 | done with the tag `v0.4.0` |
-| 9 | v0.4.1: the answer at the top shows what is known and what is missing; findings of a review of the whole dashboard; Dependabot | REQ-009 to 013, 016, 018 | in work |
+| 9 | v0.4.1: the answer at the top shows what is known and what is missing; findings of a review of the whole dashboard; Dependabot | REQ-001, 003, 007, 009 to 014, 016, 018, 023, 026 | done, the tag waits for the owner |
 
 ## Risks
 
@@ -25,6 +25,9 @@
 
 | Point | Why it waits |
 |---|---|
+| After a missed moment (sleep, start) the next check comes at a random time in the rest of the hour, not within a few minutes | It would change REQ-002, so the owner decides. |
+| A computer without any network counts as an outage, not as "this computer had no network" | It would change REQ-011, so the owner decides. |
+| For a week in which each day strongly resembles the one before, the change in the key numbers is false in up to 15 % (days differ by 10 %) or 23 % (20 %) | That is above the limits of REQ-013 for a line, as in earlier versions. The owner decides whether the limits hold for it too. |
 | No test notices when `run` or `once` forget to look at the file format again under the lock | The file would have to change between two steps of the running program, and nothing outside can hit that moment reliably. |
 | If the system fails to sync the folder of a copy, the copy stays, and each new try adds one | Only with a defective disk; the database is unchanged and no data is lost. |
 
